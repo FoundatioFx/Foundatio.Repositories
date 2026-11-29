@@ -927,6 +927,26 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ScriptPatchAsync_WhenScriptClearsUpdatedUtc_SetsCurrentTime()
+    {
+        // Arrange
+        var storedUpdatedUtc = new DateTime(2025, 1, 1, 0, 5, 0, DateTimeKind.Utc);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc);
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        var patchUtc = storedUpdatedUtc.AddMinutes(-5);
+        _configuration.TimeProvider = new FakeTimeProvider(patchUtc);
+
+        // Act
+        await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.name = 'Patched'; ctx._source.updatedUtc = null;"));
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(employee);
+        Assert.Equal("Patched", employee.Name);
+        Assert.Equal(patchUtc, employee.UpdatedUtc);
+    }
+
+    [Fact]
     public async Task ScriptPatchAllAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
     {
         // Arrange
