@@ -17,6 +17,7 @@ For models implementing `IHaveDates`, all patch operations automatically set `Up
 - **`UpdatedUtc`** is set automatically on every patch operation — no manual intervention needed
 - **`CreatedUtc`** is not overwritten by patch operations under normal circumstances; it may be corrected if missing or invalid (for example, `DateTime.MinValue` or a future value), consistent with `SetDates` behavior
 - Works across all patch types: `PartialPatch`, `ScriptPatch`, `JsonPatch`, and `ActionPatch`
+- For `ScriptPatch`, the timestamp only moves forward. Elasticsearch compares it with the stored value, so a writer whose clock is behind cannot rewind `UpdatedUtc`. A missing or unparseable stored value is overwritten. `PartialPatch`, `JsonPatch`, and `ActionPatch` still assign the current time unconditionally
 
 ### Caller-provided UpdatedUtc
 
