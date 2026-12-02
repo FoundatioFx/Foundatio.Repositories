@@ -340,7 +340,6 @@ public class ElasticConfiguration : IElasticConfigurationCompatibility
             if (candidates.Length is 0)
                 continue;
 
-            await ReindexSafetyState.EnsureNoPendingPromotionAsync(Client, index.Name, cancellationToken).AnyContext();
             plans.Add((index, candidates));
         }
 
@@ -372,6 +371,7 @@ public class ElasticConfiguration : IElasticConfigurationCompatibility
 
         foreach (var (index, candidates) in plans)
         {
+            await ReindexSafetyState.EnsureNoPendingPromotionAsync(Client, index.Name, cancellationToken).AnyContext();
             foreach (var candidate in candidates)
                 await upgrader.ValidateAsync(index, candidate, cancellationToken).AnyContext();
         }

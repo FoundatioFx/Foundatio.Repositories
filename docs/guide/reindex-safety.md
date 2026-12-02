@@ -14,6 +14,7 @@ Task lookup returning HTTP 404 is also **not** proof of termination. Elasticsear
 ## Cutover prerequisites
 
 - Run one migration controller for the logical alias. The lock provider must report lost ownership on renewal. The reindexer renews before dispatching promotion and deleting the source. Elasticsearch's alias and index APIs do not verify a Foundatio lease token, so operators and custom writers must respect the same coordination when changing index state.
+- Elasticsearch-major compatibility replacement and schema reindex share that lock. Recover any unresolved cutover before starting the other operation. A schema work item can still name its original, version-specific alias after compatibility replacement. Foundatio resolves the verified physical source for copying and uses the original request identity to recognize repeat delivery after cleanup.
 - Send application writes through logical aliases. A quiesced retirement leaves the old concrete index read-only even if it is kept for inspection.
 - Quiesce or stop all writers externally for a verified mutable-data cutover. Default mode preserves the historical online copy behavior and cannot reconcile hard deletes or protect newer destination writes during its catch-up pass.
 

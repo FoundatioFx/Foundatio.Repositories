@@ -19,6 +19,16 @@ namespace Foundatio.Repositories.Elasticsearch.Tests;
 
 public sealed class ReindexSafetyTests
 {
+    [Fact]
+    public void CompletedCopy_NullErrorDoesNotReplaceRequiredCounters()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"completed":true,"error":null,"response":{}}""");
+
+        // Act and assert
+        Assert.Throws<RepositoryException>(() => ReindexEvidence.RequireCompletedCopy(document.RootElement));
+    }
+
     [Theory]
     [InlineData(-1)]
     [InlineData(0)]

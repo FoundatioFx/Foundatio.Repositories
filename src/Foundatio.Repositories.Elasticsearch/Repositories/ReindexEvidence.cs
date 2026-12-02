@@ -46,6 +46,22 @@ internal static class ReindexEvidence
     public static string Text(JsonElement parent, string name)
         => Required(parent, name, JsonValueKind.String).GetString()!;
 
+    public static void RequireCompletedCopy(JsonElement root)
+    {
+        if (root.TryGetProperty("error", out var error) && error.ValueKind is JsonValueKind.Object)
+            return;
+
+        var response = Required(root, "response", JsonValueKind.Object);
+        foreach (string name in new[] { "total", "created", "updated", "deleted", "noops", "version_conflicts" })
+        {
+            if (Number(response, name) < 0)
+                throw new RepositoryException("Task response contains a negative counter.");
+        }
+        Required(response, "failures", JsonValueKind.Array);
+        if (!response.TryGetProperty("timed_out", out var timedOut) || timedOut.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new RepositoryException("Task response did not establish timeout status.");
+    }
+
     public static void RequireCompleteSearch(JsonElement root)
     {
         Required(root, "timed_out", JsonValueKind.False);

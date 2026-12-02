@@ -9,8 +9,8 @@ using Elastic.Transport;
 using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
-using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Extensions;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Utility;
@@ -803,9 +803,9 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
             int copying = 0;
             await using var lease = await handler.GetWorkItemLockAsync(work, TestCancellationToken);
             Assert.NotNull(lease);
-            var context = new Foundatio.Jobs.WorkItemContext(work, "compatibility-schema", lease, TestCancellationToken, (progress, _) =>
+            var context = new Foundatio.Jobs.WorkItemContext(work, "compatibility-schema", lease, TestCancellationToken, (progress, message) =>
             {
-                if (progress is 0)
+                if (progress is 0 && String.Equals(message, "Starting reindex...", StringComparison.Ordinal))
                     copying++;
                 return Task.CompletedTask;
             });
@@ -880,6 +880,8 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         // Act
         await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() =>
             _configuration.UpgradeIndexCompatibilityAsync([version1], cancellationToken: TestCancellationToken));
+        await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() =>
+            _configuration.RecoverIndexCompatibilityUpgradeAsync(version1, source, TestCancellationToken));
 
         // Assert
         var aliases = await _client.Indices.GetAsync((Indices)name, cancellationToken: TestCancellationToken);

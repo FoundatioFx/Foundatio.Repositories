@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace Foundatio.Repositories.Elasticsearch;
 
-/// <summary>Durable evidence that a physical reindex completed its selected copy contract.</summary>
+/// <summary>Durable evidence that a reindex completed its selected copy contract.</summary>
 /// <remarks>
 /// Identity is alias/source/destination, with a versioned bounded key. Destination UUID and a fingerprint of
 /// script, timestamp field, start range, and quiesce mode prevent reuse for different copy semantics. The record
@@ -16,7 +16,7 @@ public record ReindexCompletion
     [JsonPropertyName("alias")]
     public required string Alias { get; init; }
 
-    /// <summary>Index documents were copied from. Recorded for diagnostics; it may since have been deleted.</summary>
+    /// <summary>The requested source name, which can be a canonical compatibility alias.</summary>
     [JsonPropertyName("source_index")]
     public required string SourceIndex { get; init; }
 
