@@ -175,7 +175,7 @@ do
 
 ## Patch Operations
 
-Four patch types are available. All automatically set `UpdatedUtc` on models implementing `IHaveDates`.
+Four patch types are available. All automatically set `UpdatedUtc` on models implementing `IHaveDates`. `ScriptPatch` only moves `UpdatedUtc` forward: when the stored value is newer, for example because this writer's clock is behind, the script keeps it. A null, missing, or unparseable stored value is overwritten. `PartialPatch`, `JsonPatch`, and `ActionPatch` always assign the current time.
 
 | Patch Type | How It Works | When to Use |
 | --- | --- | --- |

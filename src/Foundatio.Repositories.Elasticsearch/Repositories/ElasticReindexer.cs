@@ -443,7 +443,9 @@ public class ElasticReindexer
             return false;
         }
 
-        var createResponse = await _client.Indices.CreateAsync(errorIndex, d => d.Mappings(md => md.Dynamic(DynamicMapping.False))).AnyContext();
+        var createResponse = await _client.Indices.CreateAsync(errorIndex, d => d
+            .Mappings(md => md.Dynamic(DynamicMapping.False))
+            .Aliases(a => a.Add(ErrorIndexOwnershipAlias, new Alias { IsHidden = true }))).AnyContext();
         if (!createResponse.IsValidResponse)
         {
             _logger.LogErrorRequest(createResponse, "Unable to create error index");
