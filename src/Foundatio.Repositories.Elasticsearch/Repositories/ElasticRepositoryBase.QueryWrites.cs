@@ -89,14 +89,13 @@ public abstract partial class ElasticRepositoryBase<T>
 
             deleted += response.Deleted ?? 0;
             conflicts = response.VersionConflicts ?? 0;
-            if (GetQueryFailureReason(response.TimedOut, response.Failures, response.ApiCallDetails?.ResponseBodyInBytes) is { } failure)
-                return [new WriteItemResult(WriteOutcome.Fatal, response.ApiCallDetails?.HttpStatusCode, Reason: failure, Exception: response.OriginalException())];
-
-            if (!response.IsValidResponse || status is 404)
+            string? failure = GetQueryFailureReason(response.TimedOut, response.Failures, response.ApiCallDetails?.ResponseBodyInBytes);
+            if (failure is not null || !response.IsValidResponse || status is 404)
             {
-                var result = ToWriteResult(response, ElasticDocumentVersion.Empty);
+                var result = failure is null ? ToWriteResult(response, ElasticDocumentVersion.Empty)
+                    : new WriteItemResult(WriteOutcome.Fatal, status, Exception: response.OriginalException());
                 outcomeUnknown = response.Deleted is null && IsQueryWriteOutcomeUnknown(result);
-                return [result with { Reason = response.GetErrorMessage(outcomeUnknown
+                return [result with { Reason = failure ?? response.GetErrorMessage(outcomeUnknown
                     ? "Error removing documents; how many were deleted is unknown"
                     : "Error removing documents") }];
             }
@@ -222,6 +221,9 @@ public abstract partial class ElasticRepositoryBase<T>
                     var status = ReadTaskStatus(taskStatus.Response)
                         ?? throw new DocumentException($"Update by query task {taskId} completed without readable result counters, so how many documents it patched is unknown.", taskStatus.OriginalException());
                     long affected = checked(status.Created + status.Updated + status.Deleted);
+                    if (affected > status.Total || status.VersionConflicts > status.Total - affected)
+                        throw new DocumentException($"Update by query task {taskId} returned counters exceeding its total, so how many documents it patched is unknown.");
+
                     string? cancellationReason = TaskResponseFailures.GetCancellationReason(taskStatus.Response)
                         ?? TaskResponseFailures.GetCancellationReason(taskStatus.Task?.Status);
                     if (cancellationReason is not null)

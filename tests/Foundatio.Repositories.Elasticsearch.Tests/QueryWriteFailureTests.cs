@@ -411,10 +411,12 @@ public sealed class QueryWriteFailureTests
     [InlineData(502)]
     [InlineData(503)]
     [InlineData(504)]
-    public async Task RemoveAllAsync_WithAmbiguousHttpFailure_InvalidatesAndNotifiesWithoutRetrying(int status)
+    [InlineData(500, """{"timed_out":true}""")]
+    [InlineData(500, """{"canceled":"cancelled by user"}""")]
+    public async Task RemoveAllAsync_WithAmbiguousHttpFailure_InvalidatesAndNotifiesWithoutRetrying(int status, string response = "<html>gateway failure</html>")
     {
         // Arrange
-        using var configuration = new TestConfiguration(("_delete_by_query", status, "<html>gateway failure</html>"));
+        using var configuration = new TestConfiguration(("_delete_by_query", status, response));
         using var repository = new TestRepository(configuration, cacheEnabled: true);
         await repository.CacheDocumentAsync("one");
         Assert.NotNull(await repository.GetCachedDocumentAsync("one"));
@@ -1135,7 +1137,9 @@ public sealed class QueryWriteFailureTests
     [InlineData("{\"total\":1,\"created\":0,\"deleted\":0,\"version_conflicts\":0}", "null")]
     [InlineData("{}", "{\"total\":1,\"updated\":-1,\"created\":0,\"deleted\":0,\"version_conflicts\":0}")]
     [InlineData("{}", "{\"total\":1,\"updated\":0.5,\"created\":0,\"deleted\":0,\"version_conflicts\":0}")]
-    public async Task PatchAllAsync_WithUnreadableCompletedCounters_NotifiesUnknownOutcomeAndThrows(string taskStatus, string taskResponse)
+    [InlineData("{}", """{"total":1,"updated":2,"created":0,"deleted":0,"version_conflicts":0}""")]
+    [InlineData("{}", """{"total":1,"updated":1,"created":0,"deleted":0,"version_conflicts":1}""")]
+    public async Task PatchAllAsync_WithInvalidCompletedCounters_NotifiesUnknownOutcomeAndThrows(string taskStatus, string taskResponse)
     {
         // Arrange
         string completedTask = $$$"""
