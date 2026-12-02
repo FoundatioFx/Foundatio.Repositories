@@ -120,12 +120,6 @@ IReadOnlyRepository<T>
 
 ## Gotchas
 
-- **Strict async fallback must finish**: Running or partial async responses throw before batch cache writes. Item-error `DocumentException.Data["MultiGetErrors"]` retains a read-only collection of full unresolved errors; display text is bounded to 4096 characters.
-
-- **Strict fallback rejects HTTP 404**: Missing search targets, scroll contexts and async results cannot establish a complete batch. Non-strict searches still return empty results for HTTP 404.
-
-- **Strict batch reads require `_source` and do not exempt retention-expired indexes**: Separate known-expired IDs using an authoritative retention policy; never turn a `DocumentException` into an empty batch. Fallback cache isolation applies in both strict and default modes. See the configuration guide and the Remove and Fetch reference for these compatibility details.
-
 - **Unmapped fields silently return zero results**: `.Dynamic(false)` is standard. Adding a model property without a corresponding mapping in `ConfigureIndexMapping` means queries on it silently return empty results with no error.
 - **`.Index(start, end)` is only for DailyIndex/MonthlyIndex**: It routes to physical daily/monthly shards. On `VersionedIndex` (single index) it is a no-op. Always pair with `.DateRange()`.
 - **Painless uses `==` not `===`**: The `===` operator does not exist in Painless. Always use `==` for equality in ScriptPatch scripts.
@@ -133,11 +127,16 @@ IReadOnlyRepository<T>
 - **`PatchAllAsync` notification behavior depends on path**: Cached/batch paths send per-ID notifications. Uncached `ScriptPatch`/`PartialPatch` with a filter-only query sends a single type-level `EntityChanged` with `Id = null`. Design subscribers to be idempotent.
 - **Cache invalidation limits on ScriptPatch/PartialPatch**: These execute server-side and only invalidate cache by document ID. Custom `InvalidateCacheAsync` overrides based on document properties will NOT fire. Use `ActionPatch` if you need full document-based cache invalidation.
 - **`ctx.op = 'none'` for script noops**: Elasticsearch does not auto-detect noops for script updates. Your script must explicitly set `ctx.op = 'none'` to skip the write.
-- **Automatic `UpdatedUtc` on patches**: Models implementing `IHaveDates` get `UpdatedUtc` set automatically on every patch. `PartialPatch` almost always reports `modified = true` even if no other field changed.
+- **Automatic `UpdatedUtc` on patches**: Models implementing `IHaveDates` get `UpdatedUtc` set automatically on every patch. `ScriptPatch` only moves it forward, so a writer whose clock is behind leaves the stored value; the other patch types always assign the current time. `PartialPatch` almost always reports `modified = true` even if no other field changed.
 - **`ImmediateConsistency()` is for tests only**: It triggers an Elasticsearch index refresh after writes. Never use in production.
 - **`ExistsAsync(query)` is a dirty read**: Uses the Search API (`size: 0`), NOT the realtime Document Exists API. After a write without `ImmediateConsistency`, it can return stale results.
 - **`ExistsAsync(id)` is real-time even with soft deletes**: Uses the GET API with a source filter for `IsDeleted`.
 - **Use `ThrowOnMultiGetErrors()` for safety-critical batch reads**: By default, `GetByIdsAsync` logs and omits per-item Elasticsearch MGET errors for backward compatibility. Enable this option when a missing result could trigger deletion, authorization, or another irreversible action. Valid item errors are deferred until after any time-series/parent-child fallback; incomplete or mismatched MGET responses fail before fallback. Strict fallback queries reject reported timeouts and failed shards on every page, including unrouted parent/child reads, before document/not-found caching. This is not a freshness or transaction guarantee: use `Cache(false).ReadCache(false)` to bypass document cache hits and never treat `DocumentException` as an empty batch. See the configuration guide for the full contract.
+- **Versioning is only checked on `SaveAsync`**: `Version` is `"primaryTerm:seqNo"` from Elasticsearch metadata. `SaveAsync` sends it as `if_seq_no`/`if_primary_term` and throws `VersionConflictDocumentException` on 409; it is never retried automatically. Patches never compare against a version the caller read (last write wins), and `RemoveAsync(T)` has no version check. Re-read with `o.Cache(false)` before retrying a conflict. Details in `docs/guide/versioning.md`; open gaps in issue #344.
+- **`VersionCheck(bool)` is inverted**: `VersionCheck(false)` keeps checking and `VersionCheck(true)` skips. Always use `SkipVersionCheck()`.
+- **`Retry(n)` means different things per path**: n server retries for ScriptPatch/PartialPatch (`retry_on_conflict`, default 10), n total attempts for JsonPatch/ActionPatch, n + 1 passes for delete-by-query, and no effect on `AddAsync`/`SaveAsync`.
+- **Don't trust `_source.version`**: The `version` field stored in the document body is the version the last write started from, not the current one. Repository reads (including `FindAsAsync<TResult>` when `TResult` implements `IVersioned` on a versioned repository) overwrite it from metadata; raw Elasticsearch queries and `top_hits` aggregations don't. Versions captured before a reindex aren't valid against the new index; re-read instead of reusing them.
+- **`PatchAllAsync` ScriptPatch without cache can skip documents**: It uses update-by-query with `conflicts=proceed`; documents modified concurrently are skipped and only a warning is logged.
 - **Register repositories as singletons**: Repository instances maintain internal state (index configuration, cache references).
 - **`FieldEquals` with multiple values is OR**: `.FieldEquals(e => e.Field, "A", "B")` produces an OR filter, not AND.
 - **`FieldContains` is token matching, NOT wildcard**: `FieldContains(f => f.Name, "Er")` will NOT match "Eric". Use `FilterExpression("field:pattern*")` for prefix/wildcard matching.
