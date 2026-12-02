@@ -303,7 +303,7 @@ public class VersionedIndex : Index, IVersionedIndex
         var reindexWorkItem = CreateReindexWorkItem(lease.CurrentVersion);
 
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, Configuration.TimeProvider, Configuration.ResiliencePolicyProvider, _logger);
-        await reindexer.ReindexAsync(reindexWorkItem, CreateReindexProgressCallback(lease.Lock, progressCallbackAsync), cancellationToken).AnyContext();
+        await reindexer.ReindexAsync(reindexWorkItem, progressCallbackAsync, lease.Lock, cancellationToken).AnyContext();
     }
 
     /// <summary>
@@ -407,27 +407,6 @@ public class VersionedIndex : Index, IVersionedIndex
 
         await reindexLock.DisposeAsync().AnyContext();
         return null;
-    }
-
-    /// <summary>
-    /// Wraps the caller's progress callback so the reindex lock is renewed on every progress report, which
-    /// is what keeps a migration longer than the lock's TTL from having the lock expire underneath it.
-    /// </summary>
-    protected Func<int, string?, Task> CreateReindexProgressCallback(ILock reindexLock, Func<int, string?, Task>? progressCallbackAsync)
-    {
-        return async (progress, message) =>
-        {
-            await reindexLock.RenewAsync().AnyContext();
-
-            if (progressCallbackAsync is not null)
-            {
-                await progressCallbackAsync(progress, message).AnyContext();
-            }
-            else
-            {
-                _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
-            }
-        };
     }
 
     /// <summary>

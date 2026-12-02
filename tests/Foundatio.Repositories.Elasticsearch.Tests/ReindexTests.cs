@@ -303,6 +303,52 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Null(await version2Repository.GetByIdAsync(employees.First().Id));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReindexAsync_WhenProgressObserverFailsAfterPromotion_CompletesReconciliation(bool quiesce)
+    {
+        // Arrange
+        var previous = new VersionedEmployeeIndex(_configuration, 1);
+        var destination = new VersionedEmployeeIndex(_configuration, 2)
+        {
+            QuiesceSourceOnReindex = quiesce,
+            DiscardIndexesOnReindex = false
+        };
+        await using AsyncDisposableAction cleanup = new(async () =>
+        {
+            await previous.DeleteAsync();
+            await destination.DeleteAsync();
+        });
+        await previous.ConfigureAsync();
+        IEmployeeRepository repository = new EmployeeRepository(previous);
+        await repository.AddAsync(EmployeeGenerator.Generate(name: "First pass"), o => o.ImmediateConsistency());
+        var late = EmployeeGenerator.Generate(name: "Catch-up pass");
+        await destination.ConfigureAsync();
+        bool failedObserver = false;
+
+        // Act
+        await destination.ReindexAsync(async (progress, message) =>
+        {
+            if (progress is 91)
+                await repository.AddAsync(late, o => o.ImmediateConsistency());
+
+            if (message?.StartsWith("Updated aliases:", StringComparison.Ordinal) is true)
+            {
+                failedObserver = true;
+                throw new InvalidOperationException("Progress sink is unavailable");
+            }
+        }, TestCancellationToken);
+
+        // Assert
+        Assert.True(failedObserver);
+        Assert.Equal(2, await destination.GetCurrentVersionAsync());
+        var saved = await _client.GetAsync<Employee>(late.Id, d => d.Index(destination.VersionedName), TestCancellationToken);
+        Assert.True(saved.Found, saved.DebugInformation);
+        var reindexer = new ElasticReindexer(_client, _configuration.Serializer, Log.CreateLogger<ElasticReindexer>());
+        Assert.True(await reindexer.HasCompletionEvidenceAsync(destination.CreateReindexWorkItem(1), TestCancellationToken));
+    }
+
     /// <summary>
     /// A date-free model with custom (non-ObjectId) ids is a supported configuration and must keep working when
     /// the source is not being written to.

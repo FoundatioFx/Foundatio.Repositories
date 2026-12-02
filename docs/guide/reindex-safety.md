@@ -168,6 +168,8 @@ Completion and safety records have different lifecycles. Completion records rema
 
 Before cutover, caller cancellation is observed and cleanup uses independent bounded tokens. Once **default-mode** promotion begins, required catch-up does not inherit caller cancellation. There is no fixed total shutdown bound for a task that keeps progressing, and a process kill can still interrupt it. In quiesced mode, cancellation during the alias request can leave a verified destination promoted but no completion record; that is an inspection case, not permission to recopy.
 
+Progress callbacks can abort a reindex before alias promotion. After promotion is acknowledged, callback failures are logged and reconciliation continues. Lock renewal failures still stop the operation.
+
 Progress callbacks execute inside the migration and participate in lock renewal. Keep them fast and reliable; do not couple optional UI/telemetry delivery to a failing network call that throws through the migration. Callback exceptions are not rollback instructions. A callback failure after promotion, source cleanup, or completion persistence can produce an exception after irreversible work already succeeded.
 
 ## Recovery procedure

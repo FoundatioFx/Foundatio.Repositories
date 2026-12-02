@@ -15,6 +15,7 @@ using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Clients.Elasticsearch.Tasks;
 using Elastic.Transport;
 using Elastic.Transport.Products.Elasticsearch;
+using Foundatio.Lock;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
@@ -117,7 +118,11 @@ public class ElasticReindexer
         => ReindexAsync(workItem, progressCallbackAsync, CancellationToken.None);
 
     /// <summary>Copies and promotes an index with cancellation before its irreversible cutover boundary.</summary>
-    public async Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
+    /// <remarks>After alias promotion is acknowledged, failures in the progress callback are logged while reconciliation continues.</remarks>
+    public Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
+        => ReindexAsync(workItem, progressCallbackAsync, null, cancellationToken);
+
+    internal async Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? observer, ILock? lease, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(workItem);
 
@@ -142,14 +147,8 @@ public class ElasticReindexer
         if (workItem.ReindexRequestsPerSecond is float requestsPerSecond && (requestsPerSecond <= 0 || float.IsNaN(requestsPerSecond) || float.IsInfinity(requestsPerSecond)))
             throw new ArgumentOutOfRangeException(nameof(workItem.ReindexRequestsPerSecond), workItem.ReindexRequestsPerSecond, "Must be a positive, finite number when specified.");
 
-        if (progressCallbackAsync == null)
-        {
-            progressCallbackAsync = (progress, message) =>
-            {
-                _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
-                return Task.CompletedTask;
-            };
-        }
+        var progress = new ReindexProgress(observer, lease, _logger);
+        Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
 
         using var _ = _logger.BeginScope(new Dictionary<string, object>
         {
@@ -189,9 +188,9 @@ public class ElasticReindexer
         bool countsVerified;
 
         if (workItem.QuiesceSource && workItem.OldIndex != workItem.NewIndex)
-            countsVerified = await ReconcileThenPromoteAsync(workItem, progressCallbackAsync, catchUpPlan, cancellationToken).AnyContext();
+            countsVerified = await ReconcileThenPromoteAsync(workItem, progress, catchUpPlan, cancellationToken).AnyContext();
         else
-            countsVerified = await PromoteThenReconcileAsync(workItem, progressCallbackAsync, catchUpPlan, startTime, cancellationToken).AnyContext();
+            countsVerified = await PromoteThenReconcileAsync(workItem, progress, catchUpPlan, startTime, cancellationToken).AnyContext();
 
         // Recorded here because every step that can fail the migration has now succeeded, and deliberately
         // before the queue item is acknowledged and before the source is deleted. Writing it any earlier would
@@ -220,8 +219,9 @@ public class ElasticReindexer
     /// can interfere. See <see cref="ReindexWorkItem.QuiesceSource"/> for what that costs and
     /// <see cref="VerifyDocumentCountsAsync"/> for why verification cannot fail the migration in this ordering.
     /// </remarks>
-    private async Task<bool> PromoteThenReconcileAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, CatchUpPlan catchUpPlan, DateTime startTime, CancellationToken cancellationToken)
+    private async Task<bool> PromoteThenReconcileAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, DateTime startTime, CancellationToken cancellationToken)
     {
+        Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
         // Enforced BEFORE any alias changes. When the catch-up pass cannot run, the only way to keep the
         // promise the cutover implies is to not make it: if the source changed during the copy, those changes
         // cannot be found again, so promoting the destination would silently serve an incomplete index. This
@@ -234,7 +234,7 @@ public class ElasticReindexer
             cancellationToken.ThrowIfCancellationRequested();
             // Once promotion begins, its outcome may be ambiguous. Finish required reconciliation independently
             // of host shutdown; the no-progress watchdog still bounds stalled server tasks.
-            await SwitchAliasesAsync(workItem, progressCallbackAsync, 92, CancellationToken.None).AnyContext();
+            await SwitchAliasesAsync(workItem, progress, 92, CancellationToken.None).AnyContext();
             cancellationToken = CancellationToken.None;
         }
 
@@ -252,8 +252,9 @@ public class ElasticReindexer
     /// reconciliation, then verify unchanged per-primary checkpoints and exact output counts before promotion.
     /// </summary>
     /// <remarks>Cleanup preserves operator blocks. Unconfirmed release or process termination uses durable ownership recovery.</remarks>
-    private async Task<bool> ReconcileThenPromoteAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, CatchUpPlan catchUpPlan, CancellationToken cancellationToken)
+    private async Task<bool> ReconcileThenPromoteAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, CancellationToken cancellationToken)
     {
+        Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
         var writeBlock = await IndexWriteBlock.ApplyAsync(_client, workItem, _logger, cancellationToken).AnyContext();
         try
         {
@@ -272,7 +273,7 @@ public class ElasticReindexer
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "source changed while the write block should have been held");
             cancellationToken.ThrowIfCancellationRequested();
 
-            await SwitchAliasesAsync(workItem, progressCallbackAsync, 99, cancellationToken).AnyContext();
+            await SwitchAliasesAsync(workItem, progress, 99, cancellationToken).AnyContext();
 
             // Released explicitly rather than left to the finally: on the success path an index that stays
             // read-only is a failed migration, so it must surface. The finally is the backstop for every other
@@ -1324,7 +1325,7 @@ public class ElasticReindexer
     /// <exception cref="ReindexIncompleteException">
     /// Alias promotion was not confirmed. The server may have applied it; inspect the actual alias state.
     /// </exception>
-    private async Task SwitchAliasesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int progress, CancellationToken cancellationToken)
+    private async Task SwitchAliasesAsync(ReindexWorkItem workItem, ReindexProgress progress, int percent, CancellationToken cancellationToken)
     {
         var aliases = await GetIndexAliasesAsync(workItem.OldIndex, cancellationToken).AnyContext();
 
@@ -1357,7 +1358,36 @@ public class ElasticReindexer
         }
 
         _logger.LogRequest(bulkResponse);
-        await progressCallbackAsync(progress, $"Updated aliases: {String.Join(", ", aliases.Keys)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
+        progress.MarkPromoted();
+        await progress.ReportAsync(percent, $"Updated aliases: {String.Join(", ", aliases.Keys)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
+    }
+
+    private sealed class ReindexProgress(Func<int, string?, Task>? observer, ILock? lease, ILogger logger)
+    {
+        private bool _promoted;
+
+        public void MarkPromoted() => _promoted = true;
+
+        public async Task ReportAsync(int percent, string? message)
+        {
+            if (lease is not null)
+                await lease.RenewAsync().AnyContext();
+
+            if (observer is null)
+            {
+                logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", percent, message);
+                return;
+            }
+
+            try
+            {
+                await observer(percent, message).AnyContext();
+            }
+            catch (Exception ex) when (_promoted)
+            {
+                logger.LogWarning(ex, "Reindex progress observer failed at {Progress:F1}% after alias promotion", percent);
+            }
+        }
     }
 
     /// <summary>

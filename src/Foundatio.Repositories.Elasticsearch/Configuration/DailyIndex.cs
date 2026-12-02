@@ -252,7 +252,6 @@ public class DailyIndex : VersionedIndex
         if (indexes.Count == 0)
             return;
 
-        var progressCallback = CreateReindexProgressCallback(lease.Lock, progressCallbackAsync);
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, Configuration.TimeProvider, Configuration.ResiliencePolicyProvider, _logger);
         foreach (var index in indexes)
         {
@@ -284,7 +283,7 @@ public class DailyIndex : VersionedIndex
             await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
 
             await lease.Lock.RenewAsync().AnyContext();
-            await reindexer.ReindexAsync(reindexWorkItem, progressCallback, cancellationToken).AnyContext();
+            await reindexer.ReindexAsync(reindexWorkItem, progressCallbackAsync, lease.Lock, cancellationToken).AnyContext();
         }
     }
 
