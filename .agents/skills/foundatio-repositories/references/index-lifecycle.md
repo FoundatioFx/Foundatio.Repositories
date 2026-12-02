@@ -83,7 +83,7 @@ public sealed class LogEventIndex : DailyIndex<LogEvent>
 }
 ```
 
-Index naming: `logs-v1-2024.01.15`. Alias `logs` covers all partitions.
+Index naming: `logs-v1-2024.01.15`. Alias `logs` covers all partitions. Daily and monthly names use invariant Gregorian dates. Existing locale-specific names require explicit inventory and migration.
 
 ### MonthlyIndex&lt;T&gt;
 
