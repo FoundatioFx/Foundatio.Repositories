@@ -568,7 +568,7 @@ public class Index : IIndexCompatibility, IHaveLogger
 
     /// <summary>Dispatches through the original virtual method so existing consumer overrides still run.</summary>
     /// <remarks>The async-local scope keeps concurrent and nested calls from sharing cancellation state.</remarks>
-    public virtual async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
+    public virtual async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var previous = _reindexCancellation.Value;
@@ -584,7 +584,7 @@ public class Index : IIndexCompatibility, IHaveLogger
     }
 
     /// <summary>Reindexes using the original virtual method signature.</summary>
-    public virtual Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync)
+    public virtual Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
     {
         var cancellationToken = ReindexCancellationToken;
         var reindexWorkItem = new ReindexWorkItem

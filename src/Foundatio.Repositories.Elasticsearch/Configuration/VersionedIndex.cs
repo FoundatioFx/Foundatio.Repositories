@@ -293,7 +293,7 @@ public class VersionedIndex : Index, IVersionedIndex
     }
 
     /// <inheritdoc />
-    public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync)
+    public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
     {
         var cancellationToken = ReindexCancellationToken;
         await using var lease = await TryAcquireReindexLeaseAsync(cancellationToken).AnyContext();

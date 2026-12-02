@@ -455,13 +455,15 @@ Partitions already past `MaxIndexAge` are **skipped** (left for [retention/maint
 `ReindexAsync` accepts a `CancellationToken`, so a long-running migration can be stopped when the host shuts down:
 
 ```csharp
+using Foundatio.Repositories.Elasticsearch.Extensions;
+
 await configuration.ReindexAsync(cancellationToken: stoppingToken);
 
 // Or for a single index:
 await auditIndex.ReindexAsync(cancellationToken: stoppingToken);
 ```
 
-Cancellation is a throwing concept: the copy loop checks the token on every poll and raises `OperationCanceledException`, so a cancelled reindex **never** promotes a partially-copied index into the alias. The old index is left in place and untouched, which makes the operation safe to re-run: the next reindex recopies the source, which converges because reindex writes by document id.
+Before promotion, the copy loop observes cancellation and attempts to stop the background task. Once the alias request is dispatched, the library finishes it and any required reconciliation independently of caller cancellation. See [cancellation and outcome handling](./reindex-safety#cancellation-and-outcome-handling) before retrying after an unconfirmed outcome.
 
 ::: warning Cancellation stops the client, not the server
 The copy runs server-side as an Elasticsearch `_reindex` task started with `wait_for_completion=false`. Cancelling the token abandons the client's *wait* and attempts to cancel the server task, but documents may continue to be written to the new index for a short period afterwards. Do not assume the destination is frozen the instant the token fires.
@@ -874,7 +876,7 @@ The per-document failure list and the created/updated/deleted/noop counters that
 
 #### Finding the documents that were left behind
 
-Failed documents are recorded in a searchable error index (`{destination}-error`), keyed by the source document id:
+The reindexer records diagnostic details in a searchable error index (`{destination}-error`) when it can fetch the source by ID:
 
 ```csharp
 string errorIndex = "employees-v2-error";
@@ -884,7 +886,7 @@ var failures = await _client.SearchAsync<ReindexFailure>(s => s
 
 foreach (var failure in failures.Documents)
 {
-    // failure.Id and failure.SourceIndex identify the document to replay.
+    // Verify the source document and its routing before replay.
     // failure.Cause explains why Elasticsearch rejected it.
     // failure.Source carries the original document body (stored, not indexed).
     _logger.LogError("Failed to reindex {Id} from {SourceIndex}: {Reason}",
@@ -893,6 +895,8 @@ foreach (var failure in failures.Documents)
 ```
 
 The diagnostic fields (`id`, `source_index`, `status`, `cause.type`, `cause.reason`, `created_utc`) are explicitly mapped and queryable. The copied document body (`source`) is stored but not indexed, because its shape is arbitrary and indexing it would risk mapping conflicts in the very index you rely on for recovery — it is still returned in `_source`.
+
+Failure responses can omit source routing. An unrouted lookup can miss the failed document or find a document with the same ID on another route. Use the task failure and the source to verify routing before replay. An existing error index from an older release can also lack the searchable mapping or the ownership marker. Preserve its records separately before making the error index name available for a new run.
 
 ## Mapping Lifecycle
 

@@ -349,10 +349,26 @@ public sealed class ReindexSafetyTests
     {
         var callback = typeof(Func<int, string, Task>);
         foreach (var type in new[] { typeof(IIndex), typeof(Configuration.Index), typeof(VersionedIndex), typeof(DailyIndex) })
-            Assert.NotNull(type.GetMethod("ReindexAsync", [callback]));
+        {
+            var method = type.GetMethod("ReindexAsync", [callback]);
+            Assert.NotNull(method);
+            Assert.True(Assert.Single(method.GetParameters()).HasDefaultValue);
+        }
         foreach (var type in new[] { typeof(IElasticConfiguration), typeof(ElasticConfiguration) })
             Assert.NotNull(type.GetMethod("ReindexAsync", [typeof(IEnumerable<IIndex>), callback]));
         Assert.NotNull(typeof(ElasticReindexer).GetMethod("ReindexAsync", [typeof(ReindexWorkItem), callback]));
+    }
+
+    [Fact]
+    public async Task LegacyOverride_ParameterlessBaseCallDoesNotRedispatch()
+    {
+        using var configuration = new ElasticConfiguration();
+        using var index = new LegacyBaseCall(configuration);
+
+        await ((IIndex)index).ReindexAsync(null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, index.Calls);
+        Assert.Equal(TestContext.Current.CancellationToken, index.ObservedToken);
     }
 
     [Fact]
@@ -389,6 +405,21 @@ public sealed class ReindexSafetyTests
         : VersionedIndex(configuration, "legacy", 2)
     {
         public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync) => action(ReindexCancellationToken);
+    }
+
+    private sealed class LegacyBaseCall(ElasticConfiguration configuration) : VersionedIndex(configuration, "legacy", 2)
+    {
+        public int Calls { get; private set; }
+        public CancellationToken ObservedToken { get; private set; }
+
+        public override Task<int> GetCurrentVersionAsync() => Task.FromResult(Version);
+
+        public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
+        {
+            Assert.Equal(1, ++Calls);
+            ObservedToken = ReindexCancellationToken;
+            return base.ReindexAsync();
+        }
     }
 
     private static ReindexWorkItem WorkItem() => new() { Alias = "alias", OldIndex = "source", NewIndex = "dest" };

@@ -27,10 +27,10 @@ public interface IIndex : IDisposable
     Task MaintainAsync(bool includeOptionalTasks = true);
     Task DeleteAsync();
     /// <summary>Reindexes using the original CLR contract, including third-party implementations.</summary>
-    Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync);
+    Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null);
 
     /// <summary>Reindexes with cancellation. Legacy implementations are checked before invocation.</summary>
-    Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
+    Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         return ReindexAsync(progressCallbackAsync);

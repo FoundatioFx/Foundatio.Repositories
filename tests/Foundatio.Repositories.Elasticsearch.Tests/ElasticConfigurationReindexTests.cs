@@ -108,7 +108,7 @@ public sealed class ElasticConfigurationReindexTests
 
         public override Task MaintainAsync(bool includeOptionalTasks = true) => Task.CompletedTask;
 
-        public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
+        public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync, CancellationToken cancellationToken)
         {
             ReindexCalls++;
             reindex?.Invoke(cancellationToken);

@@ -647,7 +647,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     {
         public int ReindexAttempts { get; private set; }
 
-        public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
+        public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync, CancellationToken cancellationToken)
         {
             ReindexAttempts++;
             throw new ReindexIncompleteException(VersionedName, VersionedName, "simulated post-cutover shortfall");
