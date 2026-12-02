@@ -435,7 +435,14 @@ public class VersionedIndex : Index, IVersionedIndex
 
             string indexAliasName = GetIndexByDate(indexDate);
             int currentVersion = entry.Value.Aliases?.ContainsKey(indexAliasName) is true ? indexVersion : -1;
-            indices.Add(new IndexInfo { DateUtc = indexDate, Index = indexName, Version = indexVersion, CurrentVersion = currentVersion });
+            indices.Add(new IndexInfo
+            {
+                DateUtc = indexDate,
+                Index = indexName,
+                Version = indexVersion,
+                CurrentVersion = currentVersion,
+                IsOwnedForMaintenance = !HasMultipleIndexes || MatchesWildcardDeleteTarget(indexName, entry.Value.Aliases)
+            });
         }
 
         indices = indices.OrderBy(i => i.DateUtc).ToList();
@@ -474,6 +481,8 @@ public class VersionedIndex : Index, IVersionedIndex
         public int Version { get; init; }
         public int CurrentVersion { get; set; } = -1;
         public DateTime DateUtc { get; init; }
+        // A GetIndexesAsync override can supply its own explicitly selected partitions.
+        internal bool IsOwnedForMaintenance { get; init; } = true;
     }
 }
 

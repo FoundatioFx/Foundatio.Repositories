@@ -145,6 +145,30 @@ public partial class IndexCompatibilityTests
     }
 
     [Fact]
+    public async Task MaintainAsync_WithExpiredCustomPartition_PreservesUnownedHiddenIndex()
+    {
+        // Arrange
+        var invoker = new SequenceRequestInvoker(
+            new StubResponse(200, """
+                {"logs-v1-2024.01.01-archive":{"aliases":{"logs-2024.01.01":{}}},
+                 "logs-v1-2024.01.01-unrelated":{"settings":{"index":{"hidden":"true"}},"aliases":{}}}
+                """),
+            new StubResponse(200, """{"acknowledged":true}""", Request: "POST /_aliases"),
+            new StubResponse(200, """{"acknowledged":true}""", Request: "DELETE /logs-v1-2024.01.01-archive"));
+        using var configuration = new RequestInvokerElasticConfiguration(invoker);
+        using var index = new CustomDateIndex(configuration) { MaxIndexAge = TimeSpan.FromDays(1) };
+        configuration.AddIndex(index);
+
+        // Act
+        await index.MaintainAsync();
+
+        // Assert
+        Assert.Contains("DELETE /logs-v1-2024.01.01-archive", invoker.Requests);
+        Assert.DoesNotContain("DELETE /logs-v1-2024.01.01-unrelated", invoker.Requests);
+        Assert.Equal(0, invoker.RemainingResponses);
+    }
+
+    [Fact]
     public async Task DeleteAsync_WithWildcard_DoesNotRequestClosedIndexes()
     {
         // Arrange
