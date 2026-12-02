@@ -256,6 +256,7 @@ public sealed class DailyEmployeeIndexWithReindexScripts : DailyIndex<Employee>
         AddAlias($"{Name}-last7days", TimeSpan.FromDays(7));
         AddAlias($"{Name}-last30days", TimeSpan.FromDays(30));
         AddReindexScript(2, "ctx._source.companyName = 'daily-scripted';");
+        AddReindexScript(3, "ctx._source.companyName += '-v3';");
     }
 
     public override void ConfigureIndex(CreateIndexRequestDescriptor idx)

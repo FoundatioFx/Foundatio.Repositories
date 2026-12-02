@@ -2550,6 +2550,43 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ResumeScriptedDailyReindexAfterRetainingFirstPartitionAsync()
+    {
+        // Arrange
+        using var previous = new DailyEmployeeIndexWithReindexScripts(_configuration, 2);
+        using var current = new DailyEmployeeIndexWithReindexScripts(_configuration, 3) { DiscardIndexesOnReindex = false };
+        await previous.DeleteAsync();
+        await using AsyncDisposableAction cleanup = new(() => previous.DeleteAsync());
+        await previous.ConfigureAsync();
+        var today = _configuration.TimeProvider.GetUtcNow().UtcDateTime;
+        var yesterday = today.AddDays(-1);
+        using var repository = new EmployeeRepository(previous);
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: yesterday, companyName: "source"), o => o.ImmediateConsistency());
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: today, companyName: "source"), o => o.ImmediateConsistency());
+        await current.ConfigureAsync();
+        using var interruption = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => current.ReindexAsync((progress, _) =>
+        {
+            if (progress is 100)
+                interruption.Cancel();
+            return Task.CompletedTask;
+        }, interruption.Token));
+        Assert.Equal(current.GetVersionedIndex(yesterday), await GetAliasTargetsAsync(current.GetIndex(yesterday)));
+        Assert.Equal(previous.GetVersionedIndex(today), await GetAliasTargetsAsync(current.GetIndex(today)));
+        Assert.True((await _client.Indices.ExistsAsync(previous.GetVersionedIndex(yesterday), cancellationToken: TestCancellationToken)).Exists);
+
+        // Act
+        await current.ReindexAsync(cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal(current.GetVersionedIndex(today), await GetAliasTargetsAsync(current.GetIndex(today)));
+        using var upgraded = new EmployeeRepository(current);
+        var results = await upgraded.GetAllAsync();
+        Assert.Equal(2, results.Documents.Count);
+        Assert.All(results.Documents, employee => Assert.Equal("source-v3", employee.CompanyName));
+    }
+
+    [Fact]
     public async Task MaintainTimeSeriesIndexAfterReindexPreservesSearchAliasesAsync()
     {
         // Arrange

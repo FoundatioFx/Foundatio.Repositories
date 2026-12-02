@@ -170,6 +170,8 @@ Before cutover, caller cancellation is observed and cleanup uses independent bou
 
 Progress callbacks can abort a reindex before alias promotion. After promotion is acknowledged, callback failures are logged and reconciliation continues. Lock renewal failures still stop the operation.
 
+When resuming a scripted daily or monthly migration with retained sources, Foundatio uses the physical source version to select the original scripts. Durable completion and current alias ownership still determine whether a partition can be skipped.
+
 Progress callbacks execute inside the migration and participate in lock renewal. Keep them fast and reliable; do not couple optional UI/telemetry delivery to a failing network call that throws through the migration. Callback exceptions are not rollback instructions. A callback failure after promotion, source cleanup, or completion persistence can produce an exception after irreversible work already succeeded.
 
 ## Recovery procedure

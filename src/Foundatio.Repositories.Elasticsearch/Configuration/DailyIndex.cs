@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Linq.Expressions;
-using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
@@ -266,7 +265,7 @@ public class DailyIndex : VersionedIndex
                 OldIndex = index.Index,
                 NewIndex = GetVersionedIndex(GetIndexDate(index.Index), Version),
                 Alias = Name,
-                Script = GetReindexScripts(index.CurrentVersion),
+                Script = GetReindexScripts(index.Version),
                 TimestampField = GetTimeStampField(),
                 ReindexBatchSize = ReindexBatchSize,
                 ReindexRequestsPerSecond = ReindexRequestsPerSecond,
