@@ -493,9 +493,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                         searchDescriptor.Scroll(options.GetSnapshotLifetime());
                         break;
                     case PagingStrategy.SearchAfterPointInTime:
-                        searchDescriptor.Indices(null);
-                        searchDescriptor.IgnoreUnavailable(null);
-                        await ConfigurePointInTimeAsync(searchDescriptor, query, options).AnyContext();
+                        await ConfigurePointInTimeAsync(searchDescriptor, options).AnyContext();
                         pointInTime = options.GetPointInTimeState();
                         pagingState = pointInTime;
                         break;
@@ -911,25 +909,24 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         return ConfigureSearchDescriptorAsync(new SearchRequestDescriptor<T>(), query, options);
     }
 
-    private async Task ConfigurePointInTimeAsync(SearchRequestDescriptor<T> search, IRepositoryQuery query, ICommandOptions options)
+    private async Task ConfigurePointInTimeAsync(SearchRequestDescriptor<T> search, ICommandOptions options)
     {
         string? pointInTimeId = options.GetPointInTimeId();
         if (String.IsNullOrEmpty(pointInTimeId))
         {
             // The repository opened this point-in-time, so it owns its lifecycle and must auto-close it once paging completes.
             // A caller-supplied point-in-time id is owned by the caller and is never auto-closed.
-            pointInTimeId = await OpenPointInTimeAsync(query, options).AnyContext();
+            SearchRequest request = search;
+            pointInTimeId = await OpenPointInTimeAsync(request.Indices ?? Indices.All, options).AnyContext();
             options.RepositoryOwnedPointInTimeId(pointInTimeId);
         }
 
-        search.Pit(new PointInTimeReference(pointInTimeId) { KeepAlive = options.GetSnapshotLifetime().ToElasticDuration() });
+        search.Indices(null).IgnoreUnavailable(null)
+            .Pit(new PointInTimeReference(pointInTimeId) { KeepAlive = options.GetSnapshotLifetime().ToElasticDuration() });
     }
 
-    private async Task<string> OpenPointInTimeAsync(IRepositoryQuery query, ICommandOptions options)
+    private async Task<string> OpenPointInTimeAsync(Indices index, ICommandOptions options)
     {
-        string[] indices = ElasticIndex.GetIndexesByQuery(query);
-        Indices index = indices?.Length > 0 ? Indices.Parse(String.Join(",", indices)) : Indices.All;
-
         var response = await _client.OpenPointInTimeAsync(index, p => p
             .IgnoreUnavailable(true)
             .KeepAlive(options.GetSnapshotLifetime().ToElasticDuration())).AnyContext();
