@@ -383,7 +383,7 @@ public abstract partial class ElasticRepositoryBase<T>
                 }
             }, ct).AnyContext();
             _logger.LogRequest(response, options.GetQueryLogLevel());
-            return ClassifiedBulkResult.From(response).ToWriteResults(pending.Count);
+            return BulkResult.From(response).ToWriteResults(pending.Count);
         }, null, DisposedCancellationToken);
     }
 

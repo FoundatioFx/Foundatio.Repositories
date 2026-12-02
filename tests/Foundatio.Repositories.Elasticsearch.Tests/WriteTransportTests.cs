@@ -77,6 +77,8 @@ public sealed class WriteTransportTests
     [InlineData("PartialPatch")]
     [InlineData("BulkPatch")]
     [InlineData("PipelinePatch")]
+    [InlineData("PatchAllByQuery")]
+    [InlineData("RemoveAllByQuery")]
     public async Task WriteAsync_WithGatewayFailure_DoesNotRetryOnAnotherNode(string operation)
     {
         // Arrange
@@ -361,6 +363,8 @@ public sealed class WriteTransportTests
     [InlineData("PartialPatch")]
     [InlineData("BulkPatch")]
     [InlineData("PipelinePatch")]
+    [InlineData("PatchAllByQuery")]
+    [InlineData("RemoveAllByQuery")]
     public async Task WriteAsync_WithPingNotFoundAndAuditDisabled_RejectsTheUnsentWrite(string operation)
     {
         using var configuration = new TestConfiguration(200, enablePings: true, disableAuditTrail: true);
@@ -479,6 +483,8 @@ public sealed class WriteTransportTests
             "PartialPatch" => repository.PatchAsync("one", new PartialPatch(new { count = 1 }), o => o.Retry(retry)),
             "BulkPatch" => repository.PatchAsync(new Ids(new[] { "one", "two" }), new ScriptPatch("ctx._source.count++"), o => o.Retry(retry)),
             "PipelinePatch" => repository.PatchAsync("one", new ScriptPatch("ctx._source.count++"), o => o.Retry(retry)),
+            "PatchAllByQuery" => repository.PatchAllAsync(q => q, new ScriptPatch("ctx._source.count++"), o => o.UseUpdateByQuery().Retry(retry)),
+            "RemoveAllByQuery" => repository.RemoveAllAsync(q => q, o => o.Retry(retry)),
             _ => throw new ArgumentOutOfRangeException(nameof(operation))
         };
     }

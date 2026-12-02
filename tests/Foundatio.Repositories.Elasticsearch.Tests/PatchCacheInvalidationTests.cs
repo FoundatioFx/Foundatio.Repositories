@@ -413,6 +413,30 @@ public sealed class PatchCacheInvalidationTests
         Assert.Equal("source-id", shared.Id);
     }
 
+    [Fact]
+    public async Task RemoveAllAsync_WhenSelectedSourceIdNamesAnotherDocument_DeletesSelectedMetadataIdentity()
+    {
+        using var cache = new RecordingCache();
+        using var configuration = new TestConfiguration(cache);
+        using var repository = new TestRepository(configuration);
+        Assert.True(await repository.PatchAsync(new Id("one"), new PartialPatch(new { id = "two" }), options => options.Retry(0)));
+        repository.PublishedIds.Clear();
+        var removedSources = new List<string>();
+        repository.DocumentsRemoved.AddSyncHandler((_, args) => removedSources.AddRange(args.Documents.Select(document => document.Id)));
+
+        long removed = await repository.RemoveAllAsync(new RepositoryQuery<TestDocument>().Id("one"), new CommandOptions().Cache(false).Retry(0).PageLimit(10));
+
+        Assert.Equal(1, removed);
+        Assert.Equal(new[] { "one" }, configuration.Invoker.SearchedIds);
+        Assert.Equal(new[] { "one" }, configuration.Invoker.Deletes);
+        Assert.Equal(new[] { "one" }, repository.PublishedIds);
+        Assert.Equal(new[] { "two" }, removedSources);
+        Assert.Null(await repository.GetByIdAsync(new Id("one"), options => options.Cache(false)));
+        var unrelated = await repository.GetByIdAsync(new Id("two"), options => options.Cache(false));
+        Assert.NotNull(unrelated);
+        Assert.Equal("before", unrelated.Value);
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, false, true)]
