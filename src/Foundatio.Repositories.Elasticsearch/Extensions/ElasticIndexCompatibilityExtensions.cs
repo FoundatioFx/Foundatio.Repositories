@@ -86,6 +86,10 @@ internal static class ElasticIndexCompatibilityExtensions
             && alias.SearchRouting is null;
     }
 
+    internal static bool HasCanonicalCompatibilityAlias(this IReadOnlyDictionary<string, AliasDefinition> aliases, string aliasName)
+        => aliases.TryGetValue(aliasName, out var alias)
+            && alias is { IsWriteIndex: null, Filter: null, IndexRouting: null, Routing: null, SearchRouting: null };
+
     internal static IndexState RequireSingleResolvedIndexState(this GetIndexResponse response, string requestedName)
     {
         ArgumentNullException.ThrowIfNull(response);

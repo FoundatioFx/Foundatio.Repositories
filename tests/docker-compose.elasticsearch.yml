@@ -1,7 +1,7 @@
 x-elasticsearch: &elasticsearch
   image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTICSEARCH_VERSION:-9.5.0}
   environment: &cluster
-    cluster.name: foundatio-repositories-ci
+    cluster.name: ${ELASTICSEARCH_CLUSTER_NAME:-foundatio-repositories-ci}
     discovery.seed_hosts: es1,es2
     cluster.initial_master_nodes: es1,es2
     xpack.security.enabled: "false"

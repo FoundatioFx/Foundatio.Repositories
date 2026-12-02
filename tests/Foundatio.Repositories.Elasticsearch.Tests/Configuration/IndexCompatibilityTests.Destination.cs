@@ -110,6 +110,7 @@ public partial class IndexCompatibilityTests
     {
         // Arrange
         var invoker = new SequenceRequestInvoker(
+            new StubResponse(404, "{}", Request: PromotionIntentRequest("events")),
             new StubResponse(404, "", Request: "HEAD /reindexed-v9-events"),
             new StubResponse(200, """{"events":{"aliases":{},"mappings":{},"settings":{}}}""", Request: "GET /events"),
             new StubResponse(200, """{"events":{"settings":{}}}""", Request: "GET /events/_settings"));
@@ -130,7 +131,7 @@ public partial class IndexCompatibilityTests
         Assert.Contains("reserved", exception.Message, StringComparison.Ordinal);
         Assert.Contains(sibling.Name, exception.Message, StringComparison.Ordinal);
         Assert.Equal(2, index.CompatibilityChecks);
-        Assert.Equal(["HEAD /reindexed-v9-events", "GET /events", "GET /events/_settings"], invoker.Requests);
+        Assert.Equal([PromotionIntentRequest("events"), "HEAD /reindexed-v9-events", "GET /events", "GET /events/_settings"], invoker.Requests);
         Assert.Equal(0, invoker.RemainingResponses);
     }
 
@@ -141,6 +142,7 @@ public partial class IndexCompatibilityTests
     {
         // Arrange
         var invoker = new SequenceRequestInvoker(
+            new StubResponse(404, "{}", Request: PromotionIntentRequest("becomes-compatible")),
             new StubResponse(404, "", Request: "HEAD /reindexed-v9-becomes-compatible"),
             new StubResponse(200, """{"becomes-compatible":{"aliases":{},"mappings":{},"settings":{}}}""", Request: "GET /becomes-compatible"),
             new StubResponse(200, """{"becomes-compatible":{"settings":{}}}""", Request: "GET /becomes-compatible/_settings"));
@@ -154,7 +156,7 @@ public partial class IndexCompatibilityTests
 
         // Assert
         Assert.Equal(2, index.CompatibilityChecks);
-        Assert.Equal(3, invoker.Requests.Count);
+        Assert.Equal(4, invoker.Requests.Count);
         Assert.Equal(0, invoker.RemainingResponses);
     }
 

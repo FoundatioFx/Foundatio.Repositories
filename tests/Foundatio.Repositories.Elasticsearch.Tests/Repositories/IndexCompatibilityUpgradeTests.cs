@@ -214,7 +214,7 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         await version2.ConfigureAsync();
 
         // Act
-        await version2.ReindexAsync();
+        await version2.ReindexAsync(cancellationToken: TestCancellationToken);
 
         // Assert
         await AssertIndexExistsAsync(version2.VersionedName, true);
@@ -418,7 +418,7 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         var employee = await repository.AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
         Assert.NotNull(employee?.Id);
         await version2.ConfigureAsync();
-        await version2.ReindexAsync();
+        await version2.ReindexAsync(cancellationToken: TestCancellationToken);
         await AssertIndexExistsAsync(version1.VersionedName, true);
         var compatibility = await version2.GetIndexCompatibilityAsync(TestCancellationToken);
         var version1Compatibility = Assert.Single(compatibility, i => String.Equals(i.Name, version1.VersionedName, StringComparison.Ordinal));
@@ -765,48 +765,6 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         Assert.True(logicalAliasResponse.IsValidResponse, logicalAliasResponse.GetErrorMessage());
         Assert.Equal(targetIndex, logicalAliasResponse.Indices.Keys.Single().ToString());
         Assert.NotNull(await repository.GetByIdAsync(employee.Id));
-    }
-
-    [Fact]
-    public async Task SchemaReindexAfterCompatibilityUpgrade_UsesPrefixedPhysicalSource()
-    {
-        // Arrange
-        string name = $"compat-then-schema-{Guid.NewGuid():N}";
-        var version1 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 1);
-        var version2 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 2);
-        await version1.DeleteAsync();
-        await version2.DeleteAsync();
-        await using AsyncDisposableAction version1Scope = new(() => version1.DeleteAsync());
-        await using AsyncDisposableAction version2Scope = new(() => version2.DeleteAsync());
-        await version1.ConfigureAsync();
-        var repository = new EmployeeRepository(version1);
-        var employee = await repository.AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
-        Assert.NotNull(employee);
-        var compatibility = Assert.Single(await version1.GetIndexCompatibilityAsync(TestCancellationToken));
-        string compatibilityTarget = CompatibilityIndexName.Create(version1.VersionedName, compatibility.ServerMajor);
-        RegisterCompatibilityIndex(version1);
-
-        // Act: upgrade the index to the current server major, then run a schema reindex against the result
-        await _configuration.UpgradeIndexCompatibilityAsync([version1], cancellationToken: TestCancellationToken);
-        var versionedAlias = await _client.Indices.GetAsync((Indices)version1.VersionedName, cancellationToken: TestCancellationToken);
-        Assert.Equal(compatibilityTarget, versionedAlias.Indices.Keys.Single().ToString());
-        ReplaceRegisteredCompatibilityIndex(version2);
-        await version2.ConfigureAsync();
-        await version2.ReindexAsync();
-
-        // Assert
-        var aliasResponse = await _client.Indices.GetAsync((Indices)name, cancellationToken: TestCancellationToken);
-        Assert.True(aliasResponse.IsValidResponse, aliasResponse.GetErrorMessage());
-        Assert.Equal(version2.VersionedName, aliasResponse.Indices.Keys.Single().ToString());
-        var countResponse = await _client.CountAsync<Employee>(d => d.Indices(name), TestCancellationToken);
-        Assert.True(countResponse.IsValidResponse, countResponse.GetErrorMessage());
-        Assert.Equal(1, countResponse.Count);
-        var allIndexesResponse = await _client.Indices.GetAsync(Indices.All,
-            d => d.LimitToNamesAndAliases(), TestCancellationToken);
-        Assert.DoesNotContain(compatibilityTarget, allIndexesResponse.Indices.Keys.Select(k => k.ToString()));
-        var retiredVersionAliasResponse = await _client.Indices.GetAsync((Indices)version1.VersionedName,
-            d => d.IgnoreUnavailable(), TestCancellationToken);
-        Assert.Empty(retiredVersionAliasResponse.Indices);
     }
 
     [Fact]

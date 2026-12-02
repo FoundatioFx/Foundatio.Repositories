@@ -16,5 +16,8 @@ jobs:
     secrets: inherit
     with:
       new-test-runner: true
-      compose-command: docker compose -f tests/docker-compose.elasticsearch.yml up -d --wait --wait-timeout 180
+      compose-command: |
+        export ELASTICSEARCH_CLUSTER_NAME="foundatio-repositories-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        docker compose -f tests/docker-compose.elasticsearch.yml up -d --wait --wait-timeout 180
+        printf 'FOUNDATIO_TEST_CLUSTER=%s\nELASTICSEARCH_URL=http://127.0.0.1:9200\n' "$ELASTICSEARCH_CLUSTER_NAME" >> "$GITHUB_ENV"
       minimum-major-minor: '8.0'
