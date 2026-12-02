@@ -32,17 +32,20 @@ namespace Foundatio.Repositories.Elasticsearch;
 public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T>, ISearchableRepository<T> where T : class, IIdentity, new()
 {
     protected readonly IMessagePublisher? _messagePublisher;
+    private readonly bool _hasUpdatedUtcFieldPathOverride;
 
     protected ElasticRepositoryBase(IIndex index) : base(index)
     {
         _messagePublisher = index.Configuration.MessageBus;
         NotificationsEnabled = _messagePublisher != null;
+        // The native name is a literal source member; existing overrides retain their dot-path semantics.
+        _hasUpdatedUtcFieldPathOverride = HasDates && ((Func<string>)GetUpdatedUtcFieldPath).Method.DeclaringType != typeof(ElasticRepositoryBase<T>);
 
         if (_idField is not null)
             AddRequiredField(_idField);
 
         if (HasCreatedDate)
-            AddRequiredField(e => ((IHaveCreatedDate)e).CreatedUtc);
+            AddRequiredField(DocumentFields<T>.CreatedUtc!);
 
         if (HasDates && _updatedUtcField is not null)
             AddRequiredField(_updatedUtcField);
@@ -2319,6 +2322,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// Sets date properties on the document for Add, Save, and ActionPatch/JsonPatch-bulk operations.
     /// Override to handle custom date fields (e.g., <c>IHaveDateMetaData.MetaData.DateUpdatedUtc</c>).
     /// </summary>
+    /// <remarks>Dates are set on the typed model, so its configured source member converters apply when serialized.</remarks>
     protected virtual void SetDocumentDates(T document, TimeProvider timeProvider)
     {
         if (document is IHaveDates datesDoc)
@@ -2345,13 +2349,16 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// so a writer whose clock is behind cannot rewind it. Skips injection if the caller already provided
     /// the parameter (logged at Debug level).
     /// </summary>
+    /// <remarks>The UTC parameter uses ISO 8601 by default; source converters on the target model member do not
+    /// control script parameters. When supplying the parameter explicitly, the caller's script must assign it.</remarks>
     protected virtual ScriptPatch ApplyDateTracking(ScriptPatch script)
     {
         if (!HasDateTracking)
             return script;
 
         var fieldPath = GetUpdatedUtcFieldPath();
-        var lastDotIndex = fieldPath.LastIndexOf('.');
+        var literalField = HasDates && !_hasUpdatedUtcFieldPathOverride;
+        var lastDotIndex = literalField ? -1 : fieldPath.LastIndexOf('.');
         var paramKey = lastDotIndex >= 0 ? fieldPath[(lastDotIndex + 1)..] : fieldPath;
 
         if (script.Params is { } existingParams && existingParams.ContainsKey(paramKey))
@@ -2360,7 +2367,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             return script;
         }
 
-        var scriptSuffix = BuildDateTrackingScript(fieldPath, paramKey);
+        var scriptSuffix = BuildDateTrackingScript(fieldPath, paramKey, literalField);
         var patchParams = script.Params is { } existing
             ? new Dictionary<string, object>(existing)
             : new Dictionary<string, object>();
@@ -2368,14 +2375,16 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         // Date tracking is appended AFTER the user's script. This is safe for noop detection
         // because ES evaluates ctx.op after the entire script executes — if the user set
-        // ctx.op = 'none', the write is skipped regardless of source modifications.
+        // ctx.op = 'noop', the write is skipped regardless of source modifications.
         return new ScriptPatch($"{script.Script} {scriptSuffix}") { Params = patchParams };
     }
 
     /// <summary>
     /// Injects the updated timestamp into a <see cref="PartialPatch"/> by adding the field to the
-    /// serialized document. Skips injection if the caller already provided the field (logged at Debug level).
+    /// serialized document. Skips injection if the caller provided a non-null field value (logged at Debug level).
     /// </summary>
+    /// <remarks>The injected value is UTC ISO 8601 and does not use the target model member's source converter.
+    /// For another stored date representation, supply the timestamp explicitly in that representation.</remarks>
     protected virtual PartialPatch ApplyDateTracking(PartialPatch patch)
     {
         if (!HasDateTracking)
@@ -2388,14 +2397,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (partialDoc is not JsonObject partialObject)
             return patch;
 
-        if (GetNestedJsonNode(partialObject, fieldPath) is not null)
+        var literalField = HasDates && !_hasUpdatedUtcFieldPathOverride;
+        if (GetNestedJsonNode(partialObject, fieldPath, literalField) is not null)
         {
             _logger.LogDebug("Skipping automatic {FieldPath} injection; caller already provided it", fieldPath);
             return patch;
         }
 
         SetNestedJsonNodeValue(partialObject, fieldPath,
-            JsonValue.Create(ElasticIndex.Configuration.TimeProvider.GetUtcNow().UtcDateTime));
+            JsonValue.Create(ElasticIndex.Configuration.TimeProvider.GetUtcNow().UtcDateTime), literalField);
 
         return new PartialPatch(ToDictionary(partialObject));
     }
@@ -2404,6 +2414,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// Sets the updated timestamp on a <see cref="JsonNode"/> document (used by single-doc JsonPatch).
     /// Supports nested dot-path fields.
     /// </summary>
+    /// <remarks>The injected value is UTC ISO 8601 and does not use the target model member's source converter.
+    /// Use <see cref="ActionPatch{T}"/> when a single-document patch needs typed model date serialization.</remarks>
     protected virtual void ApplyDateTracking(JsonNode target)
     {
         if (!HasDateTracking)
@@ -2412,14 +2424,17 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var fieldPath = GetUpdatedUtcFieldPath();
 
         SetNestedJsonNodeValue(target, fieldPath,
-            JsonValue.Create(ElasticIndex.Configuration.TimeProvider.GetUtcNow().UtcDateTime));
+            JsonValue.Create(ElasticIndex.Configuration.TimeProvider.GetUtcNow().UtcDateTime), HasDates && !_hasUpdatedUtcFieldPathOverride);
     }
 
-    private static string BuildDateTrackingScript(string fieldPath, string paramKey)
+    private static string BuildDateTrackingScript(string fieldPath, string paramKey, bool literalField)
     {
-        // A missing parent object reads as null instead of throwing.
-        var currentValuePath = $"ctx._source.{fieldPath.Replace(".", "?.")}";
-        var assignment = BuildNestedAssignmentScript(fieldPath, paramKey);
+        string currentValuePath = "ctx._source";
+        foreach (string field in literalField ? [fieldPath] : fieldPath.Split('.'))
+            currentValuePath += $"?.get('{EscapeScriptKey(field)}')";
+
+        string assignment = BuildNestedAssignmentScript(fieldPath, paramKey, literalField);
+        string parameter = $"params{ScriptMemberAccess(paramKey)}";
 
         // Painless rejects a local that shadows one declared by the caller's script, so the locals use unlikely names.
         // A null, missing, or unparseable stored value is overwritten, matching the previous unconditional assignment.
@@ -2431,7 +2446,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 Instant __foundatioUpdated = __foundatioUpdatedValue instanceof Number
                   ? Instant.ofEpochMilli(((Number)__foundatioUpdatedValue).longValue())
                   : Instant.parse(__foundatioUpdatedValue.toString());
-                __foundatioSetUpdated = __foundatioUpdated.isBefore(Instant.parse(params.{{paramKey}}.toString()));
+                __foundatioSetUpdated = __foundatioUpdated.isBefore(Instant.parse({{parameter}}.toString()));
               } catch (Exception __foundatioDateError) {}
             }
             if (__foundatioSetUpdated) {
@@ -2440,11 +2455,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             """;
     }
 
-    private static string BuildNestedAssignmentScript(string fieldPath, string paramKey)
+    private static string BuildNestedAssignmentScript(string fieldPath, string paramKey, bool literalField)
     {
         var dotIndex = fieldPath.IndexOf('.');
-        if (dotIndex < 0)
-            return $"ctx._source.{fieldPath} = params.{paramKey};";
+        if (literalField || dotIndex < 0)
+            return $"ctx._source{ScriptMemberAccess(fieldPath)} = params{ScriptMemberAccess(paramKey)};";
 
         var sb = new System.Text.StringBuilder();
         var prefix = "ctx._source";
@@ -2456,21 +2471,38 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (dotIndex < 0)
                 break;
 
-            var segment = remaining[..dotIndex];
-            sb.Append("if (").Append(prefix).Append('.').Append(segment)
-              .Append(" == null) { ").Append(prefix).Append('.').Append(segment)
+            prefix = $"{prefix}{ScriptMemberAccess(remaining[..dotIndex])}";
+            sb.Append("if (").Append(prefix)
+              .Append(" == null) { ").Append(prefix)
               .Append(" = [:]; } ");
-            prefix = $"{prefix}.{segment}";
             remaining = remaining[(dotIndex + 1)..];
         }
 
-        sb.Append(prefix).Append('.').Append(remaining)
-          .Append(" = params.").Append(paramKey).Append(';');
+        sb.Append(prefix).Append(ScriptMemberAccess(remaining))
+          .Append(" = params").Append(ScriptMemberAccess(paramKey)).Append(';');
         return sb.ToString();
     }
 
-    private static JsonNode? GetNestedJsonNode(JsonNode? node, string dotPath)
+    private static string ScriptMemberAccess(ReadOnlySpan<char> name)
     {
+        bool isIdentifier = name.Length > 0 && (Char.IsAsciiLetter(name[0]) || name[0] is '_');
+        for (int i = 1; isIdentifier && i < name.Length; i++)
+            isIdentifier = Char.IsAsciiLetterOrDigit(name[i]) || name[i] is '_';
+
+        if (isIdentifier)
+            return $".{name}";
+
+        return $"['{EscapeScriptKey(name)}']";
+    }
+
+    private static string EscapeScriptKey(ReadOnlySpan<char> name) =>
+        name.ToString().Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);
+
+    private static JsonNode? GetNestedJsonNode(JsonNode? node, string dotPath, bool literalField)
+    {
+        if (literalField)
+            return (node as JsonObject)?[dotPath];
+
         var remaining = dotPath.AsSpan();
 
         while (remaining.Length > 0)
@@ -2491,8 +2523,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return node;
     }
 
-    private static void SetNestedJsonNodeValue(JsonNode node, string dotPath, JsonNode value)
+    private static void SetNestedJsonNodeValue(JsonNode node, string dotPath, JsonNode value, bool literalField)
     {
+        if (literalField)
+        {
+            if (node is JsonObject obj)
+                obj[dotPath] = value;
+            return;
+        }
+
         var remaining = dotPath.AsSpan();
 
         while (true)
