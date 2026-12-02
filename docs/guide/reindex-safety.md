@@ -84,6 +84,8 @@ The destination must be **exclusively owned by this migration** until promotion:
 
 Keep mappings, scripts, ingest pipelines, and their dependencies stable for both passes and recovery. A pipeline can run even when `ReindexWorkItem.Script` is null; review the destination's default/final pipelines. An identity-changing or document-dropping pipeline is not covered by unscripted membership reconciliation. Do not infer support merely because aggregate counts happen to match.
 
+Before a default full copy, each existing destination document must still exist in the source with the same ID and routing. A missing document stops the copy and leaves both indexes intact. A scripted default full copy requires an empty destination because a script can change document identities or skip documents. Use a fresh, configured destination or quiesced reconciliation to recover. Explicit `StartUtc` ranges retain existing destination documents outside the requested copy.
+
 Quiesced `StartUtc` is rejected because a partial source range cannot establish the full-copy contract. Scripted output must be deterministic, remain in the named destination, and produce unique output identities. Do not use a new script, destination generation, or quiesce flag to “approve” an earlier unknown result.
 
 ## Why blocking starts at the second pass

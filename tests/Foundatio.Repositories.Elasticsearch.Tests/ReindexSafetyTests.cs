@@ -30,16 +30,19 @@ public sealed class ReindexSafetyTests
     }
 
     [Theory]
-    [InlineData(-1)]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    public async Task DefaultCleanup_RequiresCompleteRefreshAndCountEvidence(int failedStep)
+    [InlineData(-1, 5)]
+    [InlineData(-1, 4)]
+    [InlineData(-1, 6)]
+    [InlineData(0, 5)]
+    [InlineData(1, 5)]
+    [InlineData(2, 5)]
+    [InlineData(3, 5)]
+    public async Task DefaultCleanup_RequiresCompleteAndMatchingCounts(int failedStep, int destinationCount)
     {
         const string refresh = """{"_shards":{"total":1,"successful":1,"failed":0}}""";
         const string count = """{"count":5,"_shards":{"total":1,"successful":1,"failed":0}}""";
-        var responses = new[] { (200, refresh), (200, refresh), (200, count), (200, count) };
+        string destination = $$$"""{"count":{{{destinationCount}}},"_shards":{"total":1,"successful":1,"failed":0}}""";
+        var responses = new[] { (200, refresh), (200, refresh), (200, destination), (200, count) };
         if (failedStep >= 0)
             responses[failedStep] = (200, """{"count":5,"_shards":{"total":1,"successful":0,"failed":1}}""");
         int requests = 0;
@@ -52,7 +55,7 @@ public sealed class ReindexSafetyTests
 
         bool mayDeleteSource = await (Task<bool>)method.Invoke(reindexer, [WorkItem(), progress, TestContext.Current.CancellationToken])!;
 
-        Assert.Equal(failedStep < 0, mayDeleteSource);
+        Assert.Equal(failedStep < 0 && destinationCount == 5, mayDeleteSource);
         Assert.Equal(failedStep < 0 ? 4 : failedStep + 1, requests);
     }
 

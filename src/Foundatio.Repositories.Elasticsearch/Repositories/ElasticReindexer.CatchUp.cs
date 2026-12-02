@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -317,6 +318,27 @@ public partial class ElasticReindexer
     /// </summary>
     private const int DELETE_RECONCILE_BATCH_SIZE = 1000;
 
+    /// <summary>A full source recopy can overwrite existing keys, but cannot remove keys left by an earlier attempt.</summary>
+    private async Task VerifyExistingDestinationAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
+    {
+        if (await GetDocumentCountAsync(workItem.NewIndex, cancellationToken).AnyContext() is 0)
+            return;
+
+        if (!String.IsNullOrWhiteSpace(workItem.Script))
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
+                "a scripted full copy requires an empty destination or QuiesceSource to rebuild transformed output");
+
+        await foreach (var keys in ReadDestinationKeysAsync(workItem.NewIndex, cancellationToken).ConfigureAwait(false))
+        {
+            var missing = await GetIdsMissingFromSourceAsync(workItem.OldIndex, keys, cancellationToken).AnyContext();
+            if (missing.Count > 0)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
+                    "the destination contains documents absent from the source; use an empty destination or QuiesceSource to reconcile it");
+
+            await progressCallbackAsync(0, "Checking previously copied destination documents").AnyContext();
+        }
+    }
+
     /// <summary>Deletes destination identities absent from the blocked source, preserving custom routing.</summary>
     /// <remarks>
     /// Equal counts do not establish equal membership. Every destination batch is checked, and each lookup and
@@ -333,35 +355,16 @@ public partial class ElasticReindexer
 
         long deleted = 0;
         long examined = 0;
-        string? scrollId = null;
-
-        try
+        await foreach (var ids in ReadDestinationKeysAsync(workItem.NewIndex, cancellationToken).ConfigureAwait(false))
         {
-            while (true)
+            examined += ids.Count;
+            var missing = await GetIdsMissingFromSourceAsync(workItem.OldIndex, ids, cancellationToken).AnyContext();
+            if (missing.Count > 0)
             {
-                var (ids, nextScrollId) = await GetNextDestinationIdBatchAsync(workItem.NewIndex, scrollId, cancellationToken).AnyContext();
-                scrollId = nextScrollId;
-
-                if (ids.Count is 0)
-                    break;
-
-                examined += ids.Count;
-
-                var missing = await GetIdsMissingFromSourceAsync(workItem.OldIndex, ids, cancellationToken).AnyContext();
-                if (missing.Count > 0)
-                {
-                    await DeleteDocumentsAsync(workItem, missing, cancellationToken).AnyContext();
-                    deleted += missing.Count;
-                }
-
-                // Reported every batch, not just at the end. Callers renew the reindex lock on each progress
-                // report, so a long scan here would otherwise let the lock expire underneath the migration.
-                await progressCallbackAsync(96, $"Reconciling deletes: examined {examined:N0} of {destinationCount:N0}, removed {deleted:N0}").AnyContext();
+                await DeleteDocumentsAsync(workItem, missing, cancellationToken).AnyContext();
+                deleted += missing.Count;
             }
-        }
-        finally
-        {
-            await ClearScrollAsync(scrollId, CancellationToken.None).AnyContext();
+            await progressCallbackAsync(96, $"Reconciling deletes: examined {examined:N0} of {destinationCount:N0}, removed {deleted:N0}").AnyContext();
         }
 
         _logger.LogInformation("Reindex {OldIndex} -> {NewIndex}: Removed {Deleted:N0} document(s) from the destination that had been deleted from the source during the copy.",
@@ -369,6 +372,26 @@ public partial class ElasticReindexer
 
         await RefreshForCopyAsync(workItem, cancellationToken).AnyContext();
         await progressCallbackAsync(96, $"Reconciled {deleted:N0} delete(s) that happened during the copy").AnyContext();
+    }
+
+    private async IAsyncEnumerable<List<ReindexDocumentBatch.Key>> ReadDestinationKeysAsync(string index, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        string? scrollId = null;
+        try
+        {
+            while (true)
+            {
+                var (keys, nextScrollId) = await GetNextDestinationIdBatchAsync(index, scrollId, cancellationToken).AnyContext();
+                scrollId = nextScrollId;
+                if (keys.Count is 0)
+                    yield break;
+                yield return keys;
+            }
+        }
+        finally
+        {
+            await ClearScrollAsync(scrollId, CancellationToken.None).AnyContext();
+        }
     }
 
     /// <summary>Reads a complete scroll page, preserving custom routing in every document key.</summary>
@@ -496,22 +519,10 @@ public partial class ElasticReindexer
     private async Task ClearDestinationForScriptAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
     {
         await RefreshForCopyAsync(workItem, cancellationToken).AnyContext();
-        string? scrollId = null;
-        try
+        await foreach (var keys in ReadDestinationKeysAsync(workItem.NewIndex, cancellationToken).ConfigureAwait(false))
         {
-            while (true)
-            {
-                var (keys, nextScrollId) = await GetNextDestinationIdBatchAsync(workItem.NewIndex, scrollId, cancellationToken).AnyContext();
-                scrollId = nextScrollId;
-                if (keys.Count is 0)
-                    break;
-                await DeleteDocumentsAsync(workItem, keys, cancellationToken).AnyContext();
-                await progressCallbackAsync(92, "Clearing first-pass output before the scripted final copy").AnyContext();
-            }
-        }
-        finally
-        {
-            await ClearScrollAsync(scrollId, CancellationToken.None).AnyContext();
+            await DeleteDocumentsAsync(workItem, keys, cancellationToken).AnyContext();
+            await progressCallbackAsync(92, "Clearing first-pass output before the scripted final copy").AnyContext();
         }
         await RefreshForCopyAsync(workItem, cancellationToken).AnyContext();
         if (await GetDocumentCountAsync(workItem.NewIndex, cancellationToken).AnyContext() is not 0)
@@ -563,13 +574,12 @@ public partial class ElasticReindexer
         }
 
         await progressCallbackAsync(98, $"Old Docs: {sourceCount} New Docs: {destinationCount}").AnyContext();
-        if (destinationCount >= sourceCount)
+        if (destinationCount == sourceCount)
             return true;
 
-        long missing = sourceCount - destinationCount;
-        // Scripts and writes through the already-switched alias can legitimately reduce output cardinality.
-        _logger.LogWarning("Reindex of {OldIndex} -> {NewIndex} left the destination {MissingCount:N0} document(s) short ({OldCount:N0} -> {NewCount:N0}). This can be legitimate, so it is not treated as a failure, but {OldIndex} will not be deleted.",
-            workItem.OldIndex, workItem.NewIndex, missing, sourceCount, destinationCount, workItem.OldIndex);
+        // Scripts and writes through the already-switched alias can legitimately change cardinality.
+        _logger.LogWarning("Reindex of {OldIndex} -> {NewIndex} found different document counts ({OldCount:N0} -> {NewCount:N0}). Keeping the source for verification.",
+            workItem.OldIndex, workItem.NewIndex, sourceCount, destinationCount);
 
         return false;
     }

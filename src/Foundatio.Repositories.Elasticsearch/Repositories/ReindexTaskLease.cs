@@ -26,7 +26,7 @@ internal sealed class ReindexTaskLease : IAsyncDisposable
         _entry = entry;
     }
 
-    public static async Task<ReindexTaskLease> AcquireAsync(ElasticsearchClient client, ReindexWorkItem workItem, ILogger logger, CancellationToken cancellationToken)
+    public static async Task<ReindexTaskLease> AcquireAsync(ElasticsearchClient client, ReindexWorkItem workItem, ILogger logger, CancellationToken cancellationToken, Func<Task>? prepareCopyAsync = null)
     {
         string id = ReindexSafetyState.GetId("task", workItem.NewIndex);
         var previous = await ReindexSafetyState.ReadAsync(client, id, cancellationToken).AnyContext();
@@ -42,6 +42,10 @@ internal sealed class ReindexTaskLease : IAsyncDisposable
                     "an earlier server task could not be confirmed stopped; refusing an overlapping copy");
             await ReindexSafetyState.DeleteAsync(client, id, previous.OwnerToken, cancellationToken).AnyContext();
         }
+        // A previous task must have stopped before inspecting its output. A failed preflight has no dispatch intent.
+        if (prepareCopyAsync is not null)
+            await prepareCopyAsync().AnyContext();
+
         var entry = new ReindexSafetyState.Entry("task", workItem.OldIndex, workItem.NewIndex, workItem.Alias, String.Empty);
         // Persist dispatch intent BEFORE sending a non-idempotent asynchronous request. Missing task ID on
         // recovery is ambiguous, not evidence that no task started.

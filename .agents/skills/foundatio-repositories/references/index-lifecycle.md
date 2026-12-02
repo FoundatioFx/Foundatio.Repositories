@@ -457,9 +457,9 @@ The acquire timeout is deliberately short. A reindex holds the lock for minutes 
 
 ### Crash Recovery
 
-A client crash does not stop an asynchronous `_reindex` task or remove an index write block. The `foundatio-reindex-safety` journal records task dispatch intent and known task IDs, plus source-UUID-bound write-block intent/confirmation. The implementation checks its recorded task before another dispatch. Unknown task IDs remain fenced; cancellation acknowledgement alone is insufficient. Task 404 and one recorded ID do not prove that every retried/relocated task or delayed controller is stopped; the task-lineage and effective single-dispatch gates remain open. Proven same-generation migration blocks are recoverable; operator blocks and ambiguous ownership are not cleared automatically. Owner-token/OCC checks prevent stale journal mutations.
+A client crash does not stop an asynchronous `_reindex` task or remove an index write block. The `foundatio-reindex-safety` journal records task dispatch intent and known task IDs, plus source-UUID-bound write-block intent/confirmation. The implementation pins dispatch to one node and checks the recorded task before another dispatch. An unknown task ID or missing task response requires operator reconciliation. Proven same-generation migration blocks are recoverable; operator blocks and ambiguous ownership are not cleared automatically. Owner-token/OCC checks prevent stale journal mutations.
 
-A safe retry copies from the source again, without a destination timestamp watermark. An already-promoted destination without matching completion is not replayable in either mode. Configuration version discovery is not completion verification. See `docs/guide/reindex-safety.md` for operating assumptions and recovery steps.
+A safe retry copies from the source again, without a destination timestamp watermark. A default full copy accepts existing destination keys only when their IDs and routing still match the source. A scripted default full copy requires an empty destination. An already-promoted destination without matching completion is not replayable in either mode. Configuration version discovery is not completion verification. See `docs/guide/reindex-safety.md` for operating assumptions and recovery steps.
 
 ### Second-Pass Catch-Up
 

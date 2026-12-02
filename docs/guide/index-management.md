@@ -866,7 +866,7 @@ Completion attests to the selected mode's contract, not universal online consist
 
 #### Document counts are compared, but they are only a safety net
 
-**Non-blocking mode:** counts are advisory because traffic has already moved. A short destination or unreadable count keeps the source rather than requesting an unsafe replay. Equal counts can conceal different IDs, stale content, or resurrected documents; task accounting likewise proves only completion of the documents the task matched.
+**Non-blocking mode:** counts are advisory because traffic has already moved. A count mismatch or unreadable count keeps the source for verification. Equal counts can conceal different IDs, stale content, or resurrected documents. Task accounting measures the documents the task matched.
 
 **Quiesced mode:** counts are a hard pre-promotion gate after a full final copy and membership reconciliation. Expected output is `final total - final noops - final deleted`. Both missing and extra output documents fail verification. Scripted output is rebuilt from an empty, unpromoted destination before this gate. Required refreshes and incomplete shard responses fail closed.
 
@@ -1563,8 +1563,9 @@ is performing the same migration, so the loser logs and skips.
 
 A retried reindex recopies the source from the beginning. It previously narrowed the copy to documents newer
 than the newest document already in the destination, which could permanently skip documents an interrupted pass
-never reached. Recopying converges because reindex writes by document id, but a retry now costs a full copy
-rather than an incremental one. An explicit `ReindexWorkItem.StartUtc` bounds a default-mode pass only; it is rejected with quiescence and is not a safe substitute for a full-copy retry.
+never reached. A default full retry checks that previously copied IDs and routing values still exist in the
+source. A missing key stops the retry before copying. Scripted default copies require an empty destination.
+An explicit `ReindexWorkItem.StartUtc` bounds a default-mode pass only; it is rejected with quiescence and is not a safe substitute for a full-copy retry.
 
 ### A copy that cannot catch up is refused if its source changed
 

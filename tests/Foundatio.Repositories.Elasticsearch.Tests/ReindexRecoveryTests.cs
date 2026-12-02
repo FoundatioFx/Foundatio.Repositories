@@ -24,6 +24,45 @@ namespace Foundatio.Repositories.Elasticsearch.Tests;
 public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepositoryTestBase(output)
 {
     [Theory]
+    [InlineData(null)]
+    [InlineData("ctx._source.isDeleted = true")]
+    public Task DefaultRetry_AfterSourceDeletion_RefusesStaleDestinationBeforeCopy(string? script)
+        => WithIndexesAsync(async work =>
+        {
+            work = work with { QuiesceSource = false, DeleteOld = true, TimestampField = "updatedUtc", Script = script };
+            await PutDocumentAsync(work.OldIndex, "removed", routing: "tenant");
+            await Assert.ThrowsAsync<ApplicationException>(() => Reindexer().ReindexAsync(work, (progress, _) =>
+            {
+                if (progress is 91)
+                    throw new ApplicationException("Stop before promotion");
+                return Task.CompletedTask;
+            }, TestCancellationToken));
+            await SendAsync(HttpMethod.POST, $"/{work.NewIndex}/_refresh");
+            Assert.Equal(["removed"], await IdsAsync(work.NewIndex));
+
+            await SendAsync(HttpMethod.DELETE, $"/{work.OldIndex}/_doc/removed?routing=tenant&refresh=true");
+            await PutDocumentAsync(work.OldIndex, "added");
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() => Reindexer().ReindexAsync(work, cancellationToken: TestCancellationToken));
+
+            Assert.Equal(["added"], await IdsAsync(work.Alias));
+            Assert.Equal(["removed"], await IdsAsync(work.NewIndex));
+            Assert.False(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+        });
+
+    [Fact]
+    public Task DefaultPartialCopy_PreservesDestinationDocumentsOutsideTheRequestedRange()
+        => WithIndexesAsync(async work =>
+        {
+            work = work with { QuiesceSource = false, TimestampField = "updatedUtc", StartUtc = new DateTime(2019, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+            await PutDocumentAsync(work.NewIndex, "retained");
+            await PutDocumentAsync(work.OldIndex, "added");
+
+            await Reindexer().ReindexAsync(work, cancellationToken: TestCancellationToken);
+
+            Assert.Equal(["added", "retained"], await IdsAsync(work.Alias));
+        });
+
+    [Theory]
     [InlineData("noop")]
     [InlineData("delete")]
     public Task QuiescedScript_RebuildsFinalMembershipAfterHardDeletesAndConditionalDrops(string operation)

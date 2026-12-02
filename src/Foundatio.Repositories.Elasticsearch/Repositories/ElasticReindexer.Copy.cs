@@ -42,15 +42,14 @@ public partial class ElasticReindexer
 
     private async Task<ReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, DateTime? startTime, CancellationToken cancellationToken)
     {
-        // Refresh before reading. Elasticsearch only makes writes visible to search once they are
-        // refreshed (every second by default, and not at all for an index with no active searches). The copy's
-        // source query is a search, so without this the copy can silently skip documents that were already
-        // written. This runs for every pass, not just the catch-up pass.
-        await RefreshForCopyAsync(workItem, cancellationToken).AnyContext();
-
         var query = GetResumeQuery(workItem.TimestampField, startTime);
 
-        await using var taskLease = await ReindexTaskLease.AcquireAsync(_client, workItem, _logger, cancellationToken).AnyContext();
+        await using var taskLease = await ReindexTaskLease.AcquireAsync(_client, workItem, _logger, cancellationToken, async () =>
+        {
+            bool destinationExists = await RefreshForCopyAsync(workItem, cancellationToken).AnyContext();
+            if (destinationExists && !workItem.QuiesceSource && !startTime.HasValue && workItem.OldIndex != workItem.NewIndex)
+                await VerifyExistingDestinationAsync(workItem, progressCallbackAsync, cancellationToken).AnyContext();
+        }).AnyContext();
         var result = await _client.ReindexAsync(d =>
         {
             d.Source(src =>
@@ -334,7 +333,7 @@ public partial class ElasticReindexer
     }
 
     /// <summary>Requires a complete refresh of the source before any copy or verification.</summary>
-    private async Task RefreshForCopyAsync(ReindexWorkItem workItem, CancellationToken cancellationToken)
+    private async Task<bool> RefreshForCopyAsync(ReindexWorkItem workItem, CancellationToken cancellationToken)
     {
         var source = await _client.Indices.RefreshAsync(Indices.Index(workItem.OldIndex), cancellationToken).AnyContext();
         cancellationToken.ThrowIfCancellationRequested();
@@ -344,18 +343,19 @@ public partial class ElasticReindexer
                 "the source refresh failed or returned incomplete shard results; the copy cannot see all acknowledged writes");
 
         if (String.Equals(workItem.OldIndex, workItem.NewIndex, StringComparison.Ordinal))
-            return;
+            return true;
 
         // An absent destination is allowed only before its first copy.
         var destination = await _client.Indices.RefreshAsync(Indices.Index(workItem.NewIndex), cancellationToken).AnyContext();
         cancellationToken.ThrowIfCancellationRequested();
         _logger.LogRequest(destination);
         if (destination.ApiCallDetails?.HttpStatusCode is 404)
-            return;
+            return false;
         if (!destination.IsValidResponse || destination.Shards is null || destination.Shards.Failed > 0
             || destination.Shards.Total <= 0 || destination.Shards.Successful <= 0)
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
                 "the destination refresh failed or returned incomplete shard results");
+        return true;
     }
 
     private async Task<bool> CreateFailureIndexAsync(ReindexWorkItem workItem, CancellationToken cancellationToken)
