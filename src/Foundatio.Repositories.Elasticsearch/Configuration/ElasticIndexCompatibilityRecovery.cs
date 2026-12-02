@@ -243,7 +243,7 @@ internal sealed class ElasticIndexCompatibilityRecovery
             throw new RepositoryException($"Compatibility source '{sourceIndex}' no longer has the source-only state required for cleanup. Keep writes stopped and inspect both indexes.");
 
         await renewLeaseAsync().AnyContext();
-        await SetWriteBlockAsync(status.SourceIndex, false, cancellationToken).AnyContext();
+        await RemoveWriteBlockAsync(status.SourceIndex, cancellationToken).AnyContext();
         await renewLeaseAsync().AnyContext();
         await RemoveWorkflowMarkerAsync(status.SourceIndex, null, cancellationToken).AnyContext();
     }
@@ -290,23 +290,23 @@ internal sealed class ElasticIndexCompatibilityRecovery
         if (status.TargetWriteBlocked)
         {
             await renewLeaseAsync().AnyContext();
-            await SetWriteBlockAsync(status.CutoverReceipt!, false, cancellationToken).AnyContext();
+            await RemoveWriteBlockAsync(status.CutoverReceipt!, cancellationToken).AnyContext();
         }
 
         await renewLeaseAsync().AnyContext();
         await RemoveWorkflowMarkerAsync(status.TargetIndex, status.CutoverReceipt, cancellationToken).AnyContext();
     }
 
-    private async Task SetWriteBlockAsync(string index, bool blocked, CancellationToken cancellationToken)
+    internal async Task RemoveWriteBlockAsync(string index, CancellationToken cancellationToken)
     {
         var response = await _client.Indices.PutSettingsAsync(index,
-            d => d.Settings(s => s.Blocks(b => b.Write(blocked))).RequestConfiguration(r => SingleAttemptRequest.Configure(_client, r)), cancellationToken).AnyContext();
+            d => d.Settings(s => s.Blocks(b => b.Write(false))).RequestConfiguration(r => SingleAttemptRequest.Configure(_client, r)), cancellationToken).AnyContext();
         response.EnsureValid(
             r => r.IsValidResponse && r.Acknowledged,
             _logger,
-            "Unable to set write block to {WriteBlocked} on recovered compatibility index {IndexName}",
-            $"Unable to set the write block to '{blocked}' on recovered compatibility index '{index}'.",
-            blocked, index);
+            "Unable to remove the write block from compatibility index {IndexName}",
+            $"Unable to remove the write block from compatibility index '{index}'.",
+            index);
     }
 
     internal async Task RemoveWorkflowMarkerAsync(string index, string? receipt, CancellationToken cancellationToken)

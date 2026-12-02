@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -191,10 +192,8 @@ public partial class IndexCompatibilityTests
         new(200, """{"nodes":{}}""", Request: "GET /_tasks")
     ];
 
-    [Fact]
-    public async Task UpgradeAsync_WithLostCutoverResponseAndOldTopology_DoesNotReset()
+    private static List<StubResponse> CreateValidatedCopyResponses()
     {
-        // Arrange
         const string marked = """{"INDEX":{"aliases":{".foundatio-compatibility-upgrade":{"is_hidden":true}},"mappings":{},"settings":{"index":{"uuid":"UUID","blocks":{"write":true}}}}}""";
         const string shards = """{"_shards":{"total":1,"successful":1,"failed":0}}""";
         const string count = """{"count":0,"_shards":{"total":1,"successful":1,"failed":0}}""";
@@ -211,7 +210,51 @@ public partial class IndexCompatibilityTests
             new(200, marked.Replace("INDEX", "reindexed-v9-employees", StringComparison.Ordinal).Replace("UUID", "target-uuid", StringComparison.Ordinal), Request: "GET /reindexed-v9-employees"),
             new(200, """{"reindexed-v9-employees":{"settings":{"index.blocks.write":"true"}}}""", Request: "GET /reindexed-v9-employees/_settings"),
             new(200, marked.Replace("INDEX", "employees", StringComparison.Ordinal).Replace("UUID", "source-uuid", StringComparison.Ordinal), Request: "GET /employees"),
-            new(200, """{"employees":{"settings":{"index.blocks.write":"true"}}}""", Request: "GET /employees/_settings"),
+            new(200, """{"employees":{"settings":{"index.blocks.write":"true"}}}""", Request: "GET /employees/_settings")
+        ]);
+        return responses;
+    }
+
+    [Theory]
+    [InlineData("POST /_aliases", 502, false)]
+    [InlineData("PUT /employees/_block/write", 503, false)]
+    [InlineData("POST /_aliases", 504, true)]
+    [InlineData("PUT /reindexed-v9-employees/_block/write", 502, true)]
+    [InlineData("PUT /reindexed-v9-employees/_settings", 503, true)]
+    public async Task UpgradeAsync_WhenFenceMutationIsAmbiguous_InspectsWithoutReplay(string mutation, int httpStatus, bool targetExists)
+    {
+        // Arrange
+        var responses = CreateValidatedCopyResponses();
+        int failedRequest = targetExists
+            ? responses.FindLastIndex(response => String.Equals(response.Request, mutation, StringComparison.Ordinal))
+            : responses.FindIndex(response => String.Equals(response.Request, mutation, StringComparison.Ordinal));
+        Assert.True(failedRequest >= 0);
+        responses.RemoveRange(failedRequest, responses.Count - failedRequest);
+        responses.Add(new(httpStatus, "{}", Request: mutation));
+        responses.AddRange(SafetyInspectionResponses(targetExists ? SafetyMarkedTopology : SafetySourceOnly));
+        var invoker = new SequenceRequestInvoker([.. responses]);
+        using var nodes = new StaticNodePool([new Uri("http://node-a:9200"), new Uri("http://node-b:9200")]);
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(nodes, invoker).DisablePing().MaximumRetries(2));
+        using var configuration = new ElasticConfiguration();
+        using var index = new Index<object>(configuration, "employees");
+        var upgrader = new ElasticIndexCompatibilityUpgrader(client, TimeProvider.System);
+        var compatibility = new IndexCompatibilityInfo { Name = index.Name, CreatedMajor = 8, ServerMajor = 9, ServerVersion = "9.0.0" };
+
+        // Act
+        var error = await Assert.ThrowsAsync<RepositoryException>(() => upgrader.UpgradeAsync(index, compatibility,
+            new ConsistencyLease(), (_, _) => Task.CompletedTask, TestContext.Current.CancellationToken));
+
+        // Assert
+        Assert.Equal(responses.Select(response => response.Request), invoker.Requests);
+        Assert.Contains("ManualIntervention", error.Message);
+    }
+
+    [Fact]
+    public async Task UpgradeAsync_WithLostCutoverResponseAndOldTopology_DoesNotReset()
+    {
+        // Arrange
+        var responses = CreateValidatedCopyResponses();
+        responses.AddRange([
             new(500, "", new TimeoutException("Cutover response lost"), "POST /_aliases"),
             new(200, SafetyMarkedTopology, Request: "GET /employees,reindexed-v9-employees")
         ]);

@@ -280,7 +280,7 @@ internal sealed class ElasticIndexCompatibilityUpgrader
             }
 
             await RenewLeaseAsync().AnyContext();
-            await RemoveWriteBlockAsync(receipt, cancellationToken).AnyContext();
+            await _recovery.RemoveWriteBlockAsync(receipt, cancellationToken).AnyContext();
             await RenewLeaseAsync().AnyContext();
             await _recovery.RemoveWorkflowMarkerAsync(targetIndex, receipt, cancellationToken).AnyContext();
 
@@ -515,7 +515,8 @@ internal sealed class ElasticIndexCompatibilityUpgrader
     {
         string escapedIndex = Uri.EscapeDataString(indexName);
         var path = new EndpointPath(TransportHttpMethod.PUT, $"/{escapedIndex}/_block/write");
-        var response = await _client.Transport.RequestAsync<ElasticsearchStringResponse>(path, null, null, null, cancellationToken).AnyContext();
+        var dispatch = SingleAttemptRequest.Configure(_client, new RequestConfigurationDescriptor());
+        var response = await _client.Transport.RequestAsync<ElasticsearchStringResponse>(path, null, null, dispatch, cancellationToken).AnyContext();
         if (!response.IsValidResponse || String.IsNullOrEmpty(response.Body))
         {
             _logger.LogErrorRequest(response, "Unable to add the dedicated write block to compatibility index {IndexName}", indexName);
@@ -625,7 +626,8 @@ internal sealed class ElasticIndexCompatibilityUpgrader
             });
         }
 
-        var response = await _client.Indices.UpdateAliasesAsync(a => a.Actions(actions), cancellationToken).AnyContext();
+        var response = await _client.Indices.UpdateAliasesAsync(a => a.Actions(actions)
+            .RequestConfiguration(r => SingleAttemptRequest.Configure(_client, r)), cancellationToken).AnyContext();
         response.EnsureValid(
             r => r.IsValidResponse && r.Acknowledged,
             _logger,
@@ -704,24 +706,13 @@ internal sealed class ElasticIndexCompatibilityUpgrader
         };
 
         var response = await _client.Indices.PutSettingsAsync(targetIndex,
-            d => d.Settings(new IndexSettings { OtherSettings = settings }), cancellationToken).AnyContext();
+            d => d.Settings(new IndexSettings { OtherSettings = settings })
+                .RequestConfiguration(r => SingleAttemptRequest.Configure(_client, r)), cancellationToken).AnyContext();
         response.EnsureValid(
             r => r.IsValidResponse && r.Acknowledged,
             _logger,
             "Unable to restore settings on compatibility destination {TargetIndex}",
             $"Unable to restore settings on compatibility destination index '{targetIndex}'.",
-            targetIndex);
-    }
-
-    private async Task RemoveWriteBlockAsync(string targetIndex, CancellationToken cancellationToken)
-    {
-        var response = await _client.Indices.PutSettingsAsync(targetIndex,
-            d => d.Settings(s => s.Blocks(b => b.Write(false))), cancellationToken).AnyContext();
-        response.EnsureValid(
-            r => r.IsValidResponse && r.Acknowledged,
-            _logger,
-            "Unable to remove the write block from compatibility destination {TargetIndex}",
-            $"Compatibility cutover completed, but the write block could not be removed from destination index '{targetIndex}'. The source was replaced successfully; inspect and unblock the destination before resuming writes.",
             targetIndex);
     }
 
