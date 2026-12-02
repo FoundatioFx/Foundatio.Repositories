@@ -37,14 +37,15 @@ public sealed class ReindexSafetyTests
     [InlineData(1, 5)]
     [InlineData(2, 5)]
     [InlineData(3, 5)]
-    public async Task DefaultCleanup_RequiresCompleteAndMatchingCounts(int failedStep, int destinationCount)
+    [InlineData(2, 0, true)]
+    public async Task DefaultCleanup_RequiresCompleteAndMatchingCounts(int failedStep, int destinationCount, bool countMissing = false)
     {
         const string refresh = """{"_shards":{"total":1,"successful":1,"failed":0}}""";
         const string count = """{"count":5,"_shards":{"total":1,"successful":1,"failed":0}}""";
         string destination = $$$"""{"count":{{{destinationCount}}},"_shards":{"total":1,"successful":1,"failed":0}}""";
-        var responses = new[] { (200, refresh), (200, refresh), (200, destination), (200, count) };
+        var responses = new[] { (200, refresh), (200, refresh), (200, destination), (200, countMissing ? destination : count) };
         if (failedStep >= 0)
-            responses[failedStep] = (200, """{"count":5,"_shards":{"total":1,"successful":0,"failed":1}}""");
+            responses[failedStep] = (200, countMissing ? refresh : """{"count":5,"_shards":{"total":1,"successful":0,"failed":1}}""");
         int requests = 0;
         var settings = new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://in-memory.invalid:9200")),
                 new SequenceRequestInvoker(responses))

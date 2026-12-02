@@ -491,15 +491,10 @@ public partial class ElasticReindexer
 
     private async Task<long> GetDocumentCountAsync(string index, CancellationToken cancellationToken)
     {
-        var response = await _client.CountAsync<object>(d => d.Indices(index), cancellationToken).AnyContext();
-        cancellationToken.ThrowIfCancellationRequested();
-        _logger.LogRequest(response);
-
-        if (!response.IsValidResponse || response.Shards is null || response.Shards.Failed > 0
-            || response.Shards.Total <= 0 || response.Shards.Successful != response.Shards.Total || response.Count < 0)
-            throw new RepositoryException($"Error reading the complete document count for {index}: {response.ElasticsearchServerError}");
-
-        return response.Count;
+        var response = await _client.Transport.RequestAsync<StringResponse>(Elastic.Transport.HttpMethod.GET,
+            $"/{Uri.EscapeDataString(index)}/_count", cancellationToken: cancellationToken).AnyContext();
+        using var document = ReindexEvidence.Parse(response, $"Reading the document count for {index}", cancellationToken);
+        return ReindexEvidence.ReadCompleteCount(document.RootElement);
     }
 
     /// <summary>Requires exact output cardinality from the final blocked-source copy.</summary>

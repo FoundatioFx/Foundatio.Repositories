@@ -65,8 +65,23 @@ internal static class ReindexEvidence
     public static void RequireCompleteSearch(JsonElement root)
     {
         Required(root, "timed_out", JsonValueKind.False);
+        RequireCompleteShards(root);
+    }
+
+    public static long ReadCompleteCount(JsonElement root)
+    {
+        RequireCompleteShards(root);
+        long count = Number(root, "count");
+        if (count < 0)
+            throw new RepositoryException("Migration count response contains a negative document count.");
+        return count;
+    }
+
+    private static void RequireCompleteShards(JsonElement root)
+    {
         var shards = Required(root, "_shards", JsonValueKind.Object);
-        if (Number(shards, "failed") is not 0 || Number(shards, "successful") != Number(shards, "total") || Number(shards, "total") <= 0)
-            throw new RepositoryException("Migration search returned incomplete shard results.");
+        long total = Number(shards, "total");
+        if (Number(shards, "failed") is not 0 || Number(shards, "successful") != total || total <= 0)
+            throw new RepositoryException("Migration response returned incomplete shard results.");
     }
 }
