@@ -471,11 +471,29 @@ public sealed class MultiGetResponseValidationTests
         Assert.Equal("present", Assert.Single(documents).Id);
     }
 
+    [Fact]
+    public async Task StrictFallback_OmitsTheSameIdFoundOnlyOnAnUnrequestedRouteAsync()
+    {
+        // Arrange
+        using var cache = new InMemoryCacheClient();
+        using var invoker = new FallbackRequestInvoker(false, false, complete: true, itemErrors: FallbackItemErrors.SharedIdMisses);
+        using var configuration = new TestConfiguration(invoker, cache);
+        using var repository = new TestRepository(new IdentityIndex(configuration) { HasMultipleIndexes = true });
+        var ids = new Ids(new Id("present", "route-b"), new Id("present", "route-c"));
+
+        // Act
+        var documents = await repository.GetByIdsAsync(ids, o => o.ThrowOnMultiGetErrors());
+
+        // Assert
+        Assert.Empty(documents);
+    }
+
     private enum FallbackItemErrors
     {
         None,
         DistinctIds,
-        SharedId
+        SharedId,
+        SharedIdMisses
     }
 
     private sealed class FallbackRequestInvoker(bool timeout, bool laterPage, bool complete = false, bool snapshot = false, FallbackItemErrors itemErrors = FallbackItemErrors.None)
@@ -503,9 +521,12 @@ public sealed class MultiGetResponseValidationTests
                 MultiGetCount++;
                 if (itemErrors is not FallbackItemErrors.None)
                 {
-                    body = Encoding.UTF8.GetBytes(itemErrors is FallbackItemErrors.SharedId
-                        ? """{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"present","found":false}]}"""
-                        : """{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"missing","error":{"type":"index_closed_exception","reason":"closed"}}]}""");
+                    body = Encoding.UTF8.GetBytes(itemErrors switch
+                    {
+                        FallbackItemErrors.SharedId => """{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"present","found":false}]}""",
+                        FallbackItemErrors.SharedIdMisses => """{"docs":[{"_index":"identity","_id":"present","found":false},{"_index":"identity","_id":"present","found":false}]}""",
+                        _ => """{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"missing","error":{"type":"index_closed_exception","reason":"closed"}}]}"""
+                    });
                     return BuildResponseAsync<TResponse>(endpoint, configuration, postData, cancellationToken, body);
                 }
                 body = Encoding.UTF8.GetBytes(complete
@@ -528,7 +549,7 @@ public sealed class MultiGetResponseValidationTests
                     hits = new
                     {
                         total = new { value = hitIds.Length, relation = "eq" },
-                        hits = Array.ConvertAll(hitIds, id => new { _index = "identity", _id = id, _routing = itemErrors is FallbackItemErrors.SharedId ? "route-a" : null, _source = new { id } })
+                        hits = Array.ConvertAll(hitIds, id => new { _index = "identity", _id = id, _routing = itemErrors is FallbackItemErrors.SharedId or FallbackItemErrors.SharedIdMisses ? "route-a" : null, _source = new { id } })
                     }
                 });
             }

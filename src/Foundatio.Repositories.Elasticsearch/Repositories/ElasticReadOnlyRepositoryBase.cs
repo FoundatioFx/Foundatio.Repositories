@@ -172,6 +172,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         // Build MultiGetOperation objects for each ID
         var itemsForMultiGet = itemsToFind.Where(i => i.Routing != null || !HasParent).ToList();
+        bool strict = options.ShouldThrowOnMultiGetErrors();
         IReadOnlyCollection<(int Position, MultiGetError Error)> itemErrors = [];
         if (itemsForMultiGet.Count > 0)
         {
@@ -194,7 +195,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             if (!multiGetResults.IsValidResponse)
                 throw new DocumentException(multiGetResults.GetErrorMessage("Error getting documents"), multiGetResults.OriginalException());
 
-            itemErrors = options.ShouldThrowOnMultiGetErrors() ? multiGetResults.GetItemErrorsWithPositions(docOperations, _logger) : [];
+            itemErrors = strict ? multiGetResults.GetItemErrorsWithPositions(docOperations, _logger) : [];
 
             foreach (var findHit in multiGetResults.ToFindHits(_logger))
             {
@@ -207,8 +208,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (itemsToFind.Count > 0 && (HasParent || ElasticIndex.HasMultipleIndexes))
         {
             var findOptions = options.Clone();
-            if (options.ShouldThrowOnMultiGetErrors())
+            if (strict)
                 findOptions.RequireCompleteSearchResults();
+            var requestedIds = strict ? itemsToFind.ToHashSet() : null;
             // Only the outer batch read may cache results, after all item errors have been resolved.
             findOptions.Cache(false).ReadCache(false).PageLimit(1000);
             var response = await FindAsync(NewQuery().Id(itemsToFind.Select(id => id.Value)!), findOptions).AnyContext();
@@ -218,8 +220,15 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 {
                     foreach (var hit in response.Hits.Where(h => h.Document != null))
                     {
+                        var hitId = new Id(hit.Id!, hit.Routing);
+                        var unroutedId = new Id(hit.Id!);
+                        if (requestedIds is not null && !requestedIds.Contains(hitId) && !requestedIds.Contains(unroutedId))
+                            continue;
+
                         hits.Add(hit);
-                        itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
+                        itemsToFind.Remove(hitId);
+                        if (strict && hit.Routing is not null)
+                            itemsToFind.Remove(unroutedId);
                     }
                 }
             } while (await response.NextPageAsync().AnyContext());
