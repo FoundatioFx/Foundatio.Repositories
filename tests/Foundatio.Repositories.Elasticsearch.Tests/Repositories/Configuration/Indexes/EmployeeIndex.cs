@@ -256,6 +256,7 @@ public sealed class DailyEmployeeIndexWithReindexScripts : DailyIndex<Employee>
         AddAlias($"{Name}-last7days", TimeSpan.FromDays(7));
         AddAlias($"{Name}-last30days", TimeSpan.FromDays(30));
         AddReindexScript(2, "ctx._source.companyName = 'daily-scripted';");
+        AddReindexScript(3, "ctx._source.companyName += '-v3';");
     }
 
     public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
@@ -387,6 +388,24 @@ public sealed class VersionedEmployeeIndexWithNestedFieldRename : VersionedIndex
         : base(configuration, "employees", version)
     {
         RenameFieldScript(2, "data.oldField", "data.newField");
+    }
+
+    public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
+    {
+        base.ConfigureIndex(idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1)));
+    }
+}
+
+public sealed class VersionedEmployeeIndexWithDocumentDroppingScript : VersionedIndex<Employee>
+{
+    public VersionedEmployeeIndexWithDocumentDroppingScript(IElasticConfiguration configuration, int version)
+        : base(configuration, "employees", version)
+    {
+        AddReindexScript(version, """
+            if (ctx._source.age % 2 == 0) {
+                ctx.op = 'noop';
+            }
+            """);
     }
 
     public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
