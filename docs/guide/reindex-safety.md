@@ -211,7 +211,7 @@ The [reindex](https://www.elastic.co/docs/api/doc/elasticsearch/v8/operation/ope
 
 Server-side copying bypasses repository per-document events and application cache invalidation. Plan cache refresh/invalidation after transformed data becomes live, and re-read documents before using pre-cutover optimistic-concurrency tokens. A physical-index sequence number is not a portable application version across a reindex.
 
-Before deleting the retained source, verify aliases and metadata, representative transformed content, routed reads/writes, delete/restore behavior, cache behavior, producer backlog/retries, completion evidence, and restored writes through the alias. Record the acceptance decision. Keeping the old index is recovery material, not a safe automatic rollback once the destination has accepted writes.
+Time-series maintenance follows the current dated alias when choosing targets for umbrella and windowed aliases, including when an older partition was retained. Before deleting the retained source, verify aliases and metadata, representative transformed content, routed reads/writes, delete/restore behavior, cache behavior, producer backlog/retries, completion evidence, and restored writes through the alias. Record the acceptance decision. Keeping the old index is recovery material, not a safe automatic rollback once the destination has accepted writes.
 
 The previously executed tests used .NET 10 with the pinned 8.x client against disposable Elasticsearch 8.19.0 and 9.5.0 servers. That is not a separate 9.x typed-client test, a production-role test, or a large-index benchmark. Validate the deployed package/server combination, least-privilege role, replica durability requirements, and measured outage before rollout.
 

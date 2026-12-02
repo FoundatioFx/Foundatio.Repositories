@@ -339,24 +339,22 @@ public class DailyIndex : VersionedIndex
         {
             var indexExpirationDate = GetIndexExpirationDate(indexGroup.Key);
 
-            // Ensure the current version is always set.
-            if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate)
+            // After reindexing, a retained older partition may have no dated alias.
+            if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate &&
+                !indexGroup.Any(index => index.CurrentVersion >= 0))
             {
                 var oldestIndex = indexGroup.First();
-                if (oldestIndex.CurrentVersion < 0)
+                try
                 {
-                    try
-                    {
-                        await CreateAliasAsync(oldestIndex.Index, GetIndexByDate(indexGroup.Key)).AnyContext();
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error setting current index version. Will use oldest index version: {OldestIndexVersion}", oldestIndex.Version);
-                    }
-
-                    foreach (var indexInfo in indexGroup)
-                        indexInfo.CurrentVersion = oldestIndex.Version;
+                    await CreateAliasAsync(oldestIndex.Index, GetIndexByDate(indexGroup.Key)).AnyContext();
                 }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Error setting current index version. Will use oldest index version: {OldestIndexVersion}", oldestIndex.Version);
+                }
+
+                foreach (var indexInfo in indexGroup)
+                    indexInfo.CurrentVersion = oldestIndex.Version;
             }
 
             foreach (var index in indexGroup)

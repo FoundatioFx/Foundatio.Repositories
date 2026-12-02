@@ -2504,6 +2504,37 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task MaintainTimeSeriesIndexAfterReindexPreservesSearchAliasesAsync()
+    {
+        // Arrange
+        var previousIndex = new DailyEmployeeIndex(_configuration, 1);
+        var currentIndex = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await previousIndex.DeleteAsync();
+        await using AsyncDisposableAction cleanup = new(() => previousIndex.DeleteAsync());
+        await previousIndex.ConfigureAsync();
+        var now = _configuration.TimeProvider.GetUtcNow().UtcDateTime;
+        IEmployeeRepository previousRepository = new EmployeeRepository(previousIndex);
+        await previousRepository.AddAsync(EmployeeGenerator.Generate(createdUtc: now), o => o.ImmediateConsistency());
+        await currentIndex.ConfigureAsync();
+        await currentIndex.ReindexAsync(cancellationToken: TestCancellationToken);
+        Assert.Equal(2, await currentIndex.GetCurrentVersionAsync());
+        Assert.True((await _client.Indices.ExistsAsync(previousIndex.GetVersionedIndex(now), cancellationToken: TestCancellationToken)).Exists);
+        IEmployeeRepository currentRepository = new EmployeeRepository(currentIndex);
+        await currentRepository.AddAsync(EmployeeGenerator.Generate(createdUtc: now), o => o.ImmediateConsistency());
+        Assert.Equal(2, await currentRepository.CountAsync());
+
+        // Act
+        await currentIndex.MaintainAsync();
+        await currentIndex.MaintainAsync();
+
+        // Assert
+        Assert.Equal(2, await currentRepository.CountAsync());
+        string expectedIndex = currentIndex.GetVersionedIndex(now);
+        Assert.Equal(expectedIndex, await GetAliasTargetsAsync(currentIndex.GetIndex(now)));
+        Assert.Equal(expectedIndex, await GetAliasTargetsAsync($"{currentIndex.Name}-last7days"));
+    }
+
+    [Fact]
     public async Task CanReindexTimeSeriesIndexWithCorrectMappingsAsync()
     {
         var version1Index = new DailyEmployeeIndex(_configuration, 1);
