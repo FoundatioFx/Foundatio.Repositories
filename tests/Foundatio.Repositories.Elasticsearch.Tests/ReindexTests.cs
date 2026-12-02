@@ -2937,9 +2937,9 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     public async Task ReindexAsync_WhenLockCannotBeAcquired_DoesNotThrowNullReference()
     {
         // Arrange
-        var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log, new DenyingLockProvider());
+        using var configuration = new VersionedEmployeeElasticConfiguration(1, _workItemQueue, _cache, _messageBus, Log, new DenyingLockProvider());
 
-        var version1Index = new VersionedEmployeeIndex(configuration, 1);
+        var version1Index = configuration.Employees;
         await version1Index.DeleteAsync();
         var version2Index = new VersionedEmployeeIndex(configuration, 2);
         await version2Index.DeleteAsync();
@@ -2951,7 +2951,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         });
 
         await version1Index.ConfigureAsync();
-        IEmployeeRepository repository = new EmployeeRepository(configuration);
+        using var repository = new EmployeeRepository(version1Index);
         await repository.AddAsync(EmployeeGenerator.GenerateEmployees(5), o => o.ImmediateConsistency());
         await version2Index.ConfigureAsync();
 
@@ -2982,9 +2982,9 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     public async Task ReindexAsync_WhenLockAcquisitionTimesOut_SkipsWithoutThrowing()
     {
         // Arrange
-        var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log, new ThrowingLockProvider());
+        using var configuration = new VersionedEmployeeElasticConfiguration(1, _workItemQueue, _cache, _messageBus, Log, new ThrowingLockProvider());
 
-        var version1Index = new VersionedEmployeeIndex(configuration, 1);
+        var version1Index = configuration.Employees;
         await version1Index.DeleteAsync();
         var version2Index = new VersionedEmployeeIndex(configuration, 2);
         await version2Index.DeleteAsync();
@@ -2996,7 +2996,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         });
 
         await version1Index.ConfigureAsync();
-        IEmployeeRepository repository = new EmployeeRepository(configuration);
+        using var repository = new EmployeeRepository(version1Index);
         await repository.AddAsync(EmployeeGenerator.GenerateEmployees(5), o => o.ImmediateConsistency());
         await version2Index.ConfigureAsync();
 
