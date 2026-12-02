@@ -274,6 +274,18 @@ public class DailyIndex : VersionedIndex
         return DeleteIndexAsync($"{Name}-v*");
     }
 
+    private protected override bool MatchesWildcardDeleteTarget(string index, IReadOnlyDictionary<string, Alias>? aliases)
+    {
+        if (base.MatchesWildcardDeleteTarget(index, aliases))
+            return true;
+
+        if (!base.IsNativeIndexName(index.AsSpan()) || index.EndsWith(ErrorIndexSuffix, StringComparison.Ordinal))
+            return false;
+
+        DateTime date = GetIndexDate(index);
+        return date != DateTime.MaxValue && GetIndexVersion(index) >= 0 && aliases.HasCanonicalCompatibilityAlias(GetIndexByDate(date));
+    }
+
     public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
     {
         int currentVersion = await GetCurrentVersionAsync().AnyContext();

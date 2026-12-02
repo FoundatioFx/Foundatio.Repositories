@@ -29,7 +29,7 @@ namespace Foundatio.Repositories.Elasticsearch.Configuration;
 
 public class Index : IIndexCompatibility, IHaveLogger
 {
-    private const string ErrorIndexSuffix = "-error";
+    private protected const string ErrorIndexSuffix = "-error";
     private readonly Lazy<IElasticQueryBuilder> _queryBuilder;
     private readonly Lazy<ElasticQueryParser> _queryParser;
     private readonly Lazy<ElasticMappingResolver> _mappingResolver;
@@ -344,7 +344,7 @@ public class Index : IIndexCompatibility, IHaveLogger
                         continue;
 
                     ValidateCompatibilityDeleteTarget(resolvedIndex.Key, resolvedIndex.Value?.Aliases);
-                    if (MatchesCompatibilitySource(resolvedIndex.Key, resolvedIndex.Value?.Aliases))
+                    if (MatchesWildcardDeleteTarget(resolvedIndex.Key, resolvedIndex.Value?.Aliases))
                         indexNames.Add(resolvedIndex.Key);
                 }
             }
@@ -366,6 +366,11 @@ public class Index : IIndexCompatibility, IHaveLogger
             indexNames,
             allowAliasResolution: containsExactName,
             ignoreUnavailable: !containsExactName).AnyContext();
+    }
+
+    private protected virtual bool MatchesWildcardDeleteTarget(string index, IReadOnlyDictionary<string, Alias>? aliases)
+    {
+        return MatchesCompatibilitySource(index, aliases);
     }
 
     private async Task DeleteResolvedIndexesAsync(

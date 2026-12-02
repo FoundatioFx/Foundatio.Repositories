@@ -2341,7 +2341,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     /// <summary>
     /// Injects the updated timestamp into a <see cref="ScriptPatch"/> by appending a Painless assignment
-    /// and adding the timestamp as a script parameter. Skips injection if the caller already provided
+    /// and adding the timestamp as a script parameter. The assignment only moves the stored timestamp forward,
+    /// so a writer whose clock is behind cannot rewind it. Skips injection if the caller already provided
     /// the parameter (logged at Debug level).
     /// </summary>
     protected virtual ScriptPatch ApplyDateTracking(ScriptPatch script)
@@ -2359,7 +2360,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             return script;
         }
 
-        var scriptSuffix = BuildNestedAssignmentScript(fieldPath, paramKey);
+        var scriptSuffix = BuildDateTrackingScript(fieldPath, paramKey);
         var patchParams = script.Params is { } existing
             ? new Dictionary<string, object>(existing)
             : new Dictionary<string, object>();
@@ -2412,6 +2413,31 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         SetNestedJsonNodeValue(target, fieldPath,
             JsonValue.Create(ElasticIndex.Configuration.TimeProvider.GetUtcNow().UtcDateTime));
+    }
+
+    private static string BuildDateTrackingScript(string fieldPath, string paramKey)
+    {
+        // A missing parent object reads as null instead of throwing.
+        var currentValuePath = $"ctx._source.{fieldPath.Replace(".", "?.")}";
+        var assignment = BuildNestedAssignmentScript(fieldPath, paramKey);
+
+        // Painless rejects a local that shadows one declared by the caller's script, so the locals use unlikely names.
+        // A null, missing, or unparseable stored value is overwritten, matching the previous unconditional assignment.
+        return $$"""
+            def __foundatioUpdatedValue = {{currentValuePath}};
+            boolean __foundatioSetUpdated = true;
+            if (__foundatioUpdatedValue != null) {
+              try {
+                Instant __foundatioUpdated = __foundatioUpdatedValue instanceof Number
+                  ? Instant.ofEpochMilli(((Number)__foundatioUpdatedValue).longValue())
+                  : Instant.parse(__foundatioUpdatedValue.toString());
+                __foundatioSetUpdated = __foundatioUpdated.isBefore(Instant.parse(params.{{paramKey}}.toString()));
+              } catch (Exception __foundatioDateError) {}
+            }
+            if (__foundatioSetUpdated) {
+              {{assignment}}
+            }
+            """;
     }
 
     private static string BuildNestedAssignmentScript(string fieldPath, string paramKey)
