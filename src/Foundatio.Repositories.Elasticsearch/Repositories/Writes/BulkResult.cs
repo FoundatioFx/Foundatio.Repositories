@@ -21,9 +21,9 @@ internal sealed record BulkItemResult(WriteOutcome Outcome, int Status, string? 
 /// The classified result of a bulk request. This is the single place bulk responses are classified; callers never
 /// re-derive outcomes from the raw response.
 /// </summary>
-internal sealed class ClassifiedBulkResult
+internal sealed class BulkResult
 {
-    private ClassifiedBulkResult(IReadOnlyList<BulkItemResult> items, WriteItemResult? requestFailure)
+    private BulkResult(IReadOnlyList<BulkItemResult> items, WriteItemResult? requestFailure)
     {
         Items = items;
         RequestFailure = requestFailure;
@@ -35,7 +35,7 @@ internal sealed class ClassifiedBulkResult
     /// <summary>Set when the request failed as a whole, so no item results are available.</summary>
     public WriteItemResult? RequestFailure { get; }
 
-    internal static ClassifiedBulkResult From(BulkResponse response)
+    internal static BulkResult From(BulkResponse response)
     {
         // A transport response can be marked valid without any bulk results (for example, a failed ping returning 404).
         if (response.Items is null or { Count: 0 })
@@ -44,7 +44,7 @@ internal sealed class ClassifiedBulkResult
             var exception = response.OriginalException();
             string? errorType = response.ElasticsearchServerError?.Error?.Type;
             var outcome = WriteOutcomeClassifier.ClassifyRequestFailure(status, exception, errorType);
-            return new ClassifiedBulkResult([], new WriteItemResult(outcome, status, errorType, response.GetErrorMessage("Error processing bulk operation"), exception));
+            return new BulkResult([], new WriteItemResult(outcome, status, errorType, response.GetErrorMessage("Error processing bulk operation"), exception));
         }
 
         var items = response.Items.Select(item =>
@@ -60,7 +60,7 @@ internal sealed class ClassifiedBulkResult
             return new BulkItemResult(WriteOutcomeClassifier.Classify(item.Status, type, reason), item.Status, item.Index, item.Id, type, reason, ElasticDocumentVersion.Empty);
         }).ToList();
 
-        return new ClassifiedBulkResult(items, null);
+        return new BulkResult(items, null);
     }
 
     /// <summary>
