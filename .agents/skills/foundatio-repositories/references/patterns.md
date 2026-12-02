@@ -179,7 +179,7 @@ do
 
 ## Patch Operations
 
-Four patch types are available. All automatically set `UpdatedUtc` on models implementing `IHaveDates`.
+Four patch types are available. All automatically set `UpdatedUtc` on models implementing `IHaveDates`. `ScriptPatch` only moves `UpdatedUtc` forward: when the stored value is newer, for example because this writer's clock is behind, the script keeps it. A null, missing, or unparseable stored value is overwritten. `PartialPatch`, `JsonPatch`, and `ActionPatch` always assign the current time.
 
 | Patch Type | How It Works | When to Use |
 | --- | --- | --- |
@@ -242,7 +242,7 @@ var employees = await repository.GetByIdsAsync(ids, o => o.Cache());
 bool exists = await repository.ExistsAsync(id);
 ```
 
-**Gotcha:** When caching is disabled and no event listeners are registered, `RemoveAllAsync` uses Elasticsearch `delete_by_query`, which counts (and skips) version conflicts when concurrent writes modify matching documents. Since `delete_by_query` has no `retry_on_conflict`, the repository re-runs the query up to `o.Retry(n)` times (default 10) until conflicts clear. The returned count is the cumulative number deleted across attempts; if conflicts persist after the retry budget, a warning is logged and the partial count is returned (no exception).
+**Gotcha:** When caching is disabled and no event listeners are registered, `RemoveAllAsync` uses Elasticsearch `delete_by_query`, which counts (and skips) version conflicts when concurrent writes modify matching documents. Since `delete_by_query` has no `retry_on_conflict`, the repository re-runs the query up to `o.Retry(n) + 1` times (default 10, so 11 passes, no delay between passes) until conflicts clear. The returned count is the cumulative number deleted across attempts; if conflicts persist after the retry budget, a warning is logged and the partial count is returned (no exception).
 
 ## Command Options
 
