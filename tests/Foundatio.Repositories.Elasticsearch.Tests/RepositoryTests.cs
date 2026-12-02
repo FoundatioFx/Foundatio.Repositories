@@ -907,6 +907,66 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ScriptPatchAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
+    {
+        // Arrange
+        var storedUpdatedUtc = new DateTime(2025, 1, 1, 0, 5, 0, DateTimeKind.Utc);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc);
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc.AddMinutes(-5));
+
+        // Act
+        bool modified = await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.name = 'Patched';"));
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.True(modified);
+        Assert.NotNull(employee);
+        Assert.Equal("Patched", employee.Name);
+        Assert.Equal(storedUpdatedUtc, employee.UpdatedUtc);
+    }
+
+    [Fact]
+    public async Task ScriptPatchAsync_WhenScriptClearsUpdatedUtc_SetsCurrentTime()
+    {
+        // Arrange
+        var storedUpdatedUtc = new DateTime(2025, 1, 1, 0, 5, 0, DateTimeKind.Utc);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc);
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        var patchUtc = storedUpdatedUtc.AddMinutes(-5);
+        _configuration.TimeProvider = new FakeTimeProvider(patchUtc);
+
+        // Act
+        await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.name = 'Patched'; ctx._source.updatedUtc = null;"));
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(employee);
+        Assert.Equal("Patched", employee.Name);
+        Assert.Equal(patchUtc, employee.UpdatedUtc);
+    }
+
+    [Fact]
+    public async Task ScriptPatchAllAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
+    {
+        // Arrange
+        var storedUpdatedUtc = new DateTime(2025, 1, 1, 0, 5, 0, DateTimeKind.Utc);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc);
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc.AddMinutes(-5));
+
+        // Act
+        long modified = await _employeeRepository.PatchAllAsync(q => q.Id(employee.Id), new ScriptPatch("ctx._source.name = 'Patched';"), o => o.ImmediateConsistency());
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.Equal(1, modified);
+        Assert.NotNull(employee);
+        Assert.Equal("Patched", employee.Name);
+        Assert.Equal(storedUpdatedUtc, employee.UpdatedUtc);
+    }
+
+    [Fact]
     public async Task PartialPatchAsync_WithNameChange_SetsUpdatedUtcAndPreservesCreatedUtc()
     {
         // Arrange
@@ -1108,6 +1168,26 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.NotNull(employee.MetaData);
         Assert.Equal(originalCreated, employee.MetaData.DateCreatedUtc);
         Assert.Equal(expectedUpdated, employee.MetaData.DateUpdatedUtc);
+    }
+
+    [Fact]
+    public async Task ScriptPatchAsync_WithDateMetaDataModelAndClockBehind_KeepsNewerNestedDateUpdatedUtc()
+    {
+        // Arrange
+        var storedUpdatedUtc = new DateTime(2025, 1, 1, 0, 5, 0, DateTimeKind.Utc);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc);
+        var employee = await _employeeWithDateMetaDataRepository.AddAsync(EmployeeWithDateMetaDataGenerator.Default);
+        _configuration.TimeProvider = new FakeTimeProvider(storedUpdatedUtc.AddMinutes(-5));
+
+        // Act
+        await _employeeWithDateMetaDataRepository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.name = 'ScriptPatched';"));
+
+        // Assert
+        employee = await _employeeWithDateMetaDataRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(employee);
+        Assert.Equal("ScriptPatched", employee.Name);
+        Assert.NotNull(employee.MetaData);
+        Assert.Equal(storedUpdatedUtc, employee.MetaData.DateUpdatedUtc);
     }
 
     [Fact]
