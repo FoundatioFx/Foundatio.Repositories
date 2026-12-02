@@ -137,27 +137,25 @@ public partial class ElasticReindexer
 
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
 
-        bool countsVerified;
-
-        if (workItem.QuiesceSource && workItem.OldIndex != workItem.NewIndex)
-            countsVerified = await ReconcileThenPromoteAsync(workItem, progress, catchUpPlan, cancellationToken).AnyContext();
-        else
-            countsVerified = await PromoteThenReconcileAsync(workItem, progress, catchUpPlan, startTime, cancellationToken).AnyContext();
+        var (countsVerified, promotion) = workItem.QuiesceSource && !String.Equals(workItem.OldIndex, workItem.NewIndex, StringComparison.Ordinal)
+            ? await ReconcileThenPromoteAsync(workItem, progress, catchUpPlan, cancellationToken).AnyContext()
+            : await PromoteThenReconcileAsync(workItem, progress, catchUpPlan, startTime, cancellationToken).AnyContext();
 
         // Recorded here because every step that can fail the migration has now succeeded, and deliberately
         // before the queue item is acknowledged and before the source is deleted. Writing it any earlier would
         // make it evidence of a migration still in progress; writing it after cleanup would leave a finished
         // migration indistinguishable from one that failed after the cutover.
-        if (workItem.OldIndex != workItem.NewIndex)
+        if (promotion is not null)
         {
             using var completionTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             // Use the queued identity for redelivery even when cleanup deletes its canonical source alias.
             await RecordCompletionAsync(requestedWorkItem, completionTimeout.Token).AnyContext();
+            await ForgetPromotionIntentAsync(promotion.Id, promotion.OwnerToken).AnyContext();
         }
 
         // Cleanup is deliberately after the completion record and is not allowed to undo it: deleting the
         // source is an optimization, and a failure there must not send a finished migration back to copying.
-        if (countsVerified && workItem.DeleteOld && workItem.OldIndex != workItem.NewIndex)
+        if (countsVerified && workItem.DeleteOld && promotion is not null)
         {
             await progress.RenewLeaseAsync().AnyContext();
             await DeleteOldIndexAsync(workItem, progressCallbackAsync, cancellationToken).AnyContext();
@@ -175,7 +173,7 @@ public partial class ElasticReindexer
     /// can interfere. See <see cref="ReindexWorkItem.QuiesceSource"/> for what that costs and
     /// <see cref="VerifyDocumentCountsAsync"/> for why verification cannot fail the migration in this ordering.
     /// </remarks>
-    private async Task<bool> PromoteThenReconcileAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, DateTime startTime, CancellationToken cancellationToken)
+    private async Task<(bool CountsVerified, AliasPromotion? Promotion)> PromoteThenReconcileAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, DateTime startTime, CancellationToken cancellationToken)
     {
         Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
         // Enforced BEFORE any alias changes. When the catch-up pass cannot run, the only way to keep the
@@ -185,12 +183,13 @@ public partial class ElasticReindexer
         // would report the failure without preventing it, since the alias has already moved.
         var checkpoint = await EnsureCatchUpPossibleAsync(workItem, catchUpPlan, startTime, progressCallbackAsync, cancellationToken).AnyContext();
 
-        if (workItem.OldIndex != workItem.NewIndex)
+        AliasPromotion? promotion = null;
+        if (!String.Equals(workItem.OldIndex, workItem.NewIndex, StringComparison.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             // Once promotion begins, its outcome may be ambiguous. Finish required reconciliation independently
             // of host shutdown; the no-progress watchdog still bounds stalled server tasks.
-            await SwitchAliasesAsync(workItem, progress, 92, cancellationToken).AnyContext();
+            promotion = await SwitchAliasesAsync(workItem, progress, 92, cancellationToken).AnyContext();
             cancellationToken = CancellationToken.None;
         }
 
@@ -208,7 +207,8 @@ public partial class ElasticReindexer
         // Verify the destination isn't short of the source on every reindex, not only when the old index
         // happens to be scheduled for deletion - the shortfall gate used to live inside the delete branch, so
         // a DeleteOld = false reindex was never checked at all.
-        return await VerifyDocumentCountsAsync(workItem, progressCallbackAsync, cancellationToken).AnyContext();
+        bool countsVerified = await VerifyDocumentCountsAsync(workItem, progressCallbackAsync, cancellationToken).AnyContext();
+        return (countsVerified, promotion);
     }
 
     /// <summary>
@@ -216,7 +216,7 @@ public partial class ElasticReindexer
     /// reconciliation, then verify unchanged per-primary checkpoints and exact output counts before promotion.
     /// </summary>
     /// <remarks>The source stays blocked after dispatch, including when the cutover outcome is unknown.</remarks>
-    private async Task<bool> ReconcileThenPromoteAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, CancellationToken cancellationToken)
+    private async Task<(bool CountsVerified, AliasPromotion? Promotion)> ReconcileThenPromoteAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, CancellationToken cancellationToken)
     {
         Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
         var writeBlock = await IndexWriteBlock.ApplyAsync(_client, workItem, _logger, cancellationToken).AnyContext();
@@ -237,10 +237,10 @@ public partial class ElasticReindexer
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "source changed while the write block should have been held");
             cancellationToken.ThrowIfCancellationRequested();
 
-            await SwitchAliasesAsync(workItem, progress, 99, cancellationToken, writeBlock).AnyContext();
+            var promotion = await SwitchAliasesAsync(workItem, progress, 99, cancellationToken, writeBlock).AnyContext();
             await writeBlock.ForgetAcknowledgedCutoverAsync().AnyContext();
 
-            return true;
+            return (true, promotion);
         }
         finally
         {

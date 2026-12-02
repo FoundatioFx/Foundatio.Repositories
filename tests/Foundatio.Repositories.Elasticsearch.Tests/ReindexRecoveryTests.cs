@@ -131,6 +131,7 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
             Assert.True(cancellation.IsCancellationRequested);
             Assert.Equal(["existing", "late"], await IdsAsync(work.NewIndex));
             Assert.True(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+            Assert.Null(await ReindexSafetyState.ReadAsync(_client, ReindexSafetyState.GetId("promotion", work.Alias), TestCancellationToken));
         });
 
     [Fact]
@@ -221,6 +222,7 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
             // Assert
             Assert.Equal(["before", "in-flight"], await IdsAsync(work.OldIndex));
             Assert.False(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+            Assert.NotNull(await ReindexSafetyState.ReadAsync(_client, ReindexSafetyState.GetId("promotion", work.Alias), TestCancellationToken));
         });
 
     [Fact]

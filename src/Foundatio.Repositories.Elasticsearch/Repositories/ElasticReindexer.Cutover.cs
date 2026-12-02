@@ -76,7 +76,7 @@ public partial class ElasticReindexer
         var (index, aliases) = await ReadSourceAliasesAsync(workItem.OldIndex, cancellationToken).AnyContext();
         string canonical = CompatibilityIndexName.GetCanonicalName(index, workItem.Alias);
         if (!String.Equals(index, workItem.OldIndex, StringComparison.Ordinal)
-            && (!String.Equals(canonical, workItem.OldIndex, StringComparison.Ordinal) || !aliases.ContainsKey(canonical)))
+            && (!String.Equals(canonical, workItem.OldIndex, StringComparison.Ordinal) || !aliases.HasCanonicalCompatibilityAlias(canonical)))
             throw new ReindexCompletionUnknownException(workItem.Alias, workItem.OldIndex, workItem.NewIndex,
                 "the source name did not identify a physical index or its canonical compatibility alias");
 
@@ -121,7 +121,7 @@ public partial class ElasticReindexer
     /// <exception cref="ReindexIncompleteException">
     /// Alias promotion was not confirmed. The server may have applied it; inspect the actual alias state.
     /// </exception>
-    private async Task SwitchAliasesAsync(ReindexWorkItem workItem, ReindexProgress progress, int percent, CancellationToken cancellationToken, IndexWriteBlock? writeBlock = null)
+    private async Task<AliasPromotion> SwitchAliasesAsync(ReindexWorkItem workItem, ReindexProgress progress, int percent, CancellationToken cancellationToken, IndexWriteBlock? writeBlock = null)
     {
         var (physicalSource, aliases) = await ReadSourceAliasesAsync(workItem.OldIndex, cancellationToken).AnyContext();
         if (!String.Equals(physicalSource, workItem.OldIndex, StringComparison.Ordinal))
@@ -188,9 +188,11 @@ public partial class ElasticReindexer
         }
 
         progress.MarkPromoted();
-        await ForgetPromotionIntentAsync(promotionId, intent.OwnerToken).AnyContext();
         await progress.ReportAsync(percent, $"Updated aliases: {workItem.OldIndex} -> {workItem.NewIndex}").AnyContext();
+        return new AliasPromotion(promotionId, intent.OwnerToken);
     }
+
+    private sealed record AliasPromotion(string Id, string OwnerToken);
 
     private async Task ForgetPromotionIntentAsync(string id, string ownerToken)
     {
