@@ -172,7 +172,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         // Build MultiGetOperation objects for each ID
         var itemsForMultiGet = itemsToFind.Where(i => i.Routing != null || !HasParent).ToList();
-        IReadOnlyCollection<MultiGetError> itemErrors = [];
+        IReadOnlyCollection<(int Position, MultiGetError Error)> itemErrors = [];
         if (itemsForMultiGet.Count > 0)
         {
             var docOperations = itemsForMultiGet
@@ -194,7 +194,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             if (!multiGetResults.IsValidResponse)
                 throw new DocumentException(multiGetResults.GetErrorMessage("Error getting documents"), multiGetResults.OriginalException());
 
-            itemErrors = options.ShouldThrowOnMultiGetErrors() ? multiGetResults.GetItemErrors(docOperations, _logger) : [];
+            itemErrors = options.ShouldThrowOnMultiGetErrors() ? multiGetResults.GetItemErrorsWithPositions(docOperations, _logger) : [];
 
             foreach (var findHit in multiGetResults.ToFindHits(_logger))
             {
@@ -227,8 +227,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         if (itemErrors.Count > 0)
         {
-            var stillMissingIds = new HashSet<string>(itemsToFind.Select(id => id.Value));
-            var unresolvedErrors = itemErrors.Where(e => e.Id is null || stillMissingIds.Contains(e.Id.ToString())).ToList();
+            var stillMissingIds = itemsToFind.ToHashSet();
+            var unresolvedErrors = itemErrors.Where(e => stillMissingIds.Contains(itemsForMultiGet[e.Position])).Select(e => e.Error).ToList();
             if (unresolvedErrors.Count > 0)
                 throw CreateMultiGetException(unresolvedErrors);
         }
@@ -502,10 +502,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
         else if (options.HasSnapshotScrollId())
         {
-            var scrollRequest = new ScrollRequest(options.GetSnapshotScrollId()!) { Scroll = options.GetSnapshotLifetime() };
-            var response = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
-            _logger.LogRequest(response, options.GetQueryLogLevel());
-            result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+            result = await ReadScrollPageAsync<TResult>(options.GetSnapshotScrollId()!, options).AnyContext();
         }
         else
         {
@@ -537,9 +534,21 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             }
             else
             {
-                var response = await _client.SearchAsync<TResult>(searchDescriptor).AnyContext();
-                _logger.LogRequest(response, options.GetQueryLogLevel());
-                result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+                SearchResponse<TResult>? response = null;
+                try
+                {
+                    response = await _client.SearchAsync<TResult>(searchDescriptor).AnyContext();
+                    _logger.LogRequest(response, options.GetQueryLogLevel());
+                    result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+                }
+                catch (Exception) when (options.ShouldRequireCompleteSearchResults())
+                {
+                    string? pitId = pagingStrategy is PagingStrategy.SearchAfterPointInTime && options.IsRepoOwnedPointInTime()
+                        ? response?.PitId ?? ((SearchRequest)searchDescriptor).Pit?.Id
+                        : null;
+                    await ReleaseFailedSearchContextAsync(response?.ScrollId?.ToString(), pitId, options).AnyContext();
+                    throw;
+                }
             }
         }
 
@@ -550,10 +559,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             // clear the scroll
             string? scrollId = result.GetScrollId();
             if (!String.IsNullOrEmpty(scrollId))
-            {
-                var response = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
-                _logger.LogRequest(response, options.GetQueryLogLevel());
-            }
+                await ClearScrollAsync(scrollId, options).AnyContext();
         }
 
         if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && options.IsRepoOwnedPointInTime())
@@ -577,6 +583,44 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         _logger.LogRequest(response);
     }
 
+    private async Task<FindResults<TResult>> ReadScrollPageAsync<TResult>(string scrollId, ICommandOptions options) where TResult : class, new()
+    {
+        var scrollRequest = new ScrollRequest(scrollId) { Scroll = options.GetSnapshotLifetime() };
+        ScrollResponse<TResult>? response = null;
+        try
+        {
+            response = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
+            _logger.LogRequest(response, options.GetQueryLogLevel());
+            return response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+        }
+        catch (Exception) when (options.ShouldRequireCompleteSearchResults())
+        {
+            await ReleaseFailedSearchContextAsync(response?.ScrollId?.ToString() ?? scrollId, null, options).AnyContext();
+            throw;
+        }
+    }
+
+    private async Task ReleaseFailedSearchContextAsync(string? scrollId, string? pointInTimeId, ICommandOptions options)
+    {
+        try
+        {
+            if (!String.IsNullOrEmpty(scrollId))
+                await ClearScrollAsync(scrollId, options).AnyContext();
+            else if (!String.IsNullOrEmpty(pointInTimeId))
+                await ClosePointInTimeAsync(pointInTimeId).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to release a paging context after a failed search");
+        }
+    }
+
+    private async Task ClearScrollAsync(string scrollId, ICommandOptions options)
+    {
+        var response = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
+        _logger.LogRequest(response, options.GetQueryLogLevel());
+    }
+
     private async Task<FindResults<TResult>> GetNextPageFunc<TResult>(FindResults<TResult> previousResults, IRepositoryQuery query, ICommandOptions options) where TResult : class, new()
     {
         ArgumentNullException.ThrowIfNull(previousResults);
@@ -584,19 +628,12 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         string? scrollId = previousResults.GetScrollId();
         if (!String.IsNullOrEmpty(scrollId))
         {
-            var scrollRequest = new ScrollRequest(scrollId) { Scroll = options.GetSnapshotLifetime() };
-            var scrollResponse = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
-            _logger.LogRequest(scrollResponse, options.GetQueryLogLevel());
-
-            var results = scrollResponse.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+            var results = await ReadScrollPageAsync<TResult>(scrollId, options).AnyContext();
             ((IFindResults<TResult>)results).Page = previousResults.Page + 1;
 
             // clear the scroll
             if (!results.HasMore)
-            {
-                var clearScrollResponse = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
-                _logger.LogRequest(clearScrollResponse, options.GetQueryLogLevel());
-            }
+                await ClearScrollAsync(results.GetScrollId() ?? scrollId, options).AnyContext();
 
             return results;
         }

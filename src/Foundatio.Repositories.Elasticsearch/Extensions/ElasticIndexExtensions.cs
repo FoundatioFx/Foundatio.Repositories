@@ -488,16 +488,16 @@ public static class ElasticIndexExtensions
     /// <exception cref="DocumentException">The response contains an invalid item.</exception>
     public static IReadOnlyCollection<MultiGetError> GetItemErrors<T>(this MultiGetResponse<T> response, ILogger? logger = null) where T : class
     {
-        return response.GetItemErrors(null, logger);
+        return response.GetItemErrorsWithPositions(null, logger).Select(item => item.Error).ToArray();
     }
 
-    internal static IReadOnlyCollection<MultiGetError> GetItemErrors<T>(this MultiGetResponse<T> response, IReadOnlyList<MultiGetOperation>? operations, ILogger? logger) where T : class
+    internal static IReadOnlyCollection<(int Position, MultiGetError Error)> GetItemErrorsWithPositions<T>(this MultiGetResponse<T> response, IReadOnlyList<MultiGetOperation>? operations, ILogger? logger) where T : class
     {
         ArgumentNullException.ThrowIfNull(response);
         if (response.Docs is null || (operations is not null && response.Docs.Count != operations.Count))
             throw new DocumentException("Elasticsearch returned an unexpected number of multi-get items.");
 
-        List<MultiGetError>? errors = null;
+        List<(int Position, MultiGetError Error)>? errors = null;
         int position = 0;
         foreach (var doc in response.Docs)
         {
@@ -537,13 +537,13 @@ public static class ElasticIndexExtensions
                         throw new DocumentException($"Elasticsearch returned an unexpected multi-get error ID; expected {expectedId}, received {error.Id}.");
 
                     errors ??= [];
-                    errors.Add(error);
+                    errors.Add((position, error));
                 }
             );
             position++;
         }
 
-        return errors ?? (IReadOnlyCollection<MultiGetError>)[];
+        return errors ?? (IReadOnlyCollection<(int, MultiGetError)>)[];
     }
 
     private static readonly long _epochTicks = new DateTimeOffset(1970, 1, 1, 0, 0, 0, 0, TimeSpan.Zero).Ticks;

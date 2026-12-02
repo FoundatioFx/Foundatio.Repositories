@@ -186,6 +186,8 @@ public sealed class MultiGetResponseValidationTests
         {
             var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync(ids, options));
             Assert.Contains(timeout ? "timed out" : "failed shards", exception.Message);
+            if (snapshot)
+                Assert.Equal(1, invoker.ClearScrollCount);
             Assert.Equal(keyed ? 2 : 1, cache.Count);
             if (keyed)
             {
@@ -209,6 +211,29 @@ public sealed class MultiGetResponseValidationTests
         Assert.Equal(laterPage ? 2 : 1, invoker.SearchCount);
         Assert.True(options.ShouldUseCache());
         Assert.False(options.ShouldReadCache());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IncompleteFallback_ReleasesOnlyRepositoryOwnedPointInTimeAsync(bool callerOwned)
+    {
+        // Arrange
+        using var cache = new InMemoryCacheClient();
+        using var invoker = new FallbackRequestInvoker(true, false);
+        using var configuration = new TestConfiguration(invoker, cache);
+        using var repository = new TestRepository(new IdentityIndex(configuration), hasParent: true);
+        var options = new CommandOptions().ThrowOnMultiGetErrors().SearchAfterPaging(SearchAfterPagingMode.PointInTime);
+        if (callerOwned)
+            options.PointInTimeId("caller-pit");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync(["present"], options));
+
+        // Assert
+        Assert.Contains("timed out", exception.Message);
+        Assert.Equal(callerOwned ? 0 : 1, invoker.OpenPointInTimeCount);
+        Assert.Equal(callerOwned ? 0 : 1, invoker.ClosePointInTimeCount);
     }
 
     [Theory]
@@ -417,7 +442,7 @@ public sealed class MultiGetResponseValidationTests
     public async Task ItemErrors_AfterFallback_ExcludesRecoveredErrorsAsync()
     {
         using var cache = new InMemoryCacheClient();
-        using var invoker = new FallbackRequestInvoker(false, false, complete: true, itemErrors: true);
+        using var invoker = new FallbackRequestInvoker(false, false, complete: true, itemErrors: FallbackItemErrors.DistinctIds);
         using var configuration = new TestConfiguration(invoker, cache);
         using var repository = new TestRepository(new IdentityIndex(configuration) { HasMultipleIndexes = true });
 
@@ -429,11 +454,38 @@ public sealed class MultiGetResponseValidationTests
         Assert.Equal(0, cache.Count);
     }
 
-    private sealed class FallbackRequestInvoker(bool timeout, bool laterPage, bool complete = false, bool snapshot = false, bool itemErrors = false)
+    [Fact]
+    public async Task ItemErrorRecoveredForOneRoute_DoesNotFailForAMissingRouteWithTheSameIdAsync()
+    {
+        // Arrange
+        using var cache = new InMemoryCacheClient();
+        using var invoker = new FallbackRequestInvoker(false, false, complete: true, itemErrors: FallbackItemErrors.SharedId);
+        using var configuration = new TestConfiguration(invoker, cache);
+        using var repository = new TestRepository(new IdentityIndex(configuration) { HasMultipleIndexes = true });
+        var ids = new Ids(new Id("present", "route-a"), new Id("present", "route-b"));
+
+        // Act
+        var documents = await repository.GetByIdsAsync(ids, o => o.ThrowOnMultiGetErrors());
+
+        // Assert
+        Assert.Equal("present", Assert.Single(documents).Id);
+    }
+
+    private enum FallbackItemErrors
+    {
+        None,
+        DistinctIds,
+        SharedId
+    }
+
+    private sealed class FallbackRequestInvoker(bool timeout, bool laterPage, bool complete = false, bool snapshot = false, FallbackItemErrors itemErrors = FallbackItemErrors.None)
         : InMemoryRequestInvoker(null, headers: new Dictionary<string, IEnumerable<string>>(StringComparer.OrdinalIgnoreCase) { ["x-elastic-product"] = ["Elasticsearch"] }), IRequestInvoker
     {
         public int MultiGetCount { get; private set; }
         public int SearchCount { get; private set; }
+        public int ClearScrollCount { get; private set; }
+        public int OpenPointInTimeCount { get; private set; }
+        public int ClosePointInTimeCount { get; private set; }
 
         TResponse IRequestInvoker.Request<TResponse>(Endpoint endpoint, BoundConfiguration configuration, PostData? postData)
         {
@@ -449,9 +501,11 @@ public sealed class MultiGetResponseValidationTests
             if (typeof(TResponse) == typeof(MultiGetResponse<Identity>))
             {
                 MultiGetCount++;
-                if (itemErrors)
+                if (itemErrors is not FallbackItemErrors.None)
                 {
-                    body = Encoding.UTF8.GetBytes("""{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"missing","error":{"type":"index_closed_exception","reason":"closed"}}]}""");
+                    body = Encoding.UTF8.GetBytes(itemErrors is FallbackItemErrors.SharedId
+                        ? """{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"present","found":false}]}"""
+                        : """{"docs":[{"_index":"identity","_id":"present","error":{"type":"index_closed_exception","reason":"closed"}},{"_index":"identity","_id":"missing","error":{"type":"index_closed_exception","reason":"closed"}}]}""");
                     return BuildResponseAsync<TResponse>(endpoint, configuration, postData, cancellationToken, body);
                 }
                 body = Encoding.UTF8.GetBytes(complete
@@ -471,11 +525,28 @@ public sealed class MultiGetResponseValidationTests
                     took = 1,
                     timed_out = failed && timeout,
                     _shards = new { total = 2, successful = failed && !timeout ? 1 : 2, skipped = 0, failed = failed && !timeout ? 1 : 0 },
-                    hits = new { total = new { value = hitIds.Length, relation = "eq" }, hits = Array.ConvertAll(hitIds, id => new { _index = "identity", _id = id, _source = new { id } }) }
+                    hits = new
+                    {
+                        total = new { value = hitIds.Length, relation = "eq" },
+                        hits = Array.ConvertAll(hitIds, id => new { _index = "identity", _id = id, _routing = itemErrors is FallbackItemErrors.SharedId ? "route-a" : null, _source = new { id } })
+                    }
                 });
             }
             else if (typeof(TResponse) == typeof(ClearScrollResponse))
+            {
+                ClearScrollCount++;
                 body = Encoding.UTF8.GetBytes("""{"succeeded":true,"num_freed":1}""");
+            }
+            else if (typeof(TResponse) == typeof(OpenPointInTimeResponse))
+            {
+                OpenPointInTimeCount++;
+                body = Encoding.UTF8.GetBytes("""{"id":"repository-pit"}""");
+            }
+            else if (typeof(TResponse) == typeof(ClosePointInTimeResponse))
+            {
+                ClosePointInTimeCount++;
+                body = Encoding.UTF8.GetBytes("""{"succeeded":true,"num_freed":1}""");
+            }
             else
                 throw new InvalidOperationException($"Unexpected response type: {typeof(TResponse).Name}, request: {endpoint.Uri}");
 
