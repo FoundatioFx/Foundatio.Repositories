@@ -343,7 +343,8 @@ public class DailyIndex : VersionedIndex
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
     {
-        var indexes = await GetIndexesAsync().AnyContext();
+        var discoveredIndexes = await GetIndexesAsync().AnyContext();
+        var indexes = discoveredIndexes.Where(index => index.IsOwnedForMaintenance).ToList();
         if (indexes.Count == 0)
             return;
 
