@@ -281,13 +281,13 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         // Act
         await version2Index.ReindexAsync(cancellationToken: TestCancellationToken);
 
-        // Delete through the alias, which now points at the destination. The source is untouched, so a naive
-        // count comparison would see the destination as one document short.
         IEmployeeRepository version2Repository = new EmployeeRepository(_configuration);
-        await version2Repository.RemoveAsync(employees.First(), o => o.ImmediateConsistency());
+        string deletedId = employees.First().Id;
+        var promotedEmployee = await version2Repository.GetByIdAsync(deletedId, o => o.Cache(false));
+        Assert.NotNull(promotedEmployee);
+        await version2Repository.RemoveAsync(promotedEmployee, o => o.ImmediateConsistency());
 
-        // A second reindex of the same versions is a no-op, but re-running the verification must still not
-        // report loss, and must not resurrect the deleted document.
+        await version2Index.ReindexAsync(cancellationToken: TestCancellationToken);
         await _client.Indices.RefreshAsync(Indices.All, TestCancellationToken);
 
         // Assert
@@ -300,7 +300,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Equal(totalEmployees, oldCount.Count);
 
         // The deleted document must stay deleted.
-        Assert.Null(await version2Repository.GetByIdAsync(employees.First().Id));
+        Assert.Null(await version2Repository.GetByIdAsync(deletedId));
     }
 
     [Theory]
