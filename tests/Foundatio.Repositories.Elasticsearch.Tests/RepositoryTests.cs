@@ -939,6 +939,11 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(timeProvider.GetUtcNow().UtcDateTime, timestamp.GetDateTime());
     }
 
+    private sealed class TimestampPathRepository(IIndex index, string fieldPath) : ElasticRepositoryBase<Employee>(index)
+    {
+        protected override string GetUpdatedUtcFieldPath() => fieldPath;
+    }
+
     [Fact]
     public async Task ScriptPatchAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
     {
@@ -3101,8 +3106,4 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(0, await _identityRepositoryWithNoCaching.CountAsync());
     }
 
-    private sealed class TimestampPathRepository(IIndex index, string fieldPath) : ElasticRepositoryBase<Employee>(index)
-    {
-        protected override string GetUpdatedUtcFieldPath() => fieldPath;
-    }
 }
