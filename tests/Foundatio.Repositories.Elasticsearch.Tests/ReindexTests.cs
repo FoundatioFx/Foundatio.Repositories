@@ -1006,9 +1006,14 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         var block = await _client.Transport.RequestAsync<StringResponse>(Elastic.Transport.HttpMethod.PUT,
             $"/{completionIndex}/_settings", PostData.String("""{"index.blocks.write":true}"""), TestCancellationToken);
         Assert.True(block.ApiCallDetails.HasSuccessfulStatusCode, block.Body);
+        string promotionId = ReindexSafetyState.GetId("promotion", version1Index.Name);
+        string sourceUuid = await ReindexSafetyState.ReadIndexUuidAsync(_client, version1Index.VersionedName, TestCancellationToken);
         await using AsyncDisposableAction cleanup = new(async () =>
         {
             await _client.Indices.DeleteAsync(completionIndex, TestCancellationToken);
+            var intent = await ReindexSafetyState.ReadAsync(_client, promotionId, TestCancellationToken);
+            if (intent?.SourceUuid == sourceUuid)
+                await ReindexSafetyState.DeleteAsync(_client, promotionId, intent.OwnerToken, TestCancellationToken);
         });
 
         var reindexer = new ElasticReindexer(_client, _configuration.Serializer, Log.CreateLogger<ElasticReindexer>());
@@ -1020,6 +1025,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Contains("completion could not be recorded", exception.Reason);
+        var pending = await ReindexSafetyState.ReadAsync(_client, promotionId, TestCancellationToken);
+        Assert.Equal(sourceUuid, pending?.SourceUuid);
         Assert.Equal(5, (await _client.CountAsync<Identity>(c => c.Indices(version2Index.VersionedName), TestCancellationToken)).Count);
         Assert.False(await reindexer.HasCompletionEvidenceAsync(workItem, TestCancellationToken));
         Assert.True((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
