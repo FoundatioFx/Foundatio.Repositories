@@ -9,6 +9,7 @@ using Elastic.Transport;
 using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
@@ -214,7 +215,7 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         await version2.ConfigureAsync();
 
         // Act
-        await version2.ReindexAsync();
+        await version2.ReindexAsync(cancellationToken: TestCancellationToken);
 
         // Assert
         await AssertIndexExistsAsync(version2.VersionedName, true);
@@ -418,7 +419,7 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         var employee = await repository.AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
         Assert.NotNull(employee?.Id);
         await version2.ConfigureAsync();
-        await version2.ReindexAsync();
+        await version2.ReindexAsync(cancellationToken: TestCancellationToken);
         await AssertIndexExistsAsync(version1.VersionedName, true);
         var compatibility = await version2.GetIndexCompatibilityAsync(TestCancellationToken);
         var version1Compatibility = Assert.Single(compatibility, i => String.Equals(i.Name, version1.VersionedName, StringComparison.Ordinal));
@@ -767,13 +768,15 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         Assert.NotNull(await repository.GetByIdAsync(employee.Id));
     }
 
-    [Fact]
-    public async Task SchemaReindexAfterCompatibilityUpgrade_UsesPrefixedPhysicalSource()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SchemaReindexAfterCompatibilityUpgrade_UsesPrefixedPhysicalSource(bool queued)
     {
         // Arrange
         string name = $"compat-then-schema-{Guid.NewGuid():N}";
         var version1 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 1);
-        var version2 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 2);
+        var version2 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 2) { QuiesceSourceOnReindex = true };
         await version1.DeleteAsync();
         await version2.DeleteAsync();
         await using AsyncDisposableAction version1Scope = new(() => version1.DeleteAsync());
@@ -792,7 +795,28 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         Assert.Equal(compatibilityTarget, versionedAlias.Indices.Keys.Single().ToString());
         ReplaceRegisteredCompatibilityIndex(version2);
         await version2.ConfigureAsync();
-        await version2.ReindexAsync();
+        if (queued)
+        {
+            var work = version2.CreateReindexWorkItem(1);
+            Assert.Equal(version1.VersionedName, work.OldIndex);
+            var handler = new ReindexWorkItemHandler(_configuration);
+            int copying = 0;
+            await using var lease = await handler.GetWorkItemLockAsync(work, TestCancellationToken);
+            Assert.NotNull(lease);
+            var context = new Foundatio.Jobs.WorkItemContext(work, "compatibility-schema", lease, TestCancellationToken, (progress, _) =>
+            {
+                if (progress is 0)
+                    copying++;
+                return Task.CompletedTask;
+            });
+            await handler.HandleItemAsync(context);
+            await handler.HandleItemAsync(context);
+            Assert.Equal(1, copying);
+        }
+        else
+        {
+            await version2.ReindexAsync(cancellationToken: TestCancellationToken);
+        }
 
         // Assert
         var aliasResponse = await _client.Indices.GetAsync((Indices)name, cancellationToken: TestCancellationToken);
@@ -807,6 +831,60 @@ public sealed partial class IndexCompatibilityUpgradeTests : ElasticRepositoryTe
         var retiredVersionAliasResponse = await _client.Indices.GetAsync((Indices)version1.VersionedName,
             d => d.IgnoreUnavailable(), TestCancellationToken);
         Assert.Empty(retiredVersionAliasResponse.Indices);
+    }
+
+    [Fact]
+    public async Task SchemaReindex_WhenCompatibilityRecoveryIsPending_KeepsTheSourceAndItsMarker()
+    {
+        // Arrange
+        string name = $"schema-blocked-by-compat-{Guid.NewGuid():N}";
+        var version1 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 1);
+        var version2 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 2) { QuiesceSourceOnReindex = true };
+        await using AsyncDisposableAction cleanup = new(async () =>
+        {
+            await version2.DeleteAsync();
+            await version1.DeleteAsync();
+        });
+        await version1.ConfigureAsync();
+        await version2.ConfigureAsync();
+        var marked = await _client.Indices.UpdateAliasesAsync(r => r.Actions(
+            a => a.Add(d => d.Index(version1.VersionedName).Alias(ElasticIndexCompatibilityUpgrader.OwnershipAlias).IsHidden(true))), TestCancellationToken);
+        Assert.True(marked.IsValidResponse, marked.GetErrorMessage());
+
+        // Act
+        await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() => version2.ReindexAsync(cancellationToken: TestCancellationToken));
+
+        // Assert
+        var source = await _client.Indices.GetAsync((Indices)name, cancellationToken: TestCancellationToken);
+        var backing = Assert.Single(source.Indices);
+        Assert.Equal(version1.VersionedName, backing.Key.ToString());
+        Assert.True(backing.Value.Aliases.HasExactHiddenAlias(ElasticIndexCompatibilityUpgrader.OwnershipAlias));
+    }
+
+    [Fact]
+    public async Task UpgradeIndexCompatibility_WhenSchemaPromotionIsPending_KeepsTheSource()
+    {
+        // Arrange
+        string name = $"compat-blocked-by-schema-{Guid.NewGuid():N}";
+        var version1 = new ForcedIncompatibleVersionedEmployeeIndex(_configuration, name, 1);
+        await using AsyncDisposableAction cleanup = new(() => version1.DeleteAsync());
+        await version1.ConfigureAsync();
+        RegisterCompatibilityIndex(version1);
+        string source = version1.VersionedName;
+        string promotionId = ReindexSafetyState.GetId("promotion", name);
+        string sourceUuid = await ReindexSafetyState.ReadIndexUuidAsync(_client, source, TestCancellationToken);
+        var intent = new ReindexSafetyState.Entry("promotion", source, $"{name}-v2", name, sourceUuid);
+        await ReindexSafetyState.WriteAsync(_client, promotionId, intent, true, TestCancellationToken);
+        await using AsyncDisposableAction markerCleanup = new(() => ReindexSafetyState.DeleteAsync(_client, promotionId, intent.OwnerToken, TestCancellationToken));
+
+        // Act
+        await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() =>
+            _configuration.UpgradeIndexCompatibilityAsync([version1], cancellationToken: TestCancellationToken));
+
+        // Assert
+        var aliases = await _client.Indices.GetAsync((Indices)name, cancellationToken: TestCancellationToken);
+        Assert.Equal(source, Assert.Single(aliases.Indices).Key.ToString());
+        Assert.Equal(intent, await ReindexSafetyState.ReadAsync(_client, promotionId, TestCancellationToken));
     }
 
     [Fact]
