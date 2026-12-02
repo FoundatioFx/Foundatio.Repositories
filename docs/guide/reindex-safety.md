@@ -86,6 +86,8 @@ Keep mappings, scripts, ingest pipelines, and their dependencies stable for both
 
 Before a default full copy, each existing destination document must still exist in the source with the same ID and routing. A missing document stops the copy and leaves both indexes intact. A scripted default full copy requires an empty destination because a script can change document identities or skip documents. Use a fresh, configured destination or quiesced reconciliation to recover. Explicit `StartUtc` ranges retain existing destination documents outside the requested copy.
 
+Earlier releases could combine a full source copy with independently written destination documents. A full schema reindex now refuses that combination because a destination-only record may represent a source deletion. Plan an explicit data merge if both indexes contain authoritative records. Quiesced reconciliation uses the source as authoritative.
+
 Quiesced `StartUtc` is rejected because a partial source range cannot establish the full-copy contract. Scripted output must be deterministic, remain in the named destination, and produce unique output identities. Do not use a new script, destination generation, or quiesce flag to “approve” an earlier unknown result.
 
 ## Why blocking starts at the second pass

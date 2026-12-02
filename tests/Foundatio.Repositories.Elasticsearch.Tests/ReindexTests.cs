@@ -2153,7 +2153,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task CanReindexVersionedIndexWithDataInBothIndexesAsync()
+    public async Task DefaultReindex_WhenDestinationHasIndependentWrites_RefusesCutoverAndRetainsBothIndexes()
     {
         var version1Index = new VersionedEmployeeIndex(_configuration, 1);
         await version1Index.DeleteAsync();
@@ -2212,30 +2212,18 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Single(indices);
         Assert.Equal(version1Index.VersionedName, indices.First().Key);
 
-        await version2Index.ReindexAsync(cancellationToken: TestCancellationToken);
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => version2Index.ReindexAsync(cancellationToken: TestCancellationToken));
 
-        aliasResponse = await _client.Indices.GetAliasAsync((Indices)version2Index.Name, cancellationToken: TestCancellationToken);
-        Assert.True(aliasResponse.IsValidResponse);
-#if ELASTICSEARCH9
-        Assert.NotNull(aliasResponse.Aliases);
-        indices = aliasResponse.Aliases;
-#else
-        Assert.NotNull(aliasResponse.Values);
-        indices = aliasResponse.Values;
-#endif
-        Assert.Single(indices);
-        Assert.Equal(version2Index.VersionedName, indices.First().Key);
+        Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
 
-        Assert.Equal(2, await version1Index.GetCurrentVersionAsync());
-        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
-
-        await _client.Indices.RefreshAsync(Indices.All, cancellationToken: TestCancellationToken);
         countResponse = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
-        _logger.LogRequest(countResponse);
-        Assert.True(countResponse.IsValidResponse);
-        Assert.Equal(2, countResponse.Count);
+        Assert.True(countResponse.IsValidResponse, countResponse.GetErrorMessage());
+        Assert.Equal(1, countResponse.Count);
 
-        Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
+        countResponse = await _client.CountAsync<Employee>(d => d.Indices(version1Index.VersionedName), cancellationToken: TestCancellationToken);
+        Assert.True(countResponse.IsValidResponse, countResponse.GetErrorMessage());
+        Assert.Equal(1, countResponse.Count);
     }
 
     [Fact]
@@ -2326,7 +2314,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task CanReindexVersionedIndexWithDeletedDocsAsync()
+    public async Task DefaultReindex_WhenSourceDeletesAfterFirstCopy_RetainsSource()
     {
         var version1Index = new VersionedEmployeeIndex(_configuration, 1);
         await version1Index.DeleteAsync();
@@ -2362,25 +2350,29 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Single(indices);
         Assert.Equal(version1Index.VersionedName, indices.First().Key);
 
-        var countdown = new AsyncCountdownEvent(1);
+        var firstCopy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowPromotion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reindexTask = version2Index.ReindexAsync(async (progress, message) =>
         {
             _logger.LogInformation("Reindex Progress {Progress}%: {Message}", progress, message);
-            // Signal after any progress is made (reindex has started processing)
-            if (progress > 0 && countdown.CurrentCount > 0)
+            if (progress is 91)
             {
-                countdown.Signal();
-                await Task.Delay(1000, TestCancellationToken);
+                firstCopy.SetResult();
+                await allowPromotion.Task.WaitAsync(TestCancellationToken);
             }
         }, TestCancellationToken);
 
-        // Wait until the first reindex pass is done (with timeout to prevent hang).
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await countdown.WaitAsync(cts.Token);
-        Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
-        await repository.RemoveAllAsync(o => o.ImmediateConsistency());
+        try
+        {
+            await firstCopy.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+            Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
+            await repository.RemoveAllAsync(o => o.ImmediateConsistency());
+        }
+        finally
+        {
+            allowPromotion.SetResult();
+        }
 
-        // Resume after everythings been indexed.
         await reindexTask;
         aliasResponse = await _client.Indices.GetAliasAsync((Indices)version2Index.Name, cancellationToken: TestCancellationToken);
         _logger.LogRequest(aliasResponse);
@@ -2400,7 +2392,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         var countResponse = await _client.CountAsync<Employee>(d => d.Indices(version1Index.VersionedName), cancellationToken: TestCancellationToken);
         _logger.LogRequest(countResponse);
-        Assert.Equal(404, countResponse.ApiCallDetails.HttpStatusCode);
+        Assert.True(countResponse.IsValidResponse, countResponse.GetErrorMessage());
         Assert.Equal(0, countResponse.Count);
 
         countResponse = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
@@ -2412,7 +2404,6 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.NotNull(reindexedEmployee);
         employee.Version = reindexedEmployee.Version; // SeqNo/PrimaryTerm is not preserved across reindex
         Assert.Equal(employee, reindexedEmployee);
-        Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
     }
 
     [Fact]
