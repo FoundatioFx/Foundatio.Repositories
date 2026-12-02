@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -289,6 +290,47 @@ public sealed class QueryWriteFailureTests
             Assert.Equal(new[] { "one" }, repository.QueryInvalidationIds);
             Assert.Equal(new[] { "one" }, repository.QueryNotificationIds);
         }
+    }
+
+    [Theory]
+    [InlineData(1, false, 1000, 3)]
+    [InlineData(0, true, 997, 1)]
+    [InlineData(0, false, 997, 1)]
+    public async Task RemoveAllAsync_WithQueryConflicts_AccumulatesConfirmedDeletesAndNotifiesOnce(int retries, bool proceed, int deleted, int requests)
+    {
+        // Arrange
+        using var configuration = new TestConfiguration(
+            ("_delete_by_query", 200, """{"took":1,"timed_out":false,"total":1000,"deleted":997,"version_conflicts":3,"failures":[]}"""),
+            ("_refresh", 200, """{"_shards":{"total":1,"successful":1,"failed":0}}"""),
+            ("_delete_by_query", 200, """{"took":1,"timed_out":false,"total":3,"deleted":3,"version_conflicts":0,"failures":[]}"""));
+        using var repository = new TestRepository(configuration);
+        var options = new CommandOptions().ImmediateConsistency().Retry(retries);
+        if (proceed)
+            options.ProceedOnQueryConflicts();
+
+        int removalEvents = 0;
+        configuration.RequestCompleted = _ =>
+        {
+            if (!repository.DocumentsRemoved.HasHandlers)
+                repository.DocumentsRemoved.AddSyncHandler((_, _) => removalEvents++);
+        };
+
+        // Act
+        if (retries is 0 && !proceed)
+        {
+            var exception = await Assert.ThrowsAsync<VersionConflictDocumentException>(() => repository.RemoveAllAsync(options));
+            Assert.Contains("997", exception.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal(deleted, await repository.RemoveAllAsync(options));
+        }
+
+        // Assert
+        Assert.Equal(requests, configuration.Invoker.Requests);
+        Assert.Equal(retries + 1, configuration.Invoker.RequestPaths.Count(path => path.Contains("/_delete_by_query", StringComparison.Ordinal)));
+        Assert.Equal(1, removalEvents);
+        Assert.Equal(1, repository.QueryNotifications);
     }
 
     [Theory]
