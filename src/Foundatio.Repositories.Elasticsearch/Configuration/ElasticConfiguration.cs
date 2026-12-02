@@ -372,12 +372,16 @@ public class ElasticConfiguration : IElasticConfigurationCompatibility
             }
 
             var remaining = await index.GetIndexCompatibilityAsync(cancellationToken).AnyContext();
-            if (remaining.Any(i => i.RequiresReindexBeforeNextMajorUpgrade))
-            {
-                string remainingIndexes = String.Join(", ", remaining.Where(i => i.RequiresReindexBeforeNextMajorUpgrade).Select(i => i.Name));
-                throw new RepositoryException($"Elasticsearch version compatibility upgrade for index '{index.Name}' did not complete. Remaining incompatible indexes: {remainingIndexes}.");
-            }
+            EnsureCompatibilityUpgradeComplete(remaining, index.Name);
         }
+    }
+
+    internal static void EnsureCompatibilityUpgradeComplete(IReadOnlyCollection<IndexCompatibilityInfo> remaining, string indexName)
+    {
+        ThrowIfUnsupportedCompatibility(remaining, indexName);
+        var incompatible = remaining.Where(i => i.State is not IndexCompatibilityState.Current).Select(i => i.Name).ToArray();
+        if (incompatible.Length > 0)
+            throw new RepositoryException($"Elasticsearch version compatibility upgrade for index '{indexName}' did not complete. Remaining incompatible indexes: {String.Join(", ", incompatible)}.");
     }
 
     private static async Task ThrowIfSchemaUpgradePendingAsync(Index index, CancellationToken cancellationToken)

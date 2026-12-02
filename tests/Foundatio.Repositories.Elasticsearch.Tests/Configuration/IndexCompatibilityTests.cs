@@ -526,6 +526,30 @@ public partial class IndexCompatibilityTests
         Assert.Equal(0, index.CompatibilityChecks);
     }
 
+    [Theory]
+    [InlineData(7, "one major at a time")]
+    [InlineData(8, "Remaining incompatible indexes")]
+    [InlineData(9, null)]
+    public void EnsureCompatibilityUpgradeComplete_RequiresCurrentMajor(int createdMajor, string? expectedError)
+    {
+        // Arrange
+        var physical = new IndexCompatibilityInfo { Name = "employees-v1", CreatedMajor = createdMajor, ServerMajor = 9, ServerVersion = "9.5.0" };
+
+        // Act
+        var exception = Record.Exception(() => ElasticConfiguration.EnsureCompatibilityUpgradeComplete([physical], "employees"));
+
+        // Assert
+        if (expectedError is null)
+        {
+            Assert.Null(exception);
+            return;
+        }
+
+        var error = Assert.IsType<RepositoryException>(exception);
+        Assert.Contains(expectedError, error.Message);
+        Assert.Contains(physical.Name, error.Message);
+    }
+
     [Fact]
     public async Task UpgradeIndexCompatibilityAsync_WhenIndexSkippedMajor_ThrowsBeforeMutation()
     {

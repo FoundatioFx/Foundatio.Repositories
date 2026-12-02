@@ -197,6 +197,28 @@ public partial class IndexCompatibilityTests
     }
 
     [Fact]
+    public async Task DeleteAsync_WithCustomNaming_DeletesDatedAliasTargetOnly()
+    {
+        // Arrange
+        var invoker = new SequenceRequestInvoker(
+            new StubResponse(200, """
+                {"logs-v1-2024.01.01-archive":{"aliases":{"logs-2024.01.01":{}}},
+                 "logs-v1-2024.01.01-unrelated":{"aliases":{}}}
+                """),
+            new StubResponse(200, """{"acknowledged":true}""", Request: "DELETE /logs-v1-2024.01.01-archive"));
+        using var configuration = new RequestInvokerElasticConfiguration(invoker);
+        using var index = new CustomDateIndex(configuration);
+        configuration.AddIndex(index);
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        Assert.Equal(0, invoker.RemainingResponses);
+        Assert.Equal(2, configuration.RequestCount);
+    }
+
+    [Fact]
     public async Task DeleteAsync_WithWildcard_DoesNotRequestClosedIndexes()
     {
         // Arrange

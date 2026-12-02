@@ -1178,7 +1178,7 @@ foreach (var index in configuration.Indexes.OfType<IIndexCompatibility>())
 }
 ```
 
-`Current` means the connected major created the physical index. `RequiresReindex` means the previous major created it. `Unsupported` covers other major-version combinations. Missing version evidence, conflicting ownership, or a suspected reindex error index without its ownership marker requires operator investigation. Normal configuration and migration jobs issue zero compatibility probes. Use Elastic's Upgrade Assistant for cluster-wide checks.
+`Current` means the connected major created the physical index. `RequiresReindex` means the previous major created it. `Unsupported` covers other major-version combinations. This version marks newly created reindex error indexes with the hidden `.foundatio-reindex-error` alias. If preflight finds an unmarked error index from an older version, verify its origin before adding the marker. Missing version evidence and conflicting ownership still require operator investigation. Normal configuration and migration jobs issue zero compatibility probes. Use Elastic's Upgrade Assistant for cluster-wide checks.
 
 ### Explicit Index Compatibility Upgrades
 
