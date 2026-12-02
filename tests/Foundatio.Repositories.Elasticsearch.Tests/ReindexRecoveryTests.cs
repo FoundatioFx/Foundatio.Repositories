@@ -1,16 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
+using Foundatio.Jobs;
+using Foundatio.Lock;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Utility;
+using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
+using HttpMethod = Elastic.Transport.HttpMethod;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
 
@@ -162,6 +169,60 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
             Assert.True(alias.TryGetProperty(work.OldIndex, out _));
         }, shards: 1);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ObjectIdGuard_RefusesPromotionWhenCheckpointChangesIncludeAHardDelete(bool alsoInserts)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            work = work with { QuiesceSource = false, DeleteOld = true };
+            string oldId = ObjectId.GenerateNewId(DateTime.UtcNow.AddYears(-1)).ToString();
+            await PutDocumentAsync(work.OldIndex, oldId);
+            bool changed = false;
+
+            // Act
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() => Reindexer().ReindexAsync(work, async (percent, _) =>
+            {
+                if (percent is not 91 || changed)
+                    return;
+
+                changed = true;
+                await SendAsync(HttpMethod.DELETE, $"/{work.Alias}/_doc/{oldId}?refresh=true");
+                if (alsoInserts)
+                    await PutDocumentAsync(work.Alias, ObjectId.GenerateNewId().ToString());
+            }, TestCancellationToken));
+
+            // Assert
+            var aliases = await SendAsync(HttpMethod.GET, $"/_alias/{work.Alias}");
+            Assert.True(aliases.TryGetProperty(work.OldIndex, out _));
+            Assert.False(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+        }, shards: 1);
+
+    [Fact]
+    public Task DefaultCutover_WhenSourceChangesAfterCheckpoint_KeepsSourceWithoutCompletion()
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            work = work with { QuiesceSource = false, DeleteOld = true };
+            await PutDocumentAsync(work.OldIndex, "before");
+            bool written = false;
+
+            // Act
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() => Reindexer().ReindexAsync(work, async (percent, _) =>
+            {
+                if (percent is 92 && !written)
+                {
+                    written = true;
+                    await PutDocumentAsync(work.OldIndex, "in-flight");
+                }
+            }, TestCancellationToken));
+
+            // Assert
+            Assert.Equal(["before", "in-flight"], await IdsAsync(work.OldIndex));
+            Assert.False(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+        });
+
     [Fact]
     public Task ConfirmedOrphanBlock_IsRecoveredByTheSameMigration()
         => WithIndexesAsync(async work =>
@@ -176,6 +237,219 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
             Assert.Null(await ReindexSafetyState.ReadAsync(_client, id, TestCancellationToken));
             await PutDocumentAsync(work.OldIndex, "recovered");
         });
+
+    [Theory]
+    [InlineData(false, true, false, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(true, true, false, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(false, true, true, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(false, false, false, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(false, true, false, HttpStatusCode.OK)]
+    public Task ReindexCutover_WhenAcknowledgementIsUncertain_PreservesRecoveryFence(bool applied, bool quiesce, bool operatorBlock, HttpStatusCode status)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            work = work with { DeleteOld = true, QuiesceSource = quiesce, TimestampField = "updatedUtc" };
+            await PutDocumentAsync(work.OldIndex, "existing");
+            if (operatorBlock)
+                await SendAsync(HttpMethod.PUT, $"/{work.OldIndex}/_block/write");
+            var node = Assert.Single(_client.Transport.Configuration.NodePool.Nodes).Uri;
+            int dispatches = 0;
+            using var invoker = new HttpRequestInvoker((inner, _) => new CutoverHandler(inner, async (request, send, token) =>
+            {
+                if (request.Method != System.Net.Http.HttpMethod.Post || !String.Equals(request.RequestUri?.AbsolutePath, "/_aliases", StringComparison.Ordinal))
+                    return await send(request, token);
+
+                Interlocked.Increment(ref dispatches);
+                if (applied)
+                {
+                    using var response = await send(request, token);
+                }
+                string body = status is HttpStatusCode.OK ? """{"acknowledged":true,"errors":true}""" : "{}";
+                var lost = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+                lost.Headers.Add("X-Elastic-Product", "Elasticsearch");
+                return lost;
+            }));
+            var settings = new ElasticsearchClientSettings(new StaticNodePool([node, new UriBuilder(node) { Host = "localhost" }.Uri]), invoker)
+                .DisablePing().MaximumRetries(1);
+            var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer);
+
+            // Act
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindexer.ReindexAsync(work, cancellationToken: TestCancellationToken));
+
+            // Assert
+            var aliases = await SendAsync(HttpMethod.GET, $"/_alias/{work.Alias}");
+            Assert.True(aliases.TryGetProperty(applied ? work.NewIndex : work.OldIndex, out _));
+            var write = await _client.Transport.RequestAsync<StringResponse>(HttpMethod.PUT,
+                $"/{work.OldIndex}/_doc/rejected", PostData.String("{}"), TestCancellationToken);
+            Assert.Equal(quiesce ? 403 : 201, write.ApiCallDetails.HttpStatusCode);
+            Assert.Equal(1, dispatches);
+            Assert.False(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+            await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() =>
+                Reindexer().ReindexAsync(work, cancellationToken: TestCancellationToken));
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task QuiescedCutover_WhenLeaseIsLostInsideProgress_StopsBeforePromotion(bool queued)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "existing");
+            var provider = _configuration.LockProvider;
+            string resource = ElasticReindexer.GetLockName(work.Alias);
+            await using var lease = await provider.AcquireAsync(resource, TimeSpan.FromMinutes(1), TestCancellationToken);
+            ILock? successor = null;
+            await using var releaseSuccessor = new AsyncDisposableAction(async () =>
+            {
+                if (successor is not null)
+                    await successor.DisposeAsync();
+            });
+
+            async Task ReportProgressAsync(int percent, string? message)
+            {
+                if (percent is 98)
+                {
+                    await provider.ReleaseAsync(resource);
+                    successor = await provider.AcquireAsync(resource, TimeSpan.FromMinutes(1), TestCancellationToken);
+                }
+            }
+
+            // Act
+            await Assert.ThrowsAsync<LockException>(() => queued
+                ? new ReindexWorkItemHandler(_configuration).HandleItemAsync(new WorkItemContext(work, "reindex", lease, TestCancellationToken, ReportProgressAsync))
+                : Reindexer().ReindexAsync(work, ReportProgressAsync, lease, TestCancellationToken));
+
+            // Assert
+            Assert.NotNull(successor);
+            var aliases = await SendAsync(HttpMethod.GET, $"/_alias/{work.Alias}");
+            Assert.True(aliases.TryGetProperty(work.OldIndex, out _));
+            Assert.False(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+            await PutDocumentAsync(work.Alias, "writes-restored");
+        });
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public Task ReindexDispatch_WhenGatewayDoesNotConfirm_LeavesSingleTaskIntent(HttpStatusCode status)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "existing");
+            var node = Assert.Single(_client.Transport.Configuration.NodePool.Nodes).Uri;
+            int dispatches = 0;
+            using var invoker = new HttpRequestInvoker((inner, _) => new CutoverHandler(inner, (request, send, token) =>
+            {
+                if (!String.Equals(request.RequestUri?.AbsolutePath, "/_reindex", StringComparison.Ordinal))
+                    return send(request, token);
+
+                Interlocked.Increment(ref dispatches);
+                var lost = new HttpResponseMessage(status) { Content = new StringContent("{}") };
+                lost.Headers.Add("X-Elastic-Product", "Elasticsearch");
+                return Task.FromResult(lost);
+            }));
+            var client = new ElasticsearchClient(new ElasticsearchClientSettings(new StaticNodePool([node, new UriBuilder(node) { Host = "localhost" }.Uri]), invoker)
+                .DisablePing().MaximumRetries(1));
+
+            // Act
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() =>
+                new ElasticReindexer(client, _serializer).ReindexAsync(work, cancellationToken: TestCancellationToken));
+
+            // Assert
+            Assert.Equal(1, dispatches);
+            var record = await ReindexSafetyState.ReadAsync(_client, ReindexSafetyState.GetId("task", work.NewIndex), TestCancellationToken);
+            Assert.NotNull(record);
+            Assert.Null(record.TaskId);
+            Assert.Empty(await IdsAsync(work.NewIndex));
+        });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task SourceBlock_WhenMutationResponseIsLost_RequiresRecovery(bool acquiring)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            var node = Assert.Single(_client.Transport.Configuration.NodePool.Nodes).Uri;
+            string path = $"/{work.OldIndex}" + (acquiring ? "/_block/write" : "/_settings");
+            int dispatches = 0;
+            using var invoker = new HttpRequestInvoker((inner, _) => new CutoverHandler(inner, async (request, send, token) =>
+            {
+                var response = await send(request, token);
+                if (request.Method != System.Net.Http.HttpMethod.Put || !String.Equals(request.RequestUri?.AbsolutePath, path, StringComparison.Ordinal))
+                    return response;
+
+                response.Dispose();
+                Interlocked.Increment(ref dispatches);
+                var lost = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") };
+                lost.Headers.Add("X-Elastic-Product", "Elasticsearch");
+                return lost;
+            }));
+            var client = new ElasticsearchClient(new ElasticsearchClientSettings(new StaticNodePool([node, new UriBuilder(node) { Host = "localhost" }.Uri]), invoker)
+                .DisablePing().MaximumRetries(1));
+
+            // Act
+            await Assert.ThrowsAsync<RepositoryException>(async () =>
+            {
+                await using var block = await IndexWriteBlock.ApplyAsync(client, work, _logger, TestCancellationToken);
+                await block.ReleaseAsync();
+            });
+
+            // Assert
+            Assert.Equal(1, dispatches);
+            var write = await _client.Transport.RequestAsync<StringResponse>(HttpMethod.PUT,
+                $"/{work.OldIndex}/_doc/probe", PostData.String("{}"), TestCancellationToken);
+            Assert.Equal(acquiring ? 403 : 201, write.ApiCallDetails.HttpStatusCode);
+            await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() => IndexWriteBlock.RecoverAsync(_client, work, _logger, TestCancellationToken));
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task QuiescedCutover_KeepsRetiredSourceFencedThroughCleanup(bool deleteOld)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            work = work with { DeleteOld = deleteOld };
+            await PutDocumentAsync(work.OldIndex, "existing");
+            var node = Assert.Single(_client.Transport.Configuration.NodePool.Nodes).Uri;
+            int? statusAtCleanup = null;
+            using var invoker = new HttpRequestInvoker((inner, _) => new CutoverHandler(inner, async (request, send, token) =>
+            {
+                if (request.Method == System.Net.Http.HttpMethod.Delete && String.Equals(request.RequestUri?.AbsolutePath, $"/{work.OldIndex}", StringComparison.Ordinal))
+                {
+                    var write = await _client.Transport.RequestAsync<StringResponse>(HttpMethod.PUT,
+                        $"/{work.OldIndex}/_doc/rejected", PostData.String("{}"), token);
+                    statusAtCleanup = write.ApiCallDetails.HttpStatusCode;
+                }
+                return await send(request, token);
+            }));
+            var client = new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(node), invoker));
+
+            // Act
+            await new ElasticReindexer(client, _serializer).ReindexAsync(work, cancellationToken: TestCancellationToken);
+
+            // Assert
+            await PutDocumentAsync(work.Alias, "after-cutover");
+            Assert.Equal(["after-cutover", "existing"], await IdsAsync(work.NewIndex));
+            Assert.True(await Reindexer().HasCompletionEvidenceAsync(work, TestCancellationToken));
+            if (deleteOld)
+                Assert.Equal(403, statusAtCleanup);
+            else
+            {
+                var write = await _client.Transport.RequestAsync<StringResponse>(HttpMethod.PUT,
+                    $"/{work.OldIndex}/_doc/rejected", PostData.String("{}"), TestCancellationToken);
+                Assert.Equal(403, write.ApiCallDetails.HttpStatusCode);
+            }
+        });
+
+    private sealed class CutoverHandler(HttpMessageHandler inner,
+        Func<HttpRequestMessage, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>> handle) : DelegatingHandler(inner)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handle(request, base.SendAsync, cancellationToken);
+    }
 
     [Theory]
     [InlineData("applying", false)]
@@ -263,11 +537,14 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
             try
             {
                 await SendAsync(HttpMethod.PUT, "/" + newer);
-                await SendAsync(HttpMethod.POST, "/_aliases", new { actions = new object[]
+                await SendAsync(HttpMethod.POST, "/_aliases", new
+                {
+                    actions = new object[]
                 {
                     new { remove = new { index = work.OldIndex, alias = work.Alias } },
                     new { add = new { index = newer, alias = work.Alias } }
-                } });
+                }
+                });
                 await Assert.ThrowsAsync<ReindexCompletionUnknownException>(() => Reindexer().ReindexAsync(work, cancellationToken: TestCancellationToken));
                 var aliases = await SendAsync(HttpMethod.GET, $"/_alias/{work.Alias}");
                 Assert.True(aliases.TryGetProperty(newer, out _));
@@ -299,7 +576,7 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
         finally
         {
             await SendAsync(HttpMethod.DELETE, $"/{work.OldIndex},{work.NewIndex}?ignore_unavailable=true");
-            foreach (string id in new[] { ReindexSafetyState.GetId("block", work.OldIndex), ReindexSafetyState.GetId("task", work.NewIndex) })
+            foreach (string id in new[] { ReindexSafetyState.GetId("block", work.OldIndex), ReindexSafetyState.GetId("task", work.NewIndex), ReindexSafetyState.GetId("promotion", work.Alias) })
             {
                 var entry = await ReindexSafetyState.ReadAsync(_client, id, TestCancellationToken);
                 if (entry is not null)

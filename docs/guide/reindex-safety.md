@@ -9,15 +9,13 @@ Starting `_reindex?wait_for_completion=false` is a non-idempotent dispatch. The 
 
 Task lookup returning HTTP 404 is also **not** proof of termination. Elasticsearch may consult stored task results when the original task node is unavailable, so a missing stored result cannot authorize replay, destination cleanup, block release, or promotion. Cleanup requires an authoritative terminal task response; otherwise the durable safety record remains for operator reconciliation.
 
-## Current release gates
+<a id="current-release-gates"></a>
 
-This guide describes the implementation at runtime revision `b458dd81`, not unconditional production approval. The [sequential consistency review](https://github.com/FoundatioFx/Foundatio.Repositories/pull/307#issuecomment-5786782362) tracks additional release-blocking work that documentation and the existing single-node test suites do not resolve:
+## Cutover prerequisites
 
-- **Effective single dispatch:** the pinned transport can ignore request-local `MaxRetries(0)`. A three-node regression reports multiple asynchronous submissions after 502/503/504 responses. The journal can record a returned task ID without knowing about sibling tasks created by transport retries. Validate effective no-retry dispatch and complete task lineage; do not infer one launch from that flag or treat an empty task lookup as universal termination proof. See the [execution finding](https://github.com/FoundatioFx/Foundatio.Repositories/pull/327#issuecomment-5786927969) and the [transport binding](https://github.com/elastic/elastic-transport-net/blob/78dc23fe779254d1a06ef52bef44e3941c6fb049/src/Elastic.Transport/Components/Pipeline/BoundConfiguration.cs).
-- **Lease loss and stale controllers:** the package references Foundatio 13.0.4; a separately prepared provider correction is not automatically consumed. Verify that renewal reports lost ownership and that delayed controllers cannot mutate protected resources. Journal optimistic concurrency is not data-plane fencing.
-- **Retired-source protection:** the current implementation releases its owned source block after promotion, and cleanup also runs after ambiguous outcomes. Stale concrete-index writers can then write into the retired source and have those writes stranded or deleted. Retaining the retired fence and distinguishing definite pre-cutover failure from committed/unknown cutover are active code-review gates, not features provided by this documentation update.
-
-The original 18 resolved review threads and passing 1,012-test suites do not close these newer gates. Keep them open until the actual combined release tree and consumed dependencies have regression evidence. Reconcile the current runtime fixes with the sequential review before accepting a release; an older parallel candidate is not a substitute for that integration.
+- Run one migration controller for the logical alias. The lock provider must report lost ownership on renewal. The reindexer renews before dispatching promotion and deleting the source. Elasticsearch's alias and index APIs do not verify a Foundatio lease token, so operators and custom writers must respect the same coordination when changing index state.
+- Send application writes through logical aliases. A quiesced retirement leaves the old concrete index read-only even if it is kept for inspection.
+- Quiesce or stop all writers externally for a verified mutable-data cutover. Default mode preserves the historical online copy behavior and cannot reconcile hard deletes or protect newer destination writes during its catch-up pass.
 
 ## Choose the consistency contract
 
@@ -26,7 +24,7 @@ The original 18 resolved review threads and passing 1,012-test suites do not clo
 | Quiesced (`QuiesceSourceOnReindex = true`) | Live copy, block source, full final copy and deletion reconciliation, verify, promote | Exclusive migration ownership; producers retain and retry blocked operations |
 | Default (`false`) | Copy, promote, timestamp/ObjectId catch-up | Externally stop writes for the whole migration, or explicitly accept best-effort consistency |
 
-**The intended verified mode for mutable data is quiescence when the final-pass write interruption is acceptable; the release gates above still need to close.** Default mode can overwrite a newer destination update or resurrect a destination deletion during post-promotion catch-up. Timestamps, ObjectIds, soft-delete flags, and equal document counts do not remove those races.
+Use quiescence for a verified mutable-data cutover when the final-pass write interruption is acceptable. Default mode can overwrite a newer destination update, miss a deletion on the source after the first copy, or resurrect a destination deletion during post-promotion catch-up. Timestamps, ObjectIds, soft-delete flags, and equal document counts do not remove those races.
 
 “Verified” means the final task accounted for its source documents, the expected output count matched, deletion reconciliation succeeded where applicable, and a complete per-primary source checkpoint remained unchanged before promotion. It is **not** a byte-for-byte checksum, proof of business-level transformation correctness, or certification of every cluster failure mode. A completion record attests that protocol; it is not continuous validation of the live destination.
 
@@ -95,7 +93,7 @@ First full copy with a writable source
   -> refresh and perform the full final copy
   -> reconcile deletions and verify the result
   -> switch aliases
-  -> release the owned block
+  -> keep the retired source blocked
   -> persist completion
   -> optionally delete the old source
 ```
@@ -116,7 +114,7 @@ No write-outage duration has been established for 5–500 GB production indexes.
 
 The library does not buffer rejected application operations. Keep their durable source or queue entry until the individual operation is confirmed. A bulk request may succeed at HTTP level while some items fail: inspect each item, retain only the failed operations for retry, and never acknowledge the entire batch from the HTTP status alone ([bulk API](https://www.elastic.co/docs/api/doc/elasticsearch/v8/operation/operation-bulk)).
 
-Retry only a confirmed **migration-owned write block** under the application's bounded backoff, jitter, and alerting policy. Do not retry every `403`: authorization failures, disk-watermark blocks, and operator blocks need different remedies. Retry through the logical alias so a post-cutover retry resolves to the new destination. Do not cache physical write targets across the migration; the retained old source may be writable again after its owned block is released.
+Retry only a confirmed **migration-owned write block** under the application's bounded backoff, jitter, and alerting policy. Authorization failures, disk-watermark blocks, and operator blocks need different remedies. Retry through the logical alias so a post-cutover retry resolves to the new destination. A retained old source continues to reject direct writes.
 
 Use stable document IDs and application-level idempotency or version checks. A timeout after a write is not proof that it failed. Replaying a non-idempotent increment, script, or external side effect can duplicate work. Preserve update/delete/restore ordering for each logical entity; a delayed older retry must not overwrite a later value or undo a deletion. Apply backpressure when queues grow rather than silently dropping work or retrying indefinitely.
 
@@ -149,8 +147,9 @@ A matching completion may acknowledge a duplicate even after the alias advances.
 
 `foundatio-reindex-safety` is a small internal journal of side effects that outlive a worker, not a general-purpose workflow engine:
 
-- Task dispatch intent is stored before starting an asynchronous copy. The implementation checks the recorded task before another dispatch and keeps unknown dispatch fenced. This does not establish that every task from an ambiguous or retried submission is known; the single-dispatch and task-lineage release gates above remain open. Cancellation acknowledgement alone is not termination ([task cancellation](https://www.elastic.co/docs/api/doc/elasticsearch/v8/operation/operation-tasks-cancel)).
-- Block intent and confirmed ownership bind the migration to a source UUID. Confirmed same-migration orphaned blocks can be recovered; operator-owned, ambiguous, or wrong-generation blocks are preserved for inspection.
+- Task dispatch intent is stored before starting an asynchronous copy. The reindexer pins dispatch to a single eligible node so transport failover cannot start a second task. It checks the recorded task before another dispatch and keeps unknown dispatch fenced. Cancellation acknowledgement alone does not establish termination ([task cancellation](https://www.elastic.co/docs/api/doc/elasticsearch/v8/operation/operation-tasks-cancel)).
+- Block intent and confirmed ownership bind the migration to a source UUID. Confirmed same-migration orphaned blocks can be recovered. An unconfirmed application or release is inspected before a retry, even if the current setting appears unblocked. An operator-owned block must already have been applied with the dedicated block API to drain in-flight writes.
+- The reindexer stores alias-promotion intent before dispatching a single atomic update. An unconfirmed response preserves the intent and any source write block. Seeing the old alias immediately after a timeout does not establish that the request stopped. Acknowledged promotion retires the transient record and keeps the physical source fenced in quiesced mode.
 
 Journal updates/deletion use ownership tokens and Elasticsearch sequence-number/primary-term checks. These protect journal mutations, **not every write or alias mutation against a worker that has lost its distributed lease**. Continuous exclusive coordination is a prerequisite. Neither the journal nor a boolean index block can arbitrate an operator or stale process that ignores it.
 
@@ -161,18 +160,18 @@ Completion and safety records have different lifecycles. Completion records rema
 | Observed outcome | Meaning and next action |
 | --- | --- |
 | Failure/cancellation before any promotion request | Source remains authoritative; confirm task termination and block cleanup before a controlled retry |
-| Alias request sent but response lost, rejected, or cancelled | Outcome may be ambiguous; inspect exact alias state rather than assuming rollback |
+| Alias request sent but response unconfirmed | Inspect alias membership and the durable promotion record. Keep any source block until the outcome is established |
 | Destination promoted without matching completion | Stop replay; inspect both indexes and durable state, in either mode |
 | Completion exists but source remains | Migration can be complete while optional cleanup was skipped/failed; handle cleanup separately |
 | Direct dispatcher returns without doing work | It may have skipped a current version or lost the lock race; verify the physical migration independently |
 
-Before cutover, caller cancellation is observed and cleanup uses independent bounded tokens. Once **default-mode** promotion begins, required catch-up does not inherit caller cancellation. There is no fixed total shutdown bound for a task that keeps progressing, and a process kill can still interrupt it. In quiesced mode, cancellation during the alias request can leave a verified destination promoted but no completion record; that is an inspection case, not permission to recopy.
+Before dispatch, caller cancellation is observed and cleanup uses independent bounded tokens. Once alias promotion is dispatched, its response and required reconciliation do not inherit caller cancellation. A process kill or an unavailable cluster can still interrupt them. An unconfirmed promotion requires inspection before another attempt.
 
 Progress callbacks can abort a reindex before alias promotion. After promotion is acknowledged, callback failures are logged and reconciliation continues. Lock renewal failures still stop the operation.
 
 When resuming a scripted daily or monthly migration with retained sources, Foundatio uses the physical source version to select the original scripts. Durable completion and current alias ownership still determine whether a partition can be skipped.
 
-Progress callbacks execute inside the migration and participate in lock renewal. Keep them fast and reliable; do not couple optional UI/telemetry delivery to a failing network call that throws through the migration. Callback exceptions are not rollback instructions. A callback failure after promotion, source cleanup, or completion persistence can produce an exception after irreversible work already succeeded.
+Progress callbacks execute inside the migration. Keep them short so a callback does not consume the lease. The reindexer checks renewal again before sending alias promotion or deleting the old source.
 
 ## Recovery procedure
 

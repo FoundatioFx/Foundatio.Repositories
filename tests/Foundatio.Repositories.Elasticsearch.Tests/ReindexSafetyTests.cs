@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -9,6 +8,7 @@ using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
 using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Infrastructure;
 using Foundatio.Repositories.Exceptions;
@@ -98,8 +98,7 @@ public sealed class ReindexSafetyTests
         var invoker = new SequenceRequestInvoker((502, "{}"));
         var settings = new ElasticsearchClientSettings(pool, invoker).MaximumRetries(2);
         var client = new ElasticsearchClient(settings);
-        Uri node = ElasticReindexer.SelectSingleDispatchNode(client.Transport.Configuration);
-        var request = new RequestConfiguration { ForceNode = node };
+        var request = SingleAttemptRequest.Configure(client, new RequestConfigurationDescriptor());
 
         var response = await client.Transport.RequestAsync<StringResponse>(
             new EndpointPath(Elastic.Transport.HttpMethod.POST, "/_reindex"),
@@ -111,7 +110,7 @@ public sealed class ReindexSafetyTests
         Assert.Equal(502, response.ApiCallDetails.HttpStatusCode);
         var bound = new BoundConfiguration(client.Transport.Configuration, request);
         Assert.Equal(0, bound.MaxRetries);
-        Assert.Equal(node, bound.ForceNode);
+        Assert.Contains(pool.Nodes, node => node.Uri == bound.ForceNode);
     }
 
     [Fact]

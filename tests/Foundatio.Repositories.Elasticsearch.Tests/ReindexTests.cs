@@ -2669,22 +2669,19 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     /// <summary>
-    /// A time-series index quiesces one partition at a time and releases each block before moving on.
+    /// A time-series index quiesces one live partition at a time and fences retained sources.
     /// </summary>
     /// <remarks>
-    /// Blocking every partition for the whole migration would take the entire index offline for writes, which for a
-    /// multi-partition migration could be a very long time. Scoping the block to the partition being copied bounds
-    /// the outage to one partition, and releasing it before the next iteration means a completed partition starts
-    /// accepting writes again immediately rather than waiting for the whole migration to finish.
+    /// A partition becomes writable through its dated alias as soon as it promotes to the new physical index.
     /// </remarks>
     [Fact]
-    public async Task QuiescedReindex_ForTimeSeriesIndex_BlocksOnePartitionAtATimeAndReleasesEach()
+    public async Task QuiescedReindex_ForTimeSeriesIndex_BlocksOneLivePartitionAtATime()
     {
         // Arrange - two partitions so the per-partition claim is actually exercised
         var version1Index = new DailyEmployeeIndex(_configuration, 1);
         await version1Index.DeleteAsync();
 
-        var version2Index = new DailyEmployeeIndex(_configuration, 2) { QuiesceSourceOnReindex = true };
+        var version2Index = new DailyEmployeeIndex(_configuration, 2) { QuiesceSourceOnReindex = true, DiscardIndexesOnReindex = false };
         await version2Index.DeleteAsync();
 
         await using AsyncDisposableAction _ = new(async () =>
@@ -2707,8 +2704,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         await version2Index.ConfigureAsync();
 
         // Act - sample which source partitions are write-blocked while the migration runs
-        var blockedTogether = new List<int>();
-        await version2Index.ReindexAsync(async (progress, _) =>
+        var blockedSources = new List<int>();
+        await version2Index.ReindexAsync(async (progress, message) =>
         {
             if (progress is < 92 or >= 99)
                 return;
@@ -2720,16 +2717,16 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
                     blocked++;
             }
 
-            blockedTogether.Add(blocked);
+            if (message?.StartsWith("Blocked writes to", StringComparison.Ordinal) is true)
+                blockedSources.Add(blocked);
         }, TestCancellationToken);
 
-        // Assert - never more than one partition blocked at a time
-        Assert.NotEmpty(blockedTogether);
-        Assert.All(blockedTogether, count => Assert.Equal(1, count));
-
-        // And every partition accepts writes again once the migration is done
-        Assert.False(await IsWriteBlockedAsync(yesterdayPartition));
-        Assert.False(await IsWriteBlockedAsync(todayPartition));
+        // Assert - yesterday retires before today's live partition is blocked
+        Assert.Equal([1, 2], blockedSources);
+        Assert.True(await IsWriteBlockedAsync(yesterdayPartition));
+        Assert.True(await IsWriteBlockedAsync(todayPartition));
+        Assert.False(await IsWriteBlockedAsync(version2Index.GetVersionedIndex(yesterday, 2)));
+        Assert.False(await IsWriteBlockedAsync(version2Index.GetVersionedIndex(today, 2)));
         Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
     }
 

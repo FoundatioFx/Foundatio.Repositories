@@ -130,7 +130,8 @@ public class ReindexWorkItemHandler : WorkItemHandlerBase
 
             case RedeliveryDisposition.SafeToStart:
             default:
-                await _reindexer.ReindexAsync(workItem, context.ReportProgressAsync, context.CancellationToken).AnyContext();
+                await _reindexer.ReindexAsync(workItem, context.ReportProgressAsync, context.WorkItemLock, context.CancellationToken,
+                    renewLeaseOnProgress: !AutoRenewLockOnProgress).AnyContext();
                 return;
         }
     }

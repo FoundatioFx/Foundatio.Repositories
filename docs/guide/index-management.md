@@ -1458,10 +1458,11 @@ by quiescing the source — see [Quiescing writes for a verified cutover](#quies
 
 Additional narrower limits:
 
-- The `_seq_no` checks cover the copy window. They are refusal-to-promote gates, not write barriers, so they
-  cannot prevent a write — only decline to promote a copy that missed one.
-- Defect A's check cannot see a **delete** during the copy, because a deleted document leaves no sequence number
-  behind to find.
+- The `_seq_no` checks can refuse a copy, while the source remains writable in default mode. For non-timestamp
+  modes, a final checkpoint change after alias promotion leaves the source in place and surfaces an incomplete
+  reindex.
+- ObjectId catch-up requires one searchable, eligible document for each operation in the observed shard range.
+  Deletes, overwritten versions, and any other sequence gaps require quiescence.
 - Post-cutover document-count comparison remains a coarse warning, not proof. See
   [Concurrency Safety](#concurrency-safety).
 - A completion record attests that the copy met the contract above — not that no write was lost.
@@ -1474,7 +1475,7 @@ Set `QuiesceSourceOnReindex = true` (or `ReindexWorkItem.QuiesceSource = true`) 
 
 ```text
 live full copy → block and drain source writes → refresh → full final copy
-→ reconcile hard deletes → verify → switch aliases → release owned block
+→ reconcile hard deletes → verify → switch aliases and leave the old source fenced
 → record completion → optional source cleanup
 ```
 
@@ -1496,9 +1497,9 @@ public class EmployeeIndex : VersionedIndex<Employee>
 }
 ```
 
-The write outage covers the final source copy and destination reconciliation/verification, **not the first pass**. It scales with index size and configured throttling, not merely the number of changed documents. There is no measured outage guarantee for large production indexes. Time-series migration blocks and releases one partition at a time.
+The write outage starts after the first pass and ends when aliases move to the destination. It scales with index size and configured throttling. There is no measured outage guarantee for large production indexes. Time-series migration interrupts writes through one dated alias at a time. A retained old index stays readable and rejects direct writes.
 
-Failures before promotion retain the source and attempt bounded block cleanup. A lost response, failed release, or process termination can require durable-state recovery or operator inspection; `finally` is not a crash-recovery guarantee. See [Reindex safety and recovery](/guide/reindex-safety) for ownership rules, permissions, soft deletes, and the non-blocking mode's limitations.
+Failures before alias dispatch retain the source and attempt bounded cleanup of a migration-owned block. An unconfirmed alias request retains both the dispatch record and the quiesced source block. Inspect the exact alias membership and source generation before recovery. See [Reindex safety and recovery](/guide/reindex-safety) for permissions, soft deletes, and the non-blocking mode's limitations.
 
 ## Best Practices
 

@@ -39,7 +39,8 @@ public record ReindexWorkItem
     /// <summary>Opt in to a write barrier for final reconciliation and verification before alias promotion.</summary>
     /// <remarks>
     /// The first pass remains writable. The block begins before the full second pass and lasts through delete
-    /// reconciliation, verification, and cutover. Its duration scales with source/destination size, not just
+    /// reconciliation, verification, and cutover. Retired sources remain read-only, including when deletion
+    /// is disabled or fails. The active write interruption scales with source/destination size, not just
     /// changed documents; reads remain available and writes receive 403 cluster_block_exception. Producers must
     /// retain and retry rejected writes through aliases. A full copy is required: StartUtc is unsupported.
     /// The default false retains the historical non-blocking ordering, which is not lossless for mutable data.

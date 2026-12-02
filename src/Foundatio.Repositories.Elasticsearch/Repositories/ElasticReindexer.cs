@@ -122,7 +122,7 @@ public class ElasticReindexer
     public Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? progressCallbackAsync = null, CancellationToken cancellationToken = default)
         => ReindexAsync(workItem, progressCallbackAsync, null, cancellationToken);
 
-    internal async Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? observer, ILock? lease, CancellationToken cancellationToken)
+    internal async Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? observer, ILock? lease, CancellationToken cancellationToken, bool renewLeaseOnProgress = true)
     {
         ArgumentNullException.ThrowIfNull(workItem);
 
@@ -147,7 +147,7 @@ public class ElasticReindexer
         if (workItem.ReindexRequestsPerSecond is float requestsPerSecond && (requestsPerSecond <= 0 || float.IsNaN(requestsPerSecond) || float.IsInfinity(requestsPerSecond)))
             throw new ArgumentOutOfRangeException(nameof(workItem.ReindexRequestsPerSecond), workItem.ReindexRequestsPerSecond, "Must be a positive, finite number when specified.");
 
-        var progress = new ReindexProgress(observer, lease, _logger);
+        var progress = new ReindexProgress(observer, lease, renewLeaseOnProgress, _logger);
         Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
 
         using var _ = _logger.BeginScope(new Dictionary<string, object>
@@ -171,6 +171,11 @@ public class ElasticReindexer
                 await progressCallbackAsync(100, "Already reindexed").AnyContext();
                 return;
             }
+            string promotionId = ReindexSafetyState.GetId("promotion", workItem.Alias);
+            if (await ReindexSafetyState.ReadAsync(_client, promotionId, cancellationToken).AnyContext() is not null)
+                throw new ReindexCompletionUnknownException(workItem.Alias, workItem.OldIndex, workItem.NewIndex,
+                    $"a previous alias promotion has unresolved intent ({promotionId}); inspect the aliases and the source block before recovery");
+
             await EnsureSourceOwnsAliasAsync(workItem, cancellationToken).AnyContext();
             await EnsureDestinationNotServingTrafficAsync(workItem, cancellationToken).AnyContext();
             await IndexWriteBlock.RecoverAsync(_client, workItem, _logger, cancellationToken).AnyContext();
@@ -205,7 +210,10 @@ public class ElasticReindexer
         // Cleanup is deliberately after the completion record and is not allowed to undo it: deleting the
         // source is an optimization, and a failure there must not send a finished migration back to copying.
         if (countsVerified && workItem.DeleteOld && workItem.OldIndex != workItem.NewIndex)
+        {
+            await progress.RenewLeaseAsync().AnyContext();
             await DeleteOldIndexAsync(workItem, progressCallbackAsync, cancellationToken).AnyContext();
+        }
 
         await progressCallbackAsync(100, "Reindex complete").AnyContext();
     }
@@ -227,19 +235,27 @@ public class ElasticReindexer
         // cannot be found again, so promoting the destination would silently serve an incomplete index. This
         // deliberately runs pre-Switch - turning the old post-cutover warning into a post-cutover exception
         // would report the failure without preventing it, since the alias has already moved.
-        await EnsureCatchUpPossibleAsync(workItem, catchUpPlan, startTime, progressCallbackAsync, cancellationToken).AnyContext();
+        var checkpoint = await EnsureCatchUpPossibleAsync(workItem, catchUpPlan, startTime, progressCallbackAsync, cancellationToken).AnyContext();
 
         if (workItem.OldIndex != workItem.NewIndex)
         {
             cancellationToken.ThrowIfCancellationRequested();
             // Once promotion begins, its outcome may be ambiguous. Finish required reconciliation independently
             // of host shutdown; the no-progress watchdog still bounds stalled server tasks.
-            await SwitchAliasesAsync(workItem, progress, 92, CancellationToken.None).AnyContext();
+            await SwitchAliasesAsync(workItem, progress, 92, cancellationToken).AnyContext();
             cancellationToken = CancellationToken.None;
         }
 
         if (catchUpPlan.CanCatchUp)
             await RunCatchUpPassAsync(workItem, progressCallbackAsync, startTime, 93, 96, cancellationToken).AnyContext();
+
+        if (checkpoint is not null)
+        {
+            var afterPromotion = await TryGetSourceCheckpointAsync(workItem.OldIndex, cancellationToken).AnyContext();
+            if (afterPromotion is null || !checkpoint.Matches(afterPromotion))
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
+                    "source changes across alias promotion could not be reconciled; the source was retained for inspection");
+        }
 
         // Verify the destination isn't short of the source on every reindex, not only when the old index
         // happens to be scheduled for deletion - the shortfall gate used to live inside the delete branch, so
@@ -251,7 +267,7 @@ public class ElasticReindexer
     /// After the live first pass, block and drain source writes, perform a full final copy and deletion
     /// reconciliation, then verify unchanged per-primary checkpoints and exact output counts before promotion.
     /// </summary>
-    /// <remarks>Cleanup preserves operator blocks. Unconfirmed release or process termination uses durable ownership recovery.</remarks>
+    /// <remarks>The source stays blocked after dispatch, including when the cutover outcome is unknown.</remarks>
     private async Task<bool> ReconcileThenPromoteAsync(ReindexWorkItem workItem, ReindexProgress progress, CatchUpPlan catchUpPlan, CancellationToken cancellationToken)
     {
         Func<int, string?, Task> progressCallbackAsync = progress.ReportAsync;
@@ -273,12 +289,8 @@ public class ElasticReindexer
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "source changed while the write block should have been held");
             cancellationToken.ThrowIfCancellationRequested();
 
-            await SwitchAliasesAsync(workItem, progress, 99, cancellationToken).AnyContext();
-
-            // Released explicitly rather than left to the finally: on the success path an index that stays
-            // read-only is a failed migration, so it must surface. The finally is the backstop for every other
-            // path, where it only logs so it cannot replace the exception that got us there.
-            await writeBlock.ReleaseAsync().AnyContext();
+            await SwitchAliasesAsync(workItem, progress, 99, cancellationToken, writeBlock).AnyContext();
+            await writeBlock.ForgetAcknowledgedCutoverAsync().AnyContext();
 
             return true;
         }
@@ -365,19 +377,16 @@ public class ElasticReindexer
     /// <exception cref="ReindexIncompleteException">
     /// The source changed during the copy and those changes cannot be found again.
     /// </exception>
-    private async Task EnsureCatchUpPossibleAsync(ReindexWorkItem workItem, CatchUpPlan plan, DateTime startTime, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
+    private async Task<ReindexSourceCheckpoint?> EnsureCatchUpPossibleAsync(ReindexWorkItem workItem, CatchUpPlan plan, DateTime startTime, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
     {
         if (plan.InPlace)
-            return;
+            return null;
 
         if (plan.CatchUpIsCreationTimeOnly)
-        {
-            await EnsureNoUncatchableChangesAsync(workItem, plan, startTime, progressCallbackAsync, cancellationToken).AnyContext();
-            return;
-        }
+            return await EnsureNoUncatchableChangesAsync(workItem, plan, startTime, progressCallbackAsync, cancellationToken).AnyContext();
 
         if (plan.CanCatchUp)
-            return;
+            return null;
 
         if (!plan.SequenceNumberReadable)
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
@@ -394,23 +403,34 @@ public class ElasticReindexer
 
         _logger.LogInformation("Reindex {OldIndex} -> {NewIndex}: Source primary shard checkpoints did not change during the copy; no catch-up is required.",
             workItem.OldIndex, workItem.NewIndex);
+        return currentMaxSeqNo;
     }
 
     /// <summary>Examines every changed document on each primary's own sequence-number range.</summary>
-    private async Task EnsureNoUncatchableChangesAsync(ReindexWorkItem workItem, CatchUpPlan plan, DateTime startTime, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
+    private async Task<ReindexSourceCheckpoint> EnsureNoUncatchableChangesAsync(ReindexWorkItem workItem, CatchUpPlan plan, DateTime startTime, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
     {
         if (plan.StartingCheckpoint is null)
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "source checkpoints are unknown; ObjectId catch-up cannot establish safety");
         await RefreshForCopyAsync(workItem, cancellationToken).AnyContext();
         var current = await TryGetSourceCheckpointAsync(workItem.OldIndex, cancellationToken).AnyContext();
-        if (current is null || current.IndexUuid != plan.StartingCheckpoint.IndexUuid || current.Shards.Count != plan.StartingCheckpoint.Shards.Count)
+        if (current is null || !String.Equals(current.IndexUuid, plan.StartingCheckpoint.IndexUuid, StringComparison.Ordinal)
+            || current.Shards.Count != plan.StartingCheckpoint.Shards.Count)
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "source identity or shard observations changed during copy");
         if (current.Matches(plan.StartingCheckpoint))
-            return;
+            return current;
 
         string watermark = ObjectId.GenerateNewId(startTime).ToString();
         foreach (var (shardId, baseline) in plan.StartingCheckpoint.Shards)
         {
+            if (!current.Shards.TryGetValue(shardId, out var final) || final.Local < baseline.Local || final.Local != final.Maximum)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
+                    $"source shard {shardId} did not provide a settled change range; quiesce writes before retrying");
+
+            long expected = final.Local - baseline.Local;
+            if (expected is 0)
+                continue;
+
+            long observed = 0;
             string? scrollId = null;
             try
             {
@@ -424,7 +444,7 @@ public class ElasticReindexer
                             size = CHANGED_ID_BATCH_SIZE,
                             _source = new[] { ID_FIELD },
                             sort = new[] { "_doc" },
-                            query = new { range = new { _seq_no = new { gt = baseline.Local } } }
+                            query = new { range = new { _seq_no = new { gt = baseline.Local, lte = final.Local } } }
                         });
                         response = await _client.Transport.RequestAsync<StringResponse>(Elastic.Transport.HttpMethod.POST,
                             $"/{Uri.EscapeDataString(workItem.OldIndex)}/_search?scroll={SCROLL_KEEP_ALIVE}&preference=_shards:{shardId}&allow_partial_search_results=false",
@@ -444,6 +464,7 @@ public class ElasticReindexer
                         break;
                     if (String.IsNullOrEmpty(scrollId))
                         throw new RepositoryException("Changed-document search did not provide a scroll ID.");
+                    observed += hits.GetArrayLength();
                     await progressCallbackAsync(91, $"Checking changes on source shard {shardId}").AnyContext();
                     foreach (var hit in hits.EnumerateArray())
                     {
@@ -460,7 +481,13 @@ public class ElasticReindexer
             {
                 await ClearScrollAsync(scrollId, CancellationToken.None).AnyContext();
             }
+
+            // Deletes and overwritten versions consume sequence numbers but cannot appear as search hits.
+            if (observed != expected)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
+                    $"source shard {shardId} advanced by {expected} operations but only {observed} current documents accounted for them; use QuiesceSource");
         }
+        return current;
     }
 
     /// <summary>
@@ -828,7 +855,8 @@ public class ElasticReindexer
 
     private async Task DeleteOldIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, CancellationToken cancellationToken)
     {
-        var deleteIndexResponse = await _client.Indices.DeleteAsync(Indices.Index(workItem.OldIndex), cancellationToken).AnyContext();
+        var deleteIndexResponse = await _client.Indices.DeleteAsync(Indices.Index(workItem.OldIndex),
+            request => request.RequestConfiguration(config => SingleAttemptRequest.Configure(_client, config)), cancellationToken).AnyContext();
         _logger.LogRequest(deleteIndexResponse);
 
         if (deleteIndexResponse.IsValidResponse)
@@ -841,24 +869,7 @@ public class ElasticReindexer
         await progressCallbackAsync(99, $"Failed to delete old index {workItem.OldIndex}: {deleteIndexResponse.ElasticsearchServerError}").AnyContext();
     }
 
-    /// <summary>
-    /// Throws when a copy pass did not copy every document, so an incomplete reindex can never be mistaken
-    /// for a successful one by a caller that ignores logs.
-    /// </summary>
-    internal static Uri SelectSingleDispatchNode(ITransportConfiguration configuration)
-    {
-        ArgumentNullException.ThrowIfNull(configuration);
-
-        Func<Node, bool>? predicate = configuration.NodePredicate;
-        foreach (var node in configuration.NodePool.CreateView())
-        {
-            if (predicate is null || predicate(node))
-                return node.Uri;
-        }
-
-        throw new RepositoryException("No eligible Elasticsearch node is available for a single-dispatch reindex request.");
-    }
-
+    /// <summary>Fails a migration when a copy pass did not account for every document.</summary>
     private void EnsureCopyCompleted(ReindexWorkItem workItem, ReindexResult result)
     {
         if (result.Outcome is ReindexOutcome.Completed)
@@ -882,7 +893,6 @@ public class ElasticReindexer
         var query = GetResumeQuery(workItem.TimestampField, startTime);
 
         await using var taskLease = await ReindexTaskLease.AcquireAsync(_client, workItem, _logger, cancellationToken).AnyContext();
-        Uri dispatchNode = SelectSingleDispatchNode(_client.Transport.Configuration);
         var result = await _client.ReindexAsync(d =>
         {
             d.Source(src =>
@@ -900,7 +910,7 @@ public class ElasticReindexer
             // Reindex submission is non-idempotent: a retry after Elasticsearch accepted the first request
             // can create a second untracked task. In the pinned transport, request-local MaxRetries is ignored
             // unless ForceNode is set, so select one eligible node first and pin this dispatch to it.
-            d.RequestConfiguration(r => r.ForceNode(dispatchNode));
+            d.RequestConfiguration(r => SingleAttemptRequest.Configure(_client, r));
 
             if (workItem.ReindexRequestsPerSecond.HasValue)
                 d.RequestsPerSecond(workItem.ReindexRequestsPerSecond.Value);
@@ -1325,53 +1335,91 @@ public class ElasticReindexer
     /// <exception cref="ReindexIncompleteException">
     /// Alias promotion was not confirmed. The server may have applied it; inspect the actual alias state.
     /// </exception>
-    private async Task SwitchAliasesAsync(ReindexWorkItem workItem, ReindexProgress progress, int percent, CancellationToken cancellationToken)
+    private async Task SwitchAliasesAsync(ReindexWorkItem workItem, ReindexProgress progress, int percent, CancellationToken cancellationToken, IndexWriteBlock? writeBlock = null)
     {
         var aliases = await GetIndexAliasesAsync(workItem.OldIndex, cancellationToken).AnyContext();
-
-        var existingAliases = new HashSet<string>(aliases.Keys, StringComparer.Ordinal);
-
-        // A default definition carries no metadata, which reproduces the plain add this used to build for the
-        // primary alias when it wasn't already present on the old index.
-        if (!String.IsNullOrEmpty(workItem.Alias))
-            aliases.TryAdd(workItem.Alias, new AliasDefinition());
-
-        if (aliases.Count is 0)
-            return;
+        await EnsureDestinationNotServingTrafficAsync(workItem, cancellationToken).AnyContext();
 
         var aliasActions = new List<IndexUpdateAliasesAction>();
         foreach (var (alias, definition) in aliases)
         {
-            if (existingAliases.Contains(alias))
-                aliasActions.Add(new IndexUpdateAliasesAction { Remove = new RemoveAction { Alias = alias, Index = workItem.OldIndex, MustExist = true } });
+            aliasActions.Add(new IndexUpdateAliasesAction { Remove = new RemoveAction { Alias = alias, Index = workItem.OldIndex, MustExist = true } });
             aliasActions.Add(new IndexUpdateAliasesAction { Add = CreateAddAction(alias, definition, workItem.NewIndex) });
         }
 
-        var bulkResponse = await _client.Indices.UpdateAliasesAsync(x => x.Actions(aliasActions), cancellationToken).AnyContext();
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!bulkResponse.IsValidResponse || !bulkResponse.Acknowledged)
+        if (!aliases.ContainsKey(workItem.Alias))
         {
-            _logger.LogErrorRequest(bulkResponse, "Error updating aliases during reindex");
-
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
-                $"the documents were copied but the aliases ({String.Join(", ", aliases.Keys)}) could not be switched to the new index, the cutover outcome is unconfirmed; inspect both indexes and their aliases before recovery ({bulkResponse.ElasticsearchServerError})");
+            await EnsureSourceOwnsAliasAsync(workItem, cancellationToken).AnyContext();
+            aliasActions.Add(new IndexUpdateAliasesAction { Add = CreateAddAction(workItem.Alias, new AliasDefinition(), workItem.NewIndex) });
         }
 
-        _logger.LogRequest(bulkResponse);
+        // A retry can mistake a successful but unacknowledged cutover for a rejection by its source precondition.
+        var dispatch = SingleAttemptRequest.Configure(_client, new RequestConfigurationDescriptor());
+        var path = new EndpointPath(Elastic.Transport.HttpMethod.POST, "/_aliases");
+        var body = PostData.Serializable(new UpdateAliasesRequest { Actions = aliasActions });
+        string sourceUuid = await ReindexSafetyState.ReadIndexUuidAsync(_client, workItem.OldIndex, cancellationToken).AnyContext();
+        string promotionId = ReindexSafetyState.GetId("promotion", workItem.Alias);
+        var intent = new ReindexSafetyState.Entry("promotion", workItem.OldIndex, workItem.NewIndex, workItem.Alias, sourceUuid);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        await ReindexSafetyState.WriteAsync(_client, promotionId, intent, true, cancellationToken).AnyContext();
+        try
+        {
+            await progress.RenewLeaseAsync().AnyContext();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            await ForgetPromotionIntentAsync(promotionId, intent.OwnerToken).AnyContext();
+            throw;
+        }
+        writeBlock?.PreserveForCutover();
+
+        var response = await _client.Transport.RequestAsync<StringResponse>(path, body, null, dispatch, CancellationToken.None).AnyContext();
+        try
+        {
+            using var result = ReindexResponse.Parse(response, "Updating aliases during reindex", CancellationToken.None);
+            ReindexResponse.Required(result.RootElement, "acknowledged", JsonValueKind.True);
+            if (result.RootElement.TryGetProperty("errors", out var errors) && errors.ValueKind is not JsonValueKind.False)
+                throw new RepositoryException("Elasticsearch reported incomplete alias actions.");
+        }
+        catch (RepositoryException ex)
+        {
+            _logger.LogWarning(ex, "Alias promotion was not confirmed (HTTP {StatusCode})", response.ApiCallDetails?.HttpStatusCode);
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex,
+                "alias promotion was not confirmed; inspect both indexes and their aliases before recovery");
+        }
+
         progress.MarkPromoted();
-        await progress.ReportAsync(percent, $"Updated aliases: {String.Join(", ", aliases.Keys)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
+        await ForgetPromotionIntentAsync(promotionId, intent.OwnerToken).AnyContext();
+        await progress.ReportAsync(percent, $"Updated aliases: {workItem.OldIndex} -> {workItem.NewIndex}").AnyContext();
     }
 
-    private sealed class ReindexProgress(Func<int, string?, Task>? observer, ILock? lease, ILogger logger)
+    private async Task ForgetPromotionIntentAsync(string id, string ownerToken)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await ReindexSafetyState.DeleteAsync(_client, id, ownerToken, timeout.Token).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Alias promotion safety record {PromotionId} could not be removed.", id);
+        }
+    }
+
+    private sealed class ReindexProgress(Func<int, string?, Task>? observer, ILock? lease, bool renewLeaseOnProgress, ILogger logger)
     {
         private bool _promoted;
 
         public void MarkPromoted() => _promoted = true;
 
+        public Task RenewLeaseAsync() => lease?.RenewAsync() ?? Task.CompletedTask;
+
         public async Task ReportAsync(int percent, string? message)
         {
-            if (lease is not null)
-                await lease.RenewAsync().AnyContext();
+            if (renewLeaseOnProgress)
+                await RenewLeaseAsync().AnyContext();
 
             if (observer is null)
             {

@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
+using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
@@ -28,6 +29,9 @@ namespace Foundatio.Repositories.Elasticsearch;
 /// of ownership. Operators must coordinate block changes with the migration lock.
 /// </para>
 /// <para>
+/// Once alias promotion is submitted, the source stays blocked for retirement or recovery.
+/// </para>
+/// <para>
 /// <see cref="ReleaseAsync"/> surfaces release failures on the success path. <see cref="DisposeAsync"/>
 /// logs them without replacing an exception already unwinding through a <c>finally</c>. Both use an
 /// independent bounded timeout, so caller cancellation cannot abandon cleanup or make it unbounded.
@@ -40,6 +44,7 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
     private readonly bool _wasAlreadyBlocked;
     private readonly TimeSpan _releaseTimeout;
     private bool _releaseAttempted;
+    private bool _cutoverStarted;
     private string? _ownershipId;
     private string? _sourceUuid;
     private string? _ownershipToken;
@@ -107,18 +112,22 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
             await ReindexSafetyState.WriteAsync(client, ownershipId, ownership, true, cancellationToken).AnyContext();
         }
 
-        // The request may apply the setting even when its response is lost or cannot be validated.
-        // Establish cleanup responsibility before dispatch, not after acknowledgement.
         var block = new IndexWriteBlock(client, index, wasAlreadyBlocked, releaseTimeout, logger)
         {
             _ownershipId = ownershipId,
             _sourceUuid = ownership?.SourceUuid,
             _ownershipToken = ownership?.OwnerToken
         };
+        // Elasticsearch reports no newly blocked shards when the operator's write block is already in effect.
+        if (wasAlreadyBlocked && workItem is not null)
+            return block;
+
         try
         {
+            var dispatch = SingleAttemptRequest.Configure(client, new RequestConfigurationDescriptor());
+            var path = new EndpointPath(Elastic.Transport.HttpMethod.PUT, $"/{Uri.EscapeDataString(index)}/_block/write");
             var response = await client.Transport
-                .RequestAsync<StringResponse>(Elastic.Transport.HttpMethod.PUT, $"/{Uri.EscapeDataString(index)}/_block/write", PostData.Empty, cancellationToken)
+                .RequestAsync<StringResponse>(path, PostData.Empty, null, dispatch, cancellationToken)
                 .AnyContext();
 
             int? statusCode = response.ApiCallDetails?.HttpStatusCode;
@@ -134,7 +143,10 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
         }
         catch
         {
-            await block.DisposeAsync().AnyContext();
+            // An unresolved application can still arrive after a compensating unblock. Leave its durable
+            // intent for inspection instead of changing settings again.
+            if (ownership is null)
+                await block.DisposeAsync().AnyContext();
             throw;
         }
     }
@@ -152,15 +164,16 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
             || entry.Alias != workItem.Alias || entry.SourceUuid != uuid)
             throw new ReindexCompletionUnknownException(workItem.Alias, workItem.OldIndex, workItem.NewIndex,
                 "a source block ownership record belongs to another migration or index generation; no block was changed");
+        if (entry.Phase is not "applied")
+            throw new ReindexCompletionUnknownException(workItem.Alias, workItem.OldIndex, workItem.NewIndex,
+                $"a source block change was not confirmed ({entry.Phase}); inspect its ownership and effective setting before recovering");
+
         bool blocked = await IsWriteBlockedAsync(client, workItem.OldIndex, cancellationToken).AnyContext();
         if (!blocked)
         {
             await ReindexSafetyState.DeleteAsync(client, id, entry.OwnerToken, cancellationToken).AnyContext();
             return;
         }
-        if (entry.Phase is not "applied")
-            throw new ReindexCompletionUnknownException(workItem.Alias, workItem.OldIndex, workItem.NewIndex,
-                "source block acquisition was not confirmed durably; inspect its ownership before clearing the block");
         await using var block = new IndexWriteBlock(client, workItem.OldIndex, false, DefaultReleaseTimeout, logger)
         {
             _ownershipId = id,
@@ -168,6 +181,25 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
             _ownershipToken = entry.OwnerToken
         };
         await block.ReleaseAsync().AnyContext();
+    }
+
+    internal void PreserveForCutover() => _cutoverStarted = true;
+
+    internal async Task ForgetAcknowledgedCutoverAsync()
+    {
+        if (_ownershipId is null)
+            return;
+
+        // The block now protects a retired index. Forget the transient intent without making the index writable.
+        try
+        {
+            using var timeout = new CancellationTokenSource(_releaseTimeout);
+            await ReindexSafetyState.DeleteAsync(_client, _ownershipId, _ownershipToken!, timeout.Token).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Alias promotion was confirmed but block ownership record {OwnershipId} could not be removed.", _ownershipId);
+        }
     }
 
     private static void EnsureBlockConfirmed(string index, string? body)
@@ -312,7 +344,7 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
 
     private bool TryBeginRelease()
     {
-        if (_releaseAttempted)
+        if (_releaseAttempted || _cutoverStarted)
             return false;
 
         _releaseAttempted = true;
@@ -330,10 +362,11 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
         try
         {
             using var timeout = new CancellationTokenSource(_releaseTimeout);
+            ReindexSafetyState.Entry? ownership = null;
             if (_ownershipId is not null)
             {
-                var ownership = await ReindexSafetyState.ReadAsync(_client, _ownershipId, timeout.Token).AnyContext();
-                if (ownership?.OwnerToken != _ownershipToken)
+                ownership = await ReindexSafetyState.ReadAsync(_client, _ownershipId, timeout.Token).AnyContext();
+                if (ownership is null || !String.Equals(ownership.OwnerToken, _ownershipToken, StringComparison.Ordinal) || ownership.Phase is not "applied")
                     throw new RepositoryException("Source block ownership changed; refusing to clear another attempt's block.");
             }
             if (_sourceUuid is not null)
@@ -342,9 +375,13 @@ internal sealed class IndexWriteBlock : IAsyncDisposable
                 if (!String.Equals(uuid, _sourceUuid, StringComparison.Ordinal))
                     throw new RepositoryException("Source index generation changed; refusing to clear an unrelated write block.");
             }
+            var dispatch = SingleAttemptRequest.Configure(_client, new RequestConfigurationDescriptor());
+            if (ownership is not null)
+                await ReindexSafetyState.WriteAsync(_client, _ownershipId!, ownership with { Phase = "releasing" }, false, timeout.Token).AnyContext();
+
+            var path = new EndpointPath(Elastic.Transport.HttpMethod.PUT, $"/{Uri.EscapeDataString(Index)}/_settings");
             var response = await _client.Transport
-                .RequestAsync<StringResponse>(Elastic.Transport.HttpMethod.PUT, $"/{Uri.EscapeDataString(Index)}/_settings",
-                    PostData.String("""{"index.blocks.write":null}"""), timeout.Token)
+                .RequestAsync<StringResponse>(path, PostData.String("""{"index.blocks.write":null}"""), null, dispatch, timeout.Token)
                 .AnyContext();
 
             bool acknowledged = false;

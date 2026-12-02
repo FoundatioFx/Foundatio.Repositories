@@ -437,19 +437,19 @@ A safe retry copies from the source again, without a destination timestamp water
 
 ### Second-Pass Catch-Up
 
-Default mode selects timestamp catch-up when available, otherwise ObjectId `id` ranges. For unsupported IDs, it compares generation-bound checkpoint vectors for every primary shard. Initially empty sources also receive the change guard. For ObjectId catch-up, it scrolls **all** changed documents per primary shard using that shard's baseline, verifying actual `_id` and indexed `id` against the watermark; it never samples only the first 1,000 changes.
+Default mode selects timestamp catch-up when available, otherwise ObjectId `id` ranges. For unsupported IDs, it compares generation-bound checkpoint vectors for every primary shard. Initially empty sources also receive the change guard. For ObjectId catch-up, it scrolls the bounded sequence range for each primary, requires every operation to be represented by an eligible document, and verifies the actual `_id` and indexed `id` against the watermark. The non-timestamp modes check the source checkpoint again after promotion and retain the source if it moved.
 
-These non-blocking checks are refusals, not write barriers. Hard deletes leave no searchable source document; post-cutover writes/deletes can still race with catch-up. Timestamp models are not exempt. Use quiesced mode for verified mutable-data cutover.
+These non-blocking checks do not prevent concurrent writes. Timestamp catch-up cannot see hard deletes. Destination writes can still race with post-promotion catch-up. Use quiesced mode for verified mutable-data cutover.
 
 ### Quiesced cutover (`QuiesceSource`)
 
-The first full pass is live. After it completes, `IndexWriteBlock` uses the dedicated add-block API to block and drain source writes. It validates acknowledgement and per-index confirmation. Final copying/reconciliation/verification precede atomic alias promotion; owned blocks are released before completion recording and optional source cleanup. Time-series holds one partition block at a time.
+The first full pass is live. After it completes, `IndexWriteBlock` uses the dedicated add-block API and verifies shard acknowledgement before reconciling. Final copying, reconciliation, and verification precede atomic alias promotion. The old physical source stays fenced through cleanup or retention. Time-series interrupts writes through one dated alias at a time.
 
 The final copy scans the entire source independent of timestamps/ID formats. It verifies a generation-bound vector for every primary before/after reconciliation. Copy counters cannot establish source stability: byte-identical writes can still increment `updated`.
 
 Unscripted deletion reconciliation scans all destination `(id,routing)` keys, even at equal counts, uses routed `_mget`, and validates every lookup and bulk-delete result. A read error is never an absence. Scripted mode clears the unpromoted destination before its full final copy so newly no-op/deleted output cannot survive from pass one. Expected final cardinality is `total - noops - deleted`; undercounts and overcounts fail before promotion. `StartUtc` is rejected for quiesced promotion.
 
-Both task and block cleanup are independently bounded and durable ownership is required for recovery. Unknown outcomes need operator inspection, not fabricated completion or blind replay. The write outage scales with full-source and destination work, not just changed records; no large-production-index duration is claimed. See the public reindex-safety guide and `ReindexSafetyTests`/`ReindexRecoveryTests`.
+Task and pre-dispatch block cleanup use independent timeouts. Before a single alias dispatch, the reindexer records intent by logical alias. An unconfirmed response keeps the record and any quiesced source fence for inspection, including when the old alias is still visible. The write outage scales with full-source and destination work. See the public reindex-safety guide and `ReindexSafetyTests`/`ReindexRecoveryTests`.
 
 ### Completion records
 

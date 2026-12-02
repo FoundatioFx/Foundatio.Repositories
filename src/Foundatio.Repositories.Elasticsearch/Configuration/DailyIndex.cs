@@ -270,9 +270,7 @@ public class DailyIndex : VersionedIndex
                 ReindexBatchSize = ReindexBatchSize,
                 ReindexRequestsPerSecond = ReindexRequestsPerSecond,
 
-                // Per partition: the block is applied when this work item runs and released before the next
-                // iteration, so the write outage covers one partition at a time instead of spanning the whole
-                // multi-partition migration.
+                // Each dated alias becomes writable on its new index before the next partition is blocked.
                 QuiesceSource = QuiesceSourceOnReindex
             };
 
