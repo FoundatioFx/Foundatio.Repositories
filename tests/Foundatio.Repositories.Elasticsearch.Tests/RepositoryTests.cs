@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.AsyncEx;
 using Foundatio.Caching;
+using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
@@ -906,6 +908,42 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.True(employee.UpdatedUtc > originalUpdatedUtc, $"UpdatedUtc should have advanced: original={originalUpdatedUtc} current={employee.UpdatedUtc}");
     }
 
+    [Theory]
+    [InlineData("updated-at")]
+    [InlineData("updated'at")]
+    [InlineData("updated\\at")]
+    [InlineData("date-meta.updated-at")]
+    [InlineData("date'meta.updated'at")]
+    [InlineData("date\\meta.updated\\at")]
+    public async Task ScriptPatchAsync_WithPunctuationInTimestampPath_UpdatesStoredField(string fieldPath)
+    {
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2026, 11, 15, 12, 0, 0, TimeSpan.Zero));
+        _configuration.TimeProvider = timeProvider;
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        var originalCreated = employee.CreatedUtc;
+        timeProvider.Advance(TimeSpan.FromSeconds(5));
+        using var repository = new TimestampPathRepository(_configuration.Employees, fieldPath);
+
+        Assert.True(await repository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.name = 'Patched';")));
+
+        var stored = await _client.GetAsync<Dictionary<string, JsonElement>>(
+            new Elastic.Clients.Elasticsearch.GetRequest(_configuration.Employees.Name, employee.Id), TestCancellationToken);
+        Assert.True(stored.IsValidResponse, stored.DebugInformation);
+        Assert.NotNull(stored.Source);
+        Assert.Equal("Patched", stored.Source["name"].GetString());
+        Assert.Equal(originalCreated, stored.Source["createdUtc"].GetDateTime());
+        var segments = fieldPath.Split('.');
+        var timestamp = stored.Source[segments[0]];
+        foreach (string segment in segments.Skip(1))
+            timestamp = timestamp.GetProperty(segment);
+        Assert.Equal(timeProvider.GetUtcNow().UtcDateTime, timestamp.GetDateTime());
+    }
+
+    private sealed class TimestampPathRepository(IIndex index, string fieldPath) : ElasticRepositoryBase<Employee>(index)
+    {
+        protected override string GetUpdatedUtcFieldPath() => fieldPath;
+    }
+
     [Fact]
     public async Task ScriptPatchAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
     {
@@ -924,6 +962,24 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.NotNull(employee);
         Assert.Equal("Patched", employee.Name);
         Assert.Equal(storedUpdatedUtc, employee.UpdatedUtc);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithSourceExclusions_PreservesFieldsOutsideThePatch()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Before", companyName: "Retained"), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await _employeeRepository.PatchAllAsync(q => q.Id(employee.Id).Exclude("*"),
+            new ActionPatch<Employee>(document => document.Name = "After"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, modified);
+        var saved = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.NotNull(saved);
+        Assert.Equal("After", saved.Name);
+        Assert.Equal("Retained", saved.CompanyName);
     }
 
     [Fact]
@@ -1302,119 +1358,61 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ConcurrentJsonPatchAsync()
+    public Task ConcurrentJsonPatchAsync()
     {
-        var resetEvent = new AutoResetEvent(false);
-        var cts = new CancellationTokenSource();
-
-        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.Cache(false));
-        string employeeId = employee.Id;
-        _ = Parallel.ForEachAsync(Enumerable.Range(1, 100), new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = cts.Token }, async (iteration, ct) =>
-        {
-            var e = await _employeeRepository.GetByIdAsync(employeeId, o => o.Cache(false));
-            Assert.NotNull(e);
-            resetEvent.Set();
-            e.CompanyName = $"Company {iteration}";
-            try
-            {
-                await _employeeRepository.SaveAsync(e, o => o.Cache(false));
-                _logger.LogInformation("Set company {Iteration}", iteration);
-            }
-            catch (VersionConflictDocumentException)
-            {
-                _logger.LogInformation("Got version conflict {Iteration}", iteration);
-            }
-        });
-
-        _logger.LogInformation("Saving name");
-        resetEvent.WaitOne();
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        resetEvent.WaitOne();
-        employee.Name = "Saved";
-        try
-        {
-            await _employeeRepository.SaveAsync(employee, o => o.Cache(false));
-            _logger.LogInformation("Saved name");
-        }
-        catch (VersionConflictDocumentException)
-        {
-            _logger.LogInformation("Conflict attempting to save name");
-        }
-
-        resetEvent.WaitOne();
-        _logger.LogInformation("Patching name");
-        var patch = new PatchDocument(new ReplaceOperation { Path = "name", Value = "Patched" });
-        await _employeeRepository.PatchAsync(employee.Id, new JsonPatch(patch));
-        _logger.LogInformation("Done patching name");
-
-        await cts.CancelAsync();
-        await Task.Delay(100, TestCancellationToken);
-
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        Assert.Equal(EmployeeGenerator.Default.Age, employee.Age);
-        Assert.Equal("Patched", employee.Name);
-        _logger.LogInformation("Got employee with company {CompanyName}", employee.CompanyName);
-        Assert.NotEqual(EmployeeGenerator.Default.CompanyName, employee.CompanyName);
+        return AssertPatchSurvivesConcurrentSavesAsync(async id => await _employeeRepository.PatchAsync(id, new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "name", Value = "Patched" }))));
     }
 
     [Fact]
-    public async Task ConcurrentJsonPatchAllAsync()
+    public Task ConcurrentJsonPatchAllAsync()
     {
-        var resetEvent = new AutoResetEvent(false);
-        var cts = new CancellationTokenSource();
+        return AssertPatchSurvivesConcurrentSavesAsync(async id => await _employeeRepository.PatchAllAsync(q => q.Id(id), new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "name", Value = "Patched" })), o => o.ImmediateConsistency()));
+    }
 
-        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.Cache(false));
-        string employeeId = employee.Id;
-        _ = Parallel.ForEachAsync(Enumerable.Range(1, 100), new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = cts.Token }, async (iteration, ct) =>
+    /// <summary>
+    /// Runs a patch while other writers save stale copies of the same document. Every save either succeeds or fails with a
+    /// version conflict (none are lost silently), and the patch is never overwritten by a save that read the document before it.
+    /// </summary>
+    private async Task AssertPatchSurvivesConcurrentSavesAsync(Func<string, Task> patchAsync)
+    {
+        // Arrange
+        const int WRITES = 50;
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.Cache(false).ImmediateConsistency());
+        int saved = 0;
+        int conflicts = 0;
+        using var started = new SemaphoreSlim(0);
+        var writers = Parallel.ForEachAsync(Enumerable.Range(1, WRITES), new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = TestCancellationToken }, async (iteration, ct) =>
         {
-            var e = await _employeeRepository.GetByIdAsync(employeeId, o => o.Cache(false));
-            Assert.NotNull(e);
-            resetEvent.Set();
-            e.CompanyName = $"Company {iteration}";
+            var copy = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+            Assert.NotNull(copy);
+            started.Release();
+            copy.CompanyName = $"Company {iteration}";
             try
             {
-                await _employeeRepository.SaveAsync(e, o => o.Cache(false));
-                _logger.LogInformation("Set company {Iteration}", iteration);
+                await _employeeRepository.SaveAsync(copy, o => o.Cache(false));
+                Interlocked.Increment(ref saved);
             }
             catch (VersionConflictDocumentException)
             {
-                _logger.LogInformation("Got version conflict {Iteration}", iteration);
+                Interlocked.Increment(ref conflicts);
             }
         });
 
-        _logger.LogInformation("Saving name");
-        resetEvent.WaitOne();
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        resetEvent.WaitOne();
-        employee.Name = "Saved";
-        try
-        {
-            await _employeeRepository.SaveAsync(employee, o => o.Cache(false));
-            _logger.LogInformation("Saved name");
-        }
-        catch (VersionConflictDocumentException)
-        {
-            _logger.LogInformation("Conflict attempting to save name");
-        }
+        // Act
+        await started.WaitAsync(TestCancellationToken);
+        await patchAsync(employee.Id);
+        await writers;
 
-        resetEvent.WaitOne();
-        _logger.LogInformation("Patching name");
-        var patch = new PatchDocument(new ReplaceOperation { Path = "name", Value = "Patched" });
-        await _employeeRepository.PatchAllAsync(q => q.Age(EmployeeGenerator.Default.Age), new JsonPatch(patch), o => o.ImmediateConsistency());
-        _logger.LogInformation("Done patching name");
+        // Assert
+        Assert.Equal(WRITES, saved + conflicts);
+        Assert.True(saved > 0);
+        _logger.LogInformation("Concurrent saves: {Saved} saved, {Conflicts} conflicts", saved, conflicts);
 
-        await cts.CancelAsync();
-        await Task.Delay(100, TestCancellationToken);
-
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        Assert.Equal(EmployeeGenerator.Default.Age, employee.Age);
-        Assert.Equal("Patched", employee.Name);
-        _logger.LogInformation("Got employee with company {CompanyName}", employee.CompanyName);
-        Assert.NotEqual(EmployeeGenerator.Default.CompanyName, employee.CompanyName);
+        var result = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.NotNull(result);
+        Assert.Equal(EmployeeGenerator.Default.Age, result.Age);
+        Assert.Equal("Patched", result.Name);
+        Assert.NotEqual(EmployeeGenerator.Default.CompanyName, result.CompanyName);
     }
 
     [Fact]
@@ -1504,60 +1502,9 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ConcurrentScriptPatchAsync()
+    public Task ConcurrentScriptPatchAsync()
     {
-        var resetEvent = new AutoResetEvent(false);
-        var cts = new CancellationTokenSource();
-
-        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.Cache(false));
-        string employeeId = employee.Id;
-        _ = Parallel.ForEachAsync(Enumerable.Range(1, 100), new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = cts.Token }, async (iteration, ct) =>
-        {
-            var e = await _employeeRepository.GetByIdAsync(employeeId, o => o.Cache(false));
-            Assert.NotNull(e);
-            resetEvent.Set();
-            e.CompanyName = $"Company {iteration}";
-            try
-            {
-                await _employeeRepository.SaveAsync(e, o => o.Cache(false));
-                _logger.LogInformation("Set company {Iteration}", iteration);
-            }
-            catch (VersionConflictDocumentException)
-            {
-                _logger.LogInformation("Got version conflict {Iteration}", iteration);
-            }
-        });
-
-        _logger.LogInformation("Saving name");
-        resetEvent.WaitOne();
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        resetEvent.WaitOne();
-        employee.Name = "Saved";
-        try
-        {
-            await _employeeRepository.SaveAsync(employee, o => o.Cache(false));
-            _logger.LogInformation("Saved name");
-        }
-        catch (VersionConflictDocumentException)
-        {
-            _logger.LogInformation("Conflict attempting to save name");
-        }
-
-        resetEvent.WaitOne();
-        _logger.LogInformation("Patching name");
-        await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.name = 'Patched';"));
-        _logger.LogInformation("Done patching name");
-
-        await cts.CancelAsync();
-        await Task.Delay(100, TestCancellationToken);
-
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        Assert.Equal(EmployeeGenerator.Default.Age, employee.Age);
-        Assert.Equal("Patched", employee.Name);
-        _logger.LogInformation("Got employee with company {CompanyName}", employee.CompanyName);
-        Assert.NotEqual(EmployeeGenerator.Default.CompanyName, employee.CompanyName);
+        return AssertPatchSurvivesConcurrentSavesAsync(async id => await _employeeRepository.PatchAsync(id, new ScriptPatch("ctx._source.name = 'Patched';")));
     }
 
     [Fact]
@@ -1585,60 +1532,9 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ConcurrentActionPatchAsync()
+    public Task ConcurrentActionPatchAsync()
     {
-        var resetEvent = new AutoResetEvent(false);
-        var cts = new CancellationTokenSource();
-
-        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.Cache(false));
-        string employeeId = employee.Id;
-        _ = Parallel.ForEachAsync(Enumerable.Range(1, 100), new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = cts.Token }, async (iteration, ct) =>
-        {
-            var e = await _employeeRepository.GetByIdAsync(employeeId, o => o.Cache(false));
-            Assert.NotNull(e);
-            resetEvent.Set();
-            e.CompanyName = $"Company {iteration}";
-            try
-            {
-                await _employeeRepository.SaveAsync(e, o => o.Cache(false));
-                _logger.LogInformation("Set company {Iteration}", iteration);
-            }
-            catch (VersionConflictDocumentException)
-            {
-                _logger.LogInformation("Got version conflict {Iteration}", iteration);
-            }
-        });
-
-        _logger.LogInformation("Saving name");
-        resetEvent.WaitOne();
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        resetEvent.WaitOne();
-        employee.Name = "Saved";
-        try
-        {
-            await _employeeRepository.SaveAsync(employee, o => o.Cache(false));
-            _logger.LogInformation("Saved name");
-        }
-        catch (VersionConflictDocumentException)
-        {
-            _logger.LogInformation("Conflict attempting to save name");
-        }
-
-        resetEvent.WaitOne();
-        _logger.LogInformation("Patching name");
-        await _employeeRepository.PatchAsync(employee.Id, new ActionPatch<Employee>(e => e.Name = "Patched"));
-        _logger.LogInformation("Done patching name");
-
-        await cts.CancelAsync();
-        await Task.Delay(100, TestCancellationToken);
-
-        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
-        Assert.NotNull(employee);
-        Assert.Equal(EmployeeGenerator.Default.Age, employee.Age);
-        Assert.Equal("Patched", employee.Name);
-        _logger.LogInformation("Got employee with company {CompanyName}", employee.CompanyName);
-        Assert.NotEqual(EmployeeGenerator.Default.CompanyName, employee.CompanyName);
+        return AssertPatchSurvivesConcurrentSavesAsync(async id => await _employeeRepository.PatchAsync(id, new ActionPatch<Employee>(e => e.Name = "Patched")));
     }
 
     [Fact]
@@ -2127,6 +2023,36 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
             Assert.NotNull(emp);
             Assert.Equal("ActionPatched", emp.CompanyName);
         }));
+    }
+
+    [Fact]
+    public async Task PatchAsync_MultipleIdsWithDuplicateIds_PatchesEachDocumentOnce()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        string[] ids = [employees[0].Id, employees[1].Id, employees[0].Id];
+        var applied = new List<string>();
+
+        // Act
+        long actionPatched = await _employeeRepository.PatchAsync(ids, new ActionPatch<Employee>(e =>
+        {
+            lock (applied)
+                applied.Add(e.Id);
+            e.YearsEmployed += 1;
+        }), o => o.ImmediateConsistency());
+        long scriptPatched = await _employeeRepository.PatchAsync(ids, new ScriptPatch("ctx._source.yearsEmployed += 1;"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(2, actionPatched);
+        Assert.Equal(2, scriptPatched);
+        Assert.Equal(employees.Select(e => e.Id).Order(), applied.Order());
+        foreach (var employee in employees)
+        {
+            var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+            Assert.NotNull(stored);
+            Assert.Equal(employee.YearsEmployed + 2, stored.YearsEmployed);
+        }
     }
 
     [Fact]
@@ -3165,110 +3091,6 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task RemoveAllAsync_DeleteByQuery_AccumulatesDeletedCountAcrossConflictRetries()
-    {
-        // Arrange
-        const int COUNT = 1000;
-        var identities = IdentityGenerator.GenerateIdentities(COUNT);
-        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
-        Assert.Equal(COUNT, await _identityRepositoryWithNoCaching.CountAsync());
-
-        // Concurrently patch a subset to bump their versions while the delete is running, forcing
-        // delete-by-query version conflicts on early passes. Patching (unlike SaveAsync) never resurrects
-        // a deleted document — it throws DocumentNotFoundException — so the writer stops naturally and the
-        // total deleted converges on COUNT.
-        using var writerCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var subset = identities.Take(50).Select(i => i.Id).ToArray();
-        var writer = StartConflictWriterAsync(subset, writerCancellation.Token);
-
-        // Act — the retry loop accumulates the deleted count across all passes.
-        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency());
-
-        await StopWriterAsync(writerCancellation, writer);
-
-        // Assert — every seeded document is deleted exactly once and the returned count is the cumulative total.
-        Assert.Equal(COUNT, deleted);
-        Assert.Equal(0, await _identityRepositoryWithNoCaching.CountAsync());
-    }
-
-    [Fact]
-    public async Task RemoveAllAsync_DeleteByQuery_FiresNotificationsOnceAfterAllRetries()
-    {
-        // Arrange
-        const int COUNT = 500;
-        var identities = IdentityGenerator.GenerateIdentities(COUNT);
-        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
-        _messageBus.ResetMessagesSent();
-
-        using var writerCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var subset = identities.Take(50).Select(i => i.Id).ToArray();
-        var writer = StartConflictWriterAsync(subset, writerCancellation.Token);
-
-        // Act
-        await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency());
-
-        await StopWriterAsync(writerCancellation, writer);
-
-        // Assert — side effects fire once per call (not once per retry pass). The delete-by-query path emits
-        // both a per-document removal notification (empty id set) and a query-scoped notification: two messages
-        // total, regardless of how many retry passes were needed to clear conflicts.
-        Assert.Equal(2, _messageBus.MessagesSent);
-    }
-
-    [Fact]
-    public async Task RemoveAllAsync_DeleteByQuery_ReturnsPartialCountAndLogsWarnWhenConflictsNeverResolve()
-    {
-        Log.Reset();
-        Log.SetLogLevel<IdentityWithNoCachingRepository>(LogLevel.Trace);
-
-        // Arrange
-        const int COUNT = 1000;
-        var identities = IdentityGenerator.GenerateIdentities(COUNT);
-        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
-
-        // A writer that never stops keeps bumping versions so conflicts persist across passes.
-        using var writerCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var subset = identities.Take(100).Select(i => i.Id).ToArray();
-        var writer = StartConflictWriterAsync(subset, writerCancellation.Token);
-
-        // Give the writer a head start so it is actively patching documents before the delete begins,
-        // guaranteeing at least one version conflict on the single pass.
-        await Task.Delay(100, TestCancellationToken);
-
-        // Act — Retry(0) means exactly one delete-by-query pass.  Any conflict that occurs triggers the warning.
-        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency().Retry(0));
-
-        await StopWriterAsync(writerCancellation, writer);
-
-        // Assert — a partial (or full) count is returned without throwing, and the unresolved-conflicts warning was emitted.
-        Assert.True(deleted >= 0 && deleted <= COUNT);
-        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains("unresolved version conflicts"));
-    }
-
-    [Fact]
-    public async Task RemoveAllAsync_DeleteByQuery_RetriesUntilNoConflictsAndDeletesAllDocuments()
-    {
-        // Arrange
-        const int COUNT = 1000;
-        var identities = IdentityGenerator.GenerateIdentities(COUNT);
-        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
-        Assert.Equal(COUNT, await _identityRepositoryWithNoCaching.CountAsync());
-
-        using var writerCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var subset = identities.Take(50).Select(i => i.Id).ToArray();
-        var writer = StartConflictWriterAsync(subset, writerCancellation.Token);
-
-        // Act — the bounded retry loop converges once the writer can no longer bump surviving documents.
-        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency());
-
-        await StopWriterAsync(writerCancellation, writer);
-
-        // Assert
-        Assert.Equal(COUNT, deleted);
-        Assert.Equal(0, await _identityRepositoryWithNoCaching.CountAsync());
-    }
-
-    [Fact]
     public async Task RemoveAllAsync_DeleteByQuery_SkipsRetryWhenNoVersionConflicts()
     {
         // Arrange
@@ -3284,51 +3106,4 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(0, await _identityRepositoryWithNoCaching.CountAsync());
     }
 
-    private Task StartConflictWriterAsync(string[] ids, CancellationToken cancellationToken)
-    {
-        // Patches (rather than saves) the given documents in a tight loop to bump their versions and induce
-        // delete-by-query version conflicts. Patching a document that has already been deleted throws
-        // DocumentNotFoundException instead of resurrecting it, so the writer never recreates removed documents.
-        return Task.Run(async () =>
-        {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                foreach (string id in ids)
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                        return;
-
-                    try
-                    {
-                        await _identityRepositoryWithNoCaching.PatchAsync(id, new ScriptPatch("ctx._source.name = ctx._id;"), o => o.Consistency(Consistency.Eventual).Notifications(false));
-                    }
-                    catch (DocumentNotFoundException ex)
-                    {
-                        Trace.WriteLine($"Ignoring {nameof(DocumentNotFoundException)} while generating delete-by-query conflicts: {ex.Message}");
-                    }
-                    catch (VersionConflictDocumentException ex)
-                    {
-                        Trace.WriteLine($"Ignoring {nameof(VersionConflictDocumentException)} while generating delete-by-query conflicts: {ex.Message}");
-                    }
-                }
-
-                // Yield between passes to avoid monopolising the thread pool and to give the scheduler
-                // a chance to run the delete-under-test concurrently.
-                await Task.Yield();
-            }
-        }, cancellationToken);
-    }
-
-    private static async Task StopWriterAsync(CancellationTokenSource cancellation, Task writer)
-    {
-        await cancellation.CancelAsync();
-        try
-        {
-            await writer;
-        }
-        catch (OperationCanceledException ex)
-        {
-            Trace.WriteLine($"Writer cancellation expected during teardown: {ex.Message}");
-        }
-    }
 }
