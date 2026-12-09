@@ -482,13 +482,13 @@ catch (DuplicateDocumentException ex)
 
 ### Automatic Retry Behavior
 
-- **Bulk `AddAsync`/`SaveAsync`** (more than one document) retry items that fail with HTTP **429** or **503** up to 3 more times with exponential backoff (1s, 2s, 4s).
+- **Bulk `AddAsync`/`SaveAsync`** (more than one document) retry items that fail with HTTP **429** or **503** up to 3 more times with exponential backoff (about 1s, 2s, 4s, with +/-25% jitter).
 - **Single-document `AddAsync`/`SaveAsync`** are **not** retried on 429/503 today. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 - **Version conflicts (409)** on `AddAsync`/`SaveAsync` are **never** retried; the caller has to re-read and re-apply.
 - `o.Retry(n)` has **no effect** on `AddAsync`/`SaveAsync`.
 - `DuplicateDocumentException` is **not** retried.
 
-**Bulk delete retry**: Multi-document `RemoveAsync` (bulk delete) has its own dedicated retry loop — up to 3 retries with exponential backoff (1s, 2s, 4s) for transient 429/503 errors. Successfully deleted documents from earlier attempts are processed (events, cache, notifications) even if later retries fail for remaining documents. Fatal and conflict (HTTP 409) item IDs are accumulated across all attempts; remaining retryable errors and transport failures are surfaced through the final `BulkResult`, and any final error state (`HasErrors`) is thrown after the loop.
+**Bulk delete retry**: Multi-document `RemoveAsync` (bulk delete) has its own dedicated retry loop — up to 3 retries with exponential backoff (about 1s, 2s, 4s, with +/-25% jitter) for transient 429/503 errors. Successfully deleted documents from earlier attempts are processed (events, cache, notifications) even if later retries fail for remaining documents. Fatal and conflict (HTTP 409) item IDs are accumulated across all attempts; remaining retryable errors and transport failures are surfaced through the final `BulkResult`, and any final error state (`HasErrors`) is thrown after the loop.
 
 ::: tip
 For operations where version conflicts are expected (e.g., high-contention counters), use a `ScriptPatch` instead of `SaveAsync`. Script patches run on the Elasticsearch node and conflicts are retried server-side (`retry_on_conflict`, set with `o.Retry(n)`, default 10).

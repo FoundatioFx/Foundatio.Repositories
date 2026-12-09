@@ -656,7 +656,7 @@ public class VersionedIndex<T> : VersionedIndex, IIndex<T> where T : class
         if (response.IsValidResponse)
             _logger.LogRequest(response);
         else
-            _logger.LogErrorRequest(response, $"Error updating index ({name}) mappings. Changing existing fields requires a new index version.");
+            _logger.LogErrorRequest(response, "Error updating index ({Index}) mappings. Changing existing fields requires a new index version", name);
     }
 
     public override void ConfigureSettings(ElasticsearchClientSettings settings)

@@ -1,11 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
+using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Infrastructure;
 using Foundatio.Serializer;
+using Microsoft.Extensions.Logging;
 using SystemTextJsonSerializer = Foundatio.Serializer.SystemTextJsonSerializer;
 using Xunit;
 
@@ -271,6 +274,98 @@ public sealed class ElasticReindexerTests
         Assert.Equal("script_exception", status.Error.Type);
         Assert.Equal(2, status.Error.ScriptStack?.Count);
         Assert.Equal("cannot resolve symbol", status.Error.CausedBy?.Reason);
+    }
+
+    /// <summary>
+    /// Per-document failures must bind their status and cause from the literal task body. Throttle detection and the
+    /// failure index both depend on it, and an unbound cause leaves operators with "unknown" for every failure.
+    /// </summary>
+    [Fact]
+    public void TaskWithReindexResponse_FromFailureBody_BindsFailureStatusAndCause()
+    {
+        // Arrange
+        const string body = """
+            {
+              "completed": true,
+              "response": {
+                "total": 1, "created": 0, "updated": 0, "deleted": 0, "noops": 0, "version_conflicts": 0, "timed_out": false,
+                "failures": [
+                  {
+                    "index": "employees-v2",
+                    "id": "1",
+                    "status": 429,
+                    "cause": { "type": "es_rejected_execution_exception", "reason": "rejected execution of {coordinating} operation" }
+                  }
+                ]
+              }
+            }
+            """;
+
+        var serializer = new SystemTextJsonSerializer();
+
+        // Act
+        var status = serializer.Deserialize<ElasticReindexer.TaskWithReindexResponse>(body);
+
+        // Assert
+        var failure = Assert.Single(status?.Response?.Failures ?? []);
+        Assert.Equal("1", failure.Id);
+        Assert.Equal(429, failure.Status);
+        Assert.True(ElasticReindexer.IsThrottleStatus(failure.Status));
+        Assert.Equal("es_rejected_execution_exception", failure.Cause?.Type);
+        Assert.Equal("rejected execution of {coordinating} operation", failure.Cause?.Reason);
+    }
+
+    [Theory]
+    [InlineData(429, true)]
+    [InlineData(503, true)]
+    [InlineData(400, false)]
+    [InlineData(409, false)]
+    [InlineData(500, false)]
+    public void IsThrottleStatus_MatchesOnlyLoadRejections(int status, bool expected)
+    {
+        Assert.Equal(expected, ElasticReindexer.IsThrottleStatus(status));
+    }
+
+    [Theory]
+    [InlineData(1, 3750, 6250)]
+    [InlineData(2, 7500, 12500)]
+    [InlineData(3, 15000, 25000)]
+    [InlineData(5, 60000, 60000)]
+    [InlineData(int.MaxValue, 60000, 60000)]
+    public void GetThrottleRetryDelay_GrowsFromFiveSecondsAndCapsAtOneMinute(int attempt, double minMilliseconds, double maxMilliseconds)
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            var delay = ElasticReindexer.GetThrottleRetryDelay(attempt);
+            Assert.InRange(delay.TotalMilliseconds, minMilliseconds, maxMilliseconds);
+        }
+    }
+
+    /// <summary>
+    /// Elasticsearch error text routinely contains braces. It must reach the log as a value; treating it as part of
+    /// the message template throws <see cref="FormatException"/> and replaces the real failure.
+    /// </summary>
+    [Fact]
+    public async Task LogErrorRequest_WithBracesInResponseBody_LogsWithoutThrowing()
+    {
+        // Arrange
+        const string body = """{"error":{"type":"illegal_argument_exception","reason":"unknown setting [{0}] for {index}"},"status":400}""";
+        var settings = new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://in-memory.invalid:9200")), new SequenceRequestInvoker((400, body)))
+            .MaximumRetries(0)
+            .DisableDirectStreaming();
+        var client = new ElasticsearchClient(settings);
+        var response = await client.GetAsync<object>(new GetRequest("idx", "1"), TestContext.Current.CancellationToken);
+        var messages = new List<string>();
+        using var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(new CapturingLoggerProvider(messages)));
+        var logger = loggerFactory.CreateLogger("test");
+
+        // Act
+        logger.LogErrorRequest(response, "Error updating index ({Index}) settings", "idx");
+
+        // Assert
+        string message = Assert.Single(messages);
+        Assert.StartsWith("Error updating index (idx) settings", message);
+        Assert.Contains("unknown setting [{0}] for {index}", message);
     }
 
     [Theory]

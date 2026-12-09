@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -558,6 +559,147 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
 
     private ElasticReindexer Reindexer() => new(_client, _serializer, Log.CreateLogger<ElasticReindexer>());
 
+    [Fact]
+    public Task CopyPass_WhenOnlyThrottlingFailuresAreReported_RetriesAndCompletes()
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "existing");
+            int injected = 0;
+            var reindexer = ThrottledReindexer(InjectCompletedFailures(work, 429, () => Interlocked.Increment(ref injected) is 1));
+
+            // Act
+            await reindexer.ReindexAsync(work, cancellationToken: TestCancellationToken);
+
+            // Assert
+            Assert.True(injected >= 2, "The throttled first attempt must be followed by a clean retry.");
+            Assert.Equal(["existing"], await IdsAsync(work.NewIndex));
+            var errorIndex = await _client.Indices.ExistsAsync(ElasticReindexer.GetFailureIndexName(work.NewIndex), TestCancellationToken);
+            Assert.False(errorIndex.Exists);
+        });
+
+    [Theory]
+    [InlineData(429)]
+    [InlineData(503)]
+    public Task CopyPass_WhenThrottlingRetriesAreExhausted_RecordsFailuresAndThrows(int status)
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "existing");
+            int injected = 0;
+            var reindexer = ThrottledReindexer(InjectCompletedFailures(work, status, () =>
+            {
+                Interlocked.Increment(ref injected);
+                return true;
+            }));
+
+            // Act
+            var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindexer.ReindexAsync(work, cancellationToken: TestCancellationToken));
+
+            // Assert
+            Assert.Equal(ElasticReindexer.MaxThrottleRetries + 1, injected);
+            Assert.Contains("still throttling", ex.Message);
+            await SendAsync(HttpMethod.POST, $"/{ElasticReindexer.GetFailureIndexName(work.NewIndex)}/_refresh");
+            Assert.Equal(["existing"], await IdsAsync(ElasticReindexer.GetFailureIndexName(work.NewIndex)));
+            var aliases = await SendAsync(HttpMethod.GET, $"/_alias/{work.Alias}");
+            Assert.True(aliases.TryGetProperty(work.OldIndex, out _));
+        });
+
+    [Fact]
+    public Task CopyStart_WhenElasticsearchRejectsForLoad_RetriesTheStart()
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "existing");
+            int dispatches = 0;
+            var reindexer = ThrottledReindexer((request, send, token) =>
+            {
+                if (request.Method != System.Net.Http.HttpMethod.Post || !String.Equals(request.RequestUri?.AbsolutePath, "/_reindex", StringComparison.Ordinal)
+                    || Interlocked.Increment(ref dispatches) is not 1)
+                    return send(request, token);
+
+                return Task.FromResult(JsonResponse(HttpStatusCode.TooManyRequests,
+                    """{"error":{"type":"es_rejected_execution_exception","reason":"rejected execution of coordinating operation"},"status":429}"""));
+            });
+
+            // Act
+            await reindexer.ReindexAsync(work, cancellationToken: TestCancellationToken);
+
+            // Assert
+            Assert.True(dispatches >= 2);
+            Assert.Equal(["existing"], await IdsAsync(work.NewIndex));
+            Assert.Null(await ReindexSafetyState.ReadAsync(_client, ReindexSafetyState.GetId("task", work.NewIndex), TestCancellationToken));
+        });
+
+    [Fact]
+    public Task CopyPass_WhenFailureIndexRejectsWrites_StillReportsTheIncompleteCopy()
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "existing");
+            string errorIndex = ElasticReindexer.GetFailureIndexName(work.NewIndex);
+            await SendAsync(HttpMethod.PUT, "/" + errorIndex, new { settings = new { number_of_replicas = 0, blocks = new { write = true } } });
+            var reindexer = ThrottledReindexer(InjectCompletedFailures(work, 400, () => true));
+
+            // Act
+            var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindexer.ReindexAsync(work, cancellationToken: TestCancellationToken));
+
+            // Assert
+            Assert.Contains("failed to copy", ex.Message);
+            var aliases = await SendAsync(HttpMethod.GET, $"/_alias/{work.Alias}");
+            Assert.True(aliases.TryGetProperty(work.OldIndex, out _));
+        });
+
+    /// <summary>A reindexer whose transport passes every request through <paramref name="handle"/>, with no throttle backoff.</summary>
+    private ElasticReindexer ThrottledReindexer(Func<HttpRequestMessage, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>> handle)
+    {
+        var node = Assert.Single(_client.Transport.Configuration.NodePool.Nodes).Uri;
+        var invoker = new HttpRequestInvoker((inner, _) => new CutoverHandler(inner, handle));
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(node), invoker));
+        return new ElasticReindexer(client, _serializer, Log.CreateLogger<ElasticReindexer>()) { ThrottleRetryDelay = _ => TimeSpan.Zero };
+    }
+
+    /// <summary>
+    /// Adds one document failure with <paramref name="status"/> to completed copy-task statuses whenever
+    /// <paramref name="inject"/> returns true, the way Elasticsearch reports documents its bulk retries gave up on.
+    /// </summary>
+    private static Func<HttpRequestMessage, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>> InjectCompletedFailures(
+        ReindexWorkItem work, int status, Func<bool> inject)
+        => async (request, send, token) =>
+        {
+            var response = await send(request, token);
+            if (request.Method != System.Net.Http.HttpMethod.Get || request.RequestUri?.AbsolutePath.StartsWith("/_tasks/", StringComparison.Ordinal) is not true)
+                return response;
+
+            string body = await response.Content.ReadAsStringAsync(token);
+            if (JsonNode.Parse(body) is not JsonObject root || root["completed"]?.GetValue<bool>() is not true
+                || root["response"] is not JsonObject result || result["failures"] is not JsonArray failures || !inject())
+                return Replace(response, body);
+
+            failures.Add(new JsonObject
+            {
+                ["index"] = work.NewIndex,
+                ["id"] = "existing",
+                ["status"] = status,
+                ["cause"] = new JsonObject { ["type"] = "es_rejected_execution_exception", ["reason"] = "rejected execution of {coordinating} operation" }
+            });
+            return Replace(response, root.ToJsonString());
+        };
+
+    private static HttpResponseMessage Replace(HttpResponseMessage original, string body)
+    {
+        var status = original.StatusCode;
+        original.Dispose();
+        return JsonResponse(status, body);
+    }
+
+    private static HttpResponseMessage JsonResponse(HttpStatusCode status, string body)
+    {
+        var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        response.Headers.Add("X-Elastic-Product", "Elasticsearch");
+        return response;
+    }
+
     private async Task WithIndexesAsync(Func<ReindexWorkItem, Task> action, int shards = 2)
     {
         string prefix = "audit-reindex-" + Guid.NewGuid().ToString("N");
@@ -575,7 +717,7 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
         }
         finally
         {
-            await SendAsync(HttpMethod.DELETE, $"/{work.OldIndex},{work.NewIndex}?ignore_unavailable=true");
+            await SendAsync(HttpMethod.DELETE, $"/{work.OldIndex},{work.NewIndex},{ElasticReindexer.GetFailureIndexName(work.NewIndex)}?ignore_unavailable=true");
             foreach (string id in new[] { ReindexSafetyState.GetId("block", work.OldIndex), ReindexSafetyState.GetId("task", work.NewIndex), ReindexSafetyState.GetId("promotion", work.Alias) })
             {
                 var entry = await ReindexSafetyState.ReadAsync(_client, id, TestCancellationToken);

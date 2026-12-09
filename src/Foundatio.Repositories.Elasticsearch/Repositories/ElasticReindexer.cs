@@ -19,6 +19,7 @@ using Foundatio.Lock;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
+using Foundatio.Repositories.Elasticsearch.Utility;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Utility;
@@ -882,7 +883,67 @@ public class ElasticReindexer
         throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, reason);
     }
 
+    /// <summary>
+    /// Runs one copy pass, rerunning it when Elasticsearch refused it only for load, and records the document
+    /// failures of the attempt that is finally reported.
+    /// </summary>
+    /// <remarks>
+    /// A pass can be rerun safely: it copies the same source range again and overwrites what the previous attempt
+    /// wrote. Failures from attempts that are retried are not written to the failure index, so it holds only the
+    /// documents that are actually missing from the destination.
+    /// </remarks>
     private async Task<ReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, DateTime? startTime, CancellationToken cancellationToken)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            var result = await CopyPassAsync(workItem, progressCallbackAsync, startProgress, endProgress, startTime, cancellationToken).AnyContext();
+            if (result.Throttled && attempt <= MaxThrottleRetries)
+            {
+                var delay = ThrottleRetryDelay(attempt);
+                _logger.LogWarning("Reindex {OldIndex} -> {NewIndex} was throttled by Elasticsearch ({Reason}); retrying the pass in {Delay} (retry {Retry} of {MaxRetries})",
+                    workItem.OldIndex, workItem.NewIndex, result.FailureReason, delay, attempt, MaxThrottleRetries);
+                await Task.Delay(delay, _timeProvider, cancellationToken).AnyContext();
+                continue;
+            }
+
+            if (result.CopyFailures.Count > 0)
+                await RecordFailuresAsync(workItem, result.CopyFailures, cancellationToken).AnyContext();
+
+            if (!result.Throttled || attempt is 1)
+                return result;
+
+            return result with
+            {
+                FailureReason = $"{result.FailureReason} Elasticsearch was still throttling after {MaxThrottleRetries} retries; lower ReindexBatchSize or set ReindexRequestsPerSecond and retry the reindex."
+            };
+        }
+    }
+
+    private async Task RecordFailuresAsync(ReindexWorkItem workItem, IReadOnlyCollection<BulkIndexByScrollFailure> failures, CancellationToken cancellationToken)
+    {
+        var first = failures.First();
+        _logger.LogError("Reindex {OldIndex} -> {NewIndex} failed to copy {FailureCount:N0} document(s); recording them to {ErrorIndex}. First failure: [{Status}] {Type}: {Reason}",
+            workItem.OldIndex, workItem.NewIndex, failures.Count, GetFailureIndexName(workItem.NewIndex), first.Status, first.Cause?.Type, first.Cause?.Reason);
+
+        if (!await CreateFailureIndexAsync(workItem, cancellationToken).AnyContext())
+            return;
+
+        // The copy has already failed and will be reported to the caller. Recording is diagnostic, so a failure to
+        // record one document must not replace that report with an unrelated exception or skip the rest.
+        foreach (var failure in failures)
+        {
+            try
+            {
+                await HandleFailureAsync(workItem, failure, cancellationToken).AnyContext();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogError(ex, "Unable to record reindex failure for {Index}/{Id}: {Message}", workItem.OldIndex, failure.Id, ex.Message);
+            }
+        }
+    }
+
+    private async Task<ReindexResult> CopyPassAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, DateTime? startTime, CancellationToken cancellationToken)
     {
         // Refresh before reading. Elasticsearch only makes writes visible to search once they are
         // refreshed (every second by default, and not at all for an index with no active searches). The copy's
@@ -922,18 +983,26 @@ public class ElasticReindexer
         if (result.Task is null)
         {
             // A definite API rejection did not start a task. Transport failures and missing task IDs remain
-            // fenced by the durable dispatch intent because the request might have been accepted.
-            if (result.ApiCallDetails?.HttpStatusCode is 400 or 401 or 403 or 404 && result.ElasticsearchServerError is not null)
+            // fenced by the durable dispatch intent because the request might have been accepted. A load
+            // rejection only counts as definite when Elasticsearch itself produced it; a bare 503 from a gateway
+            // may have been sent after the request was forwarded.
+            int? startStatus = result.ApiCallDetails?.HttpStatusCode;
+            bool rejected = result.ElasticsearchServerError is not null && startStatus is 400 or 401 or 403 or 404;
+            bool throttled = startStatus is { } code && IsThrottleStatus(code) && result.ElasticsearchServerError?.Error?.Type is not null;
+            if (rejected || throttled)
                 taskLease.MarkTerminal();
             string reason = result.ElasticsearchServerError?.Error?.Reason ?? "Unknown";
-            _logger.LogError("Reindex failed to start - no task returned. Response valid: {IsValid}, Reason: {Reason}",
-                result.IsValidResponse, reason);
+            _logger.LogError("Reindex failed to start - no task returned. Status: {Status}, Response valid: {IsValid}, Reason: {Reason}",
+                startStatus, result.IsValidResponse, reason);
             _logger.LogErrorRequest(result, "Reindex failed");
 
             return new ReindexResult
             {
                 Outcome = ReindexOutcome.NotStarted,
-                FailureReason = $"Elasticsearch did not return a reindex task; dispatch may be ambiguous ({reason})."
+                Throttled = throttled,
+                FailureReason = throttled
+                    ? $"Elasticsearch rejected the reindex request for load ({startStatus}: {reason})."
+                    : $"Elasticsearch did not return a reindex task; dispatch may be ambiguous ({reason})."
             };
         }
 
@@ -1059,24 +1128,16 @@ public class ElasticReindexer
 
         }
 
-        long failures = 0;
-        if (lastReindexResponse?.Failures is { Count: > 0 })
+        IReadOnlyCollection<BulkIndexByScrollFailure> copyFailures = lastReindexResponse?.Failures is { Count: > 0 } reported ? reported : [];
+        bool throttledFailures = false;
+        if (copyFailures.Count > 0)
         {
-            _logger.LogError("Error while reindexing result");
-
-            if (await CreateFailureIndexAsync(workItem, cancellationToken).AnyContext())
-            {
-                foreach (var failure in lastReindexResponse.Failures)
-                {
-                    await HandleFailureAsync(workItem, failure, cancellationToken).AnyContext();
-                    failures++;
-                }
-            }
             // Documents that could not be copied mean the destination is short, whatever the task reported
             // about its own completion.
-            var firstFailure = lastReindexResponse.Failures.First();
+            var firstFailure = copyFailures.First();
+            throttledFailures = copyFailures.All(f => IsThrottleStatus(f.Status));
             outcome = ReindexOutcome.Failed;
-            failureReason = $"{lastReindexResponse.Failures.Count:N0} document(s) failed to copy from {workItem.OldIndex} to {workItem.NewIndex}. First failure: {firstFailure.Cause?.Reason ?? "unknown"}";
+            failureReason = $"{copyFailures.Count:N0} document(s) failed to copy from {workItem.OldIndex} to {workItem.NewIndex}. First failure: [{firstFailure.Status}] {firstFailure.Cause?.Type}: {firstFailure.Cause?.Reason ?? "unknown"}";
         }
 
         long total = lastReindexResponse?.Total ?? 0;
@@ -1110,9 +1171,11 @@ public class ElasticReindexer
             Updated = lastReindexResponse?.Updated ?? 0,
             Deleted = lastReindexResponse?.Deleted ?? 0,
             Noops = lastReindexResponse?.Noops ?? 0,
-            Failures = failures,
+            Failures = copyFailures.Count,
             Outcome = outcome,
-            FailureReason = failureReason
+            FailureReason = failureReason,
+            CopyFailures = copyFailures,
+            Throttled = throttledFailures
         };
     }
 
@@ -1302,9 +1365,16 @@ public class ElasticReindexer
         // document instead of accumulating a duplicate per attempt.
         var indexResponse = await _client.IndexAsync(errorDocument, i => i.Index(errorIndex).Id(failure.Id), cancellationToken).AnyContext();
         if (indexResponse.IsValidResponse)
+        {
             _logger.LogRequest(indexResponse);
-        else
-            _logger.LogErrorRequest(indexResponse, "Error indexing document {Index}/{Id}", errorIndex, gr.Id);
+            return;
+        }
+
+        // The request body carries the copied source document, so log why the write failed rather than the request.
+        var error = indexResponse.ElasticsearchServerError?.Error;
+        _logger.LogError(indexResponse.ApiCallDetails?.OriginalException,
+            "Error indexing reindex failure {ErrorIndex}/{Id}: [{Status}] {Type}: {Reason}",
+            errorIndex, failure.Id, indexResponse.ApiCallDetails?.HttpStatusCode, error?.Type, error?.Reason);
     }
 
     /// <summary>Reads complete alias definitions for the exact source, or refuses promotion.</summary>
@@ -1726,33 +1796,32 @@ public class ElasticReindexer
         return startProgress + (int)((100 * (double)completed / total) * (((double)endProgress - startProgress) / 100));
     }
 
-    private static readonly Func<int, TimeSpan> _statusRetryExponentialDelay = ResiliencePolicy.ExponentialDelay(TimeSpan.FromSeconds(1));
-    private static readonly TimeSpan _maxStatusRetryDelay = TimeSpan.FromSeconds(30);
-
-    // Any attempt count at or beyond this already saturates the exponential delay past _maxStatusRetryDelay
-    // (2^(6-1) = 32s > 30s cap), so clamping here is purely overflow-safety headroom for Math.Pow, not a
-    // behavioral limit. It intentionally isn't tied to MAX_STATUS_FAILS - those are separate concerns that
-    // happen to share the same value today.
-    private const int MaxAttemptsForDelayCalculation = 10;
-
     /// <summary>
     /// Computes the backoff delay before retrying a failed task status check, e.g. after Elasticsearch
-    /// rejects the request due to indexing pressure (HTTP 429). Grows exponentially starting at 1 second,
-    /// caps at 30 seconds so repeated failures don't hammer a struggling cluster, and applies +/-25% jitter
-    /// (matching <see cref="ResiliencePolicy"/>'s own jitter formula) so multiple reindex operations failing
-    /// at the same time due to a cluster-wide condition don't retry in lockstep.
+    /// rejects the request due to indexing pressure (HTTP 429). Grows exponentially starting at 1 second
+    /// and caps at 30 seconds, with +/-25% jitter.
     /// </summary>
     internal static TimeSpan GetStatusRetryDelay(int failedAttempts)
-    {
-        int clampedAttempts = Math.Clamp(failedAttempts, 1, MaxAttemptsForDelayCalculation);
-        var delay = _statusRetryExponentialDelay(clampedAttempts);
+        => RetryDelay.Get(failedAttempts, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));
 
-        double offset = delay.TotalMilliseconds * 0.25;
-        double jitteredMilliseconds = delay.TotalMilliseconds + (delay.TotalMilliseconds * 0.5 * Random.Shared.NextDouble() - offset);
-        delay = TimeSpan.FromMilliseconds(Math.Max(0, jitteredMilliseconds));
+    /// <summary>How many times a copy pass rejected only for load (HTTP 429/503) is retried before it fails.</summary>
+    internal const int MaxThrottleRetries = 3;
 
-        return delay > _maxStatusRetryDelay ? _maxStatusRetryDelay : delay;
-    }
+    /// <summary>
+    /// Computes the backoff before retrying a copy pass that Elasticsearch rejected for load: 5 seconds, doubling,
+    /// capped at 60 seconds, with +/-25% jitter.
+    /// </summary>
+    internal static TimeSpan GetThrottleRetryDelay(int attempt)
+        => RetryDelay.Get(attempt, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(60));
+
+    /// <summary>The backoff used between throttled copy attempts. Tests replace it to avoid real waits.</summary>
+    internal Func<int, TimeSpan> ThrottleRetryDelay { get; init; } = GetThrottleRetryDelay;
+
+    /// <summary>
+    /// Whether an HTTP status means Elasticsearch refused the work for load rather than because of the document,
+    /// matching the statuses the repository bulk path retries.
+    /// </summary>
+    internal static bool IsThrottleStatus(int status) => status is 429 or 503;
 
     private static readonly TimeSpan DefaultNoProgressTimeout = TimeSpan.FromMinutes(10);
 
@@ -1814,6 +1883,15 @@ public class ElasticReindexer
 
         /// <summary>Why the copy did not complete, for the exception the caller receives.</summary>
         public string? FailureReason { get; init; }
+
+        /// <summary>The per-document failures the copy task reported, not yet recorded to the failure index.</summary>
+        public IReadOnlyCollection<BulkIndexByScrollFailure> CopyFailures { get; init; } = [];
+
+        /// <summary>
+        /// Elasticsearch refused this pass only for load: it rejected the start request outright, or every document
+        /// failure carried a throttle status. Rerunning the pass is safe and may succeed once the cluster recovers.
+        /// </summary>
+        public bool Throttled { get; init; }
     }
 
     /// <summary>
