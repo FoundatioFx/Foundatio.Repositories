@@ -197,6 +197,8 @@ public enum MigrationResult
 }
 ```
 
+Only one runner can hold the migration lock. A second runner returns `UnableToAcquireLock` without waiting. A runner that loses the lock returns `Failed` and does not record a result, so it can't overwrite the state of the runner that took over. The interrupted migration stays marked as started: `VersionedAndResumable` and `Repeatable` migrations run again on the next call, while a `Versioned` migration won't run again until you check its data and delete its migration record.
+
 ### Dependency Injection Setup
 
 ```csharp
@@ -318,8 +320,9 @@ public class LongRunningMigration : MigrationBase
 
 ::: tip Lock Renewal Best Practices
 - Renew the lock at regular intervals (e.g., every batch or every few minutes)
-- The `MigrationManager` automatically renews locks for `VersionedAndResumable` migrations before each retry
-- For `Versioned` migrations, you must manually renew if the migration takes longer than the lock timeout (30 minutes by default)
+- `RenewAsync` throws `LockException` when the lock is no longer held. Let it propagate so the migration stops
+- The `MigrationManager` automatically renews locks for `VersionedAndResumable` and `Repeatable` migrations before each attempt
+- Any migration that runs longer than the 30 minute lock timeout must renew the lock, otherwise its result isn't recorded
 :::
 
 ### Using the Logger
