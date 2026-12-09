@@ -133,6 +133,12 @@ Time-series indexes use three distinct name layers. Knowing which is which is th
 
 Because read/write routing targets the **dated alias** (unversioned), the physical version can change underneath (via reindex) without changing how the repository addresses documents.
 
+The date is always Gregorian, whatever culture the process runs under, so writers and maintenance jobs agree on every name.
+
+::: warning Indexes created under a non-Gregorian culture
+Earlier versions formatted the date with the process culture. Cultures whose default calendar is not Gregorian, such as `th-TH` and `ar-SA`, produced names like `logs-v1-2567.01.15`. Upgrading does not rename those indexes or their aliases. Their documents stay reachable through the umbrella alias, but not by id or date range. Maintenance reads the old dates as Gregorian, so Thai years never expire, while Hijri years look expired and are deleted when `MaxIndexAge` is set. Reindex them to Gregorian names as part of the upgrade, before maintenance runs.
+:::
+
 ### Picking the index at write time
 
 When you write a document (`AddAsync`, `SaveAsync`, bulk operations), the library derives the target index from the document's **date**, resolved in this order (`DailyIndex.GetIndex` / `_getDocumentDateUtc`):
