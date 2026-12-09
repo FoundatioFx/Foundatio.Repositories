@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -334,6 +335,51 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         {
             await _client.Indices.DeleteAliasAsync(new Elastic.Clients.Elasticsearch.IndexManagement.DeleteAliasRequest(index, alias), cancellationToken: TestCancellationToken);
         }
+    }
+
+    [Theory]
+    [InlineData("th-TH", false, "2026.07.05", "2026.10.05")]
+    [InlineData("ar-SA", true, "2026.07", "2026.10")]
+    public async Task MaintainTimeSeriesIndexesAcrossCulturesAsync(string writerCulture, bool monthly, string expiredSuffix, string currentSuffix)
+    {
+        // Arrange
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2026, 7, 5, 12, 0, 0, TimeSpan.Zero));
+        _configuration.TimeProvider = timeProvider;
+        using DailyIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
+        await index.DeleteAsync();
+        await using AsyncDisposableAction cleanup = new(() => index.DeleteAsync());
+        index.MaxIndexAge = TimeSpan.FromDays(40);
+        await index.ConfigureAsync();
+        IEmployeeRepository repository = new EmployeeRepository(index);
+        var originalCulture = CultureInfo.CurrentCulture;
+        var expiredDate = timeProvider.GetUtcNow().UtcDateTime;
+        var currentDate = expiredDate.AddMonths(3);
+        string expiredIndex = $"{index.Name}-v1-{expiredSuffix}";
+        string currentIndex = $"{index.Name}-v1-{currentSuffix}";
+
+        // Act
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(writerCulture);
+            await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: expiredDate), o => o.ImmediateConsistency());
+            timeProvider.Advance(currentDate - expiredDate);
+            await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: currentDate), o => o.ImmediateConsistency());
+            Assert.True((await _client.Indices.ExistsAsync(expiredIndex, cancellationToken: TestCancellationToken)).Exists);
+            Assert.True((await _client.Indices.ExistsAsync(currentIndex, cancellationToken: TestCancellationToken)).Exists);
+
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
+            await index.MaintainAsync();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+
+        // Assert
+        Assert.False((await _client.Indices.ExistsAsync(expiredIndex, cancellationToken: TestCancellationToken)).Exists);
+        Assert.True((await _client.Indices.ExistsAsync(currentIndex, cancellationToken: TestCancellationToken)).Exists);
+        Assert.True((await _client.Indices.ExistsAsync($"{index.Name}-{currentSuffix}", cancellationToken: TestCancellationToken)).Exists);
+        Assert.Equal(1, await repository.CountAsync());
     }
 
     [Fact]

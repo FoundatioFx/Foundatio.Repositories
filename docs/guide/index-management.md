@@ -133,6 +133,8 @@ Time-series indexes use three distinct name layers. Knowing which is which is th
 
 Because read/write routing targets the **dated alias** (unversioned), the physical version can change underneath (via reindex) without changing how the repository addresses documents.
 
+Daily and monthly names use invariant Gregorian dates, so writers and maintenance jobs agree across cultures. Existing partitions or aliases named with a local calendar keep their original names. If a deployment used a non-Gregorian calendar, inspect those names before relying on the corrected routing and retention.
+
 ### Picking the index at write time
 
 When you write a document (`AddAsync`, `SaveAsync`, bulk operations), the library derives the target index from the document's **date**, resolved in this order (`DailyIndex.GetIndex` / `_getDocumentDateUtc`):
