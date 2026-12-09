@@ -135,6 +135,8 @@ Single-doc read/write routing targets the **unversioned dated alias**, so the ph
 
 ## Schema Versioning
 
+Schema versions are unrelated to the Elasticsearch version that created an index. To find indexes that must be reindexed before an Elasticsearch major upgrade, call `IIndexCompatibility.GetIndexCompatibilityAsync`; see `docs/guide/index-management.md` → "Check Indexes Before an Elasticsearch Major Upgrade".
+
 ### How Versioned Indexes Work
 
 1. Each version creates a separate index (`employees-v1`, `employees-v2`)
