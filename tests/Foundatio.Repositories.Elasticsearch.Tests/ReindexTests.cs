@@ -191,6 +191,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.True(index2Exists.Exists);
         var errorIndexExists = await _client.Indices.ExistsAsync($"{version2Index.VersionedName}-error", cancellationToken: TestCancellationToken);
         Assert.True(errorIndexExists.Exists);
+        var compatibility = await version2Index.GetIndexCompatibilityAsync(TestCancellationToken);
+        Assert.Contains(compatibility, index => String.Equals(index.Name, $"{version2Index.VersionedName}-error", StringComparison.Ordinal));
 
         Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
         Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
