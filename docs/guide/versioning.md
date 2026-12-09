@@ -19,7 +19,7 @@ public class Employee : IIdentity, IHaveDates, IVersioned
     public string Name { get; set; } = string.Empty;
     public DateTime CreatedUtc { get; set; }
     public DateTime UpdatedUtc { get; set; }
-    public string Version { get; set; } = string.Empty;  // Required by IVersioned
+    public string? Version { get; set; }  // Set by the repository; null until the document is stored
 }
 ```
 
