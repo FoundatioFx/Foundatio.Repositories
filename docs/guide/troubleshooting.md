@@ -490,6 +490,8 @@ curl "localhost:9200/employees-v2/_count"
 
 A source write block is a persistent Elasticsearch setting, not a client session. A failed cleanup or terminated process can leave `403 cluster_block_exception` responses after the worker exits.
 
+A block on the **old physical index after a successful quiesced cutover is intentional**. Once alias promotion is dispatched, the retired source stays write-blocked whether it is retained (`DeleteOld = false`) or its deletion failed, so stale clients that cached the physical name cannot write into an index that no longer serves the alias. Its transient safety record is removed after an acknowledged cutover, so a missing record does not mean the block was abandoned. Point those writers at the logical alias instead of unblocking the retired index.
+
 Check the physical source's UUID, aliases, and `index.blocks.write`, then correlate its `foundatio-reindex-safety` block entry and task state. A fresh attempt can recover a confirmed migration-owned block for the same physical generation. A pre-existing unowned block is treated as operator-owned and preserved. A pending/unconfirmed block intent, mismatched UUID, or another owner requires an explicit operator decision.
 
 ```bash
@@ -606,7 +608,7 @@ curl http://localhost:9200/employees/_stats
 | `version_conflict_engine_exception` | Concurrent modification | Implement retry or skip version check |
 | `search_phase_execution_exception` | Query error | Check query syntax |
 | `circuit_breaking_exception` | Memory limit | Reduce batch size |
-| `cluster_block_exception` | Cluster read-only, or the index is write-blocked by an in-progress quiesced reindex | Check disk space; if a reindex is running with `QuiesceSourceOnReindex`, writes to the source are rejected until it completes — see [Quiescing writes](./index-management.md#quiescing-writes-for-a-verified-cutover). If no reindex is running, the block may have been left behind: see [An index is stuck read-only after a reindex](#an-index-is-stuck-read-only-after-a-reindex) |
+| `cluster_block_exception` | Cluster read-only, or the index is write-blocked by an in-progress quiesced reindex | Check disk space; if a reindex is running with `QuiesceSourceOnReindex`, writes to the source are rejected until it completes — see [Quiescing writes](./index-management.md#quiescing-writes-for-a-verified-cutover). If no reindex is running, the block may be an intentionally retired source or may have been left behind: see [An index is stuck read-only after a reindex](#an-index-is-stuck-read-only-after-a-reindex) |
 | `es_rejected_execution_exception` ("rejected execution of coordinating operation") | Indexing pressure limit exceeded, often during reindex of large documents | Lower `ReindexBatchSize`/`ReindexRequestsPerSecond`, see [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) |
 
 ## Repository Exception Types
