@@ -72,6 +72,23 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         Assert.Equal(1, invoker.CountRequests(HttpMethod.PUT, $"/_doc/{employee.Id}"));
     }
 
+    [Theory]
+    [InlineData(502)]
+    [InlineData(504)]
+    public async Task PatchAllAsync_WithGatewayErrorOnBulk_IsNotRetried(int statusCode)
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(3, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+        invoker.FailNext(1, statusCode, HttpMethod.POST, "_bulk");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q.Company("1"), new ActionPatch<Employee>(e => e.CompanyName = "Patched"), o => o.ImmediateConsistency()));
+        Assert.Equal(1, invoker.CountRequests(HttpMethod.POST, "_bulk"));
+    }
+
     [Fact]
     public async Task SaveAsync_WithTimeoutAfterSend_IsNotRetried()
     {
@@ -211,6 +228,21 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetByIdsAsync_WithMultiGetItemError_ThrowsInsteadOfReturningMissing()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+        await repository.CountAsync(o => o.ImmediateConsistency());
+        invoker.FailFirstDocOfNextMultiGet("no_shard_available_action_exception", "shard unavailable");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync(employees.Select(e => e.Id).ToArray(), o => o.Cache(false)));
+    }
+
+    [Fact]
     public async Task PatchAsyncIds_WhenOneScriptFails_NotifiesTheOthersAndThrows()
     {
         // Arrange
@@ -231,6 +263,34 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         Assert.Equal(3, _messageBus.MessagesSent);
         var results = await _employeeRepository.GetByIdsAsync(employees.Select(e => e.Id).ToArray(), o => o.Cache(false));
         Assert.All(results, e => Assert.Equal(e.Id == failId ? employees[1].CompanyName : "Patched", e.CompanyName));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenRepositoryDisposedDuringRetry_ThrowsCancelledAfterNotifyingSuccesses()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(4, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+        invoker.FailFirstItemOfNextBulk(429, "es_rejected_execution_exception", "rejected");
+        invoker.BeforeNextBulk(() =>
+        {
+            invoker.BeforeNextBulk(() =>
+            {
+                repository.Dispose();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        });
+        var updatedIds = new List<string>();
+
+        // Act
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => repository.PatchAllAsync(q => q.Company("1"), new ActionPatch<Employee>(e => e.CompanyName = "Patched"), o => o.ImmediateConsistency().UpdateCallback(updatedIds.AddRange)));
+
+        // Assert
+        Assert.Equal(3, updatedIds.Count);
+        Assert.DoesNotContain(Assert.Single(invoker.FailedBulkItemIds), updatedIds);
     }
 
     [Fact]
@@ -427,6 +487,49 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _employeeRepository.SaveAsync(employee, o => o.Cache(false)));
     }
 
+    [Fact]
+    public async Task AddSaveAndRemove_WithIfVersion_ThrowArgumentExceptionBeforeAnyWrite()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        string? version = employee.Version;
+        var newEmployee = EmployeeGenerator.Generate(id: ObjectId.GenerateNewId().ToString());
+        employee.Name = "not saved";
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.AddAsync(newEmployee, o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.AddAsync([newEmployee], o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.SaveAsync(employee, o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.SaveAsync([employee], o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.RemoveAsync(employee, o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.RemoveAsync([employee], o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.RemoveAsync(employee.Id, o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.RemoveAsync(new Ids(employee.Id), o => o.IfVersion(version)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.RemoveAllAsync(o => o.IfVersion(version)));
+
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.NotNull(stored);
+        Assert.NotEqual("not saved", stored.Name);
+        Assert.Equal(1, await _employeeRepository.CountAsync());
+    }
+
+    [Fact]
+    public async Task AddSaveAndRemove_WithIfVersion_DoNotCreateIndex()
+    {
+        // Arrange
+        var (repository, configuration) = await CreateRepositoryWithoutIndexAsync();
+        using var _ = configuration;
+        var employee = EmployeeGenerator.Generate(id: ObjectId.GenerateNewId().ToString());
+
+        // Act
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.AddAsync(employee, o => o.IfVersion("1:1")));
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.SaveAsync(employee, o => o.IfVersion("1:1")));
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.RemoveAsync(employee, o => o.IfVersion("1:1")));
+
+        // Assert
+        Assert.False(await EmployeesIndexExistsAsync());
+    }
+
     private sealed class NoCacheEmployeeRepository : EmployeeRepository
     {
         public NoCacheEmployeeRepository(MyAppElasticConfiguration configuration) : base(configuration.Employees)
@@ -445,6 +548,194 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
     }
 
     private const string DeleteByQueryWithConflicts = """{"took":1,"timed_out":false,"total":5,"deleted":3,"batches":1,"version_conflicts":2,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"throttled_until_millis":0,"failures":[]}""";
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenMatchedDocumentDisappears_CountsProcessedDocumentsButNotifiesOnlyDeletes()
+    {
+        var employees = EmployeeGenerator.GenerateEmployees(2, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        using var repository = new PlainEmployeeRepository(_configuration);
+        var removedIds = new List<string>();
+        repository.DocumentsRemoving.AddHandler(async (_, args) =>
+        {
+            Assert.Equal(2, args.Documents.Count);
+            var response = await _client.DeleteAsync(_configuration.Employees.Name, employees[0].Id, cancellationToken: TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.DebugInformation);
+        });
+        repository.DocumentsRemoved.AddHandler((_, args) =>
+        {
+            removedIds.AddRange(args.Documents.Select(document => document.Id));
+            return Task.CompletedTask;
+        });
+
+        long processed = await repository.RemoveAllAsync(q => q.Company("1"), o => o.ImmediateConsistency().PageLimit(10));
+
+        Assert.Equal(2, processed);
+        Assert.Equal(employees[1].Id, Assert.Single(removedIds));
+        Assert.Equal(0, await repository.CountAsync());
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenLaterPassFails_NotifiesRemovedAndThrows()
+    {
+        // Arrange
+        var invoker = new FaultInjectingRequestInvoker(new HttpRequestInvoker());
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { RequestInvoker = invoker };
+        var repository = new PlainEmployeeRepository(configuration);
+        await repository.CountAsync();
+        invoker.RespondNext(1, 200, DeleteByQueryWithConflicts, HttpMethod.POST, "_delete_by_query", elasticsearchResponse: true);
+        invoker.FailNext(1, 500, HttpMethod.POST, "_delete_by_query");
+        _messageBus.ResetMessagesSent();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAllAsync(q => q.Company("1")));
+
+        // Assert
+        Assert.IsNotType<VersionConflictDocumentException>(exception);
+        Assert.True(_messageBus.MessagesSent > 0, "Documents removed by the first pass must be notified.");
+        Assert.Equal(2, invoker.CountRequests(HttpMethod.POST, "_delete_by_query"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenRepositoryDisposedBetweenPasses_ThrowsCancelledNotConflict()
+    {
+        // Arrange
+        var invoker = new FaultInjectingRequestInvoker(new HttpRequestInvoker());
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { RequestInvoker = invoker };
+        var repository = new PlainEmployeeRepository(configuration);
+        await repository.CountAsync();
+        invoker.RespondNext(1, 200, DeleteByQueryWithConflicts, HttpMethod.POST, "_delete_by_query", () =>
+        {
+            repository.Dispose();
+            return Task.CompletedTask;
+        }, elasticsearchResponse: true);
+
+        // Act & Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => repository.RemoveAllAsync(q => q.Company("1")));
+        Assert.Equal(1, invoker.CountRequests(HttpMethod.POST, "_delete_by_query"));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithUpdateByQueryWhenTaskIsNotFound_ThrowsInsteadOfReportingZero()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(3, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var invoker = new FaultInjectingRequestInvoker(new HttpRequestInvoker());
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { RequestInvoker = invoker };
+        var repository = new NoCacheEmployeeRepository(configuration);
+        invoker.FailNext(1, 404, HttpMethod.GET, "_tasks/");
+        int changedEvents = 0;
+        repository.DocumentsChanged.AddHandler((_, args) =>
+        {
+            if (args.ChangeType is ChangeType.Saved)
+                changedEvents++;
+
+            return Task.CompletedTask;
+        });
+
+        // Act & Assert
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q.Company("1"), new ScriptPatch("ctx._source.yearsEmployed += 1;"), o => o.UseUpdateByQuery()));
+        Assert.Contains("not found", exception.Message);
+        Assert.Equal(1, changedEvents);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithUpdateByQueryWhenSubmitFails_DoesNotReportChanges()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(3, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var invoker = new FaultInjectingRequestInvoker(new HttpRequestInvoker());
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { RequestInvoker = invoker };
+        var repository = new NoCacheEmployeeRepository(configuration);
+        invoker.FailNext(1, 400, HttpMethod.POST, "_update_by_query");
+        int changedEvents = 0;
+        repository.DocumentsChanged.AddHandler((_, _) =>
+        {
+            changedEvents++;
+            return Task.CompletedTask;
+        });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q.Company("1"), new ScriptPatch("ctx._source.yearsEmployed += 1;"), o => o.UseUpdateByQuery()));
+        Assert.Equal(0, changedEvents);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithUpdateByQueryWhenDisposedWhileWaiting_ThrowsCancelled()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(3, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var invoker = new FaultInjectingRequestInvoker(new HttpRequestInvoker());
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { RequestInvoker = invoker };
+        var repository = new NoCacheEmployeeRepository(configuration);
+        invoker.FailNext(1, 503, HttpMethod.GET, "_tasks/", () =>
+        {
+            repository.Dispose();
+            return Task.CompletedTask;
+        });
+
+        int changedEvents = 0;
+        repository.DocumentsChanged.AddHandler((_, args) =>
+        {
+            if (args.ChangeType is ChangeType.Saved)
+                changedEvents++;
+
+            return Task.CompletedTask;
+        });
+
+        // Act & Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => repository.PatchAllAsync(q => q.Company("1"), new ScriptPatch("ctx._source.yearsEmployed += 1;"), o => o.UseUpdateByQuery()));
+        Assert.Equal(1, changedEvents);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenConflictReReadFails_NotifiesSuccessesAndThrows()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(4, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+        invoker.BeforeNextBulk(() => ChangeNameOutsideRepositoryAsync(employees[0].Id, "concurrent"));
+        invoker.FailNext(1, 500, HttpMethod.POST, "_mget");
+        var updatedIds = new List<string>();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q.Company("1"), new ActionPatch<Employee>(e => e.CompanyName = "Patched"), o => o.ImmediateConsistency().UpdateCallback(updatedIds.AddRange)));
+
+        // Assert
+        Assert.Contains(employees[0].Id, exception.Message);
+        Assert.Equal(employees.Skip(1).Select(e => e.Id).Order(), updatedIds.Order());
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenPatchThrowsOnRetry_NotifiesSuccessesAndThrows()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(4, companyId: "1");
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+        invoker.BeforeNextBulk(() => ChangeNameOutsideRepositoryAsync(employees[0].Id, "concurrent"));
+        var patch = new ActionPatch<Employee>(e =>
+        {
+            if (e.Name == "concurrent")
+                throw new InvalidOperationException("patch failed on the re-read document");
+            e.CompanyName = "Patched";
+        });
+        var updatedIds = new List<string>();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q.Company("1"), patch, o => o.ImmediateConsistency().UpdateCallback(updatedIds.AddRange)));
+
+        // Assert
+        Assert.Contains("patch failed on the re-read document", exception.Message);
+        Assert.Equal(3, updatedIds.Count);
+        Assert.DoesNotContain(employees[0].Id, updatedIds);
+    }
 
     [Fact]
     public async Task PatchAsyncIds_ScriptPatchWithPipelineWhenRepositoryDisposedDuringRequest_NotifiesAttemptedDocumentsAndThrowsCancelled()
@@ -502,6 +793,137 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         {
             await _client.Ingest.DeletePipelineAsync(pipelineId, cancellationToken: TestCancellationToken);
         }
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ScriptPatchWithPipelineWhenOneDocumentFails_PatchesTheRestAndThrows()
+    {
+        // Arrange
+        const string pipelineId = "write-failure-tests-pipeline";
+        var pipeline = await _client.Ingest.PutPipelineAsync(pipelineId, p => p.Processors(pr => pr.Lowercase(l => l.Field("name"))), TestCancellationToken);
+        Assert.True(pipeline.IsValidResponse);
+        try
+        {
+            var repository = new EmployeeWithPipelineRepository(_configuration.Employees, pipelineId);
+            var employees = EmployeeGenerator.GenerateEmployees(4, companyId: "1");
+            await repository.AddAsync(employees, o => o.ImmediateConsistency());
+            string failId = employees[2].Id;
+            var script = new ScriptPatch("if (ctx._id == params.failId) { throw new IllegalArgumentException('boom'); } ctx._source.companyName = 'Patched';")
+            {
+                Params = new Dictionary<string, object> { ["failId"] = failId }
+            };
+            var updatedIds = new List<string>();
+
+            // Act
+            var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q.Company("1"), script, o => o.ImmediateConsistency().UpdateCallback(updatedIds.AddRange)));
+
+            // Assert
+            Assert.Contains(failId, exception.Message);
+            Assert.Equal(3, updatedIds.Count);
+            var results = await repository.GetByIdsAsync(employees.Select(e => e.Id).ToArray(), o => o.Cache(false));
+            Assert.All(results, e => Assert.Equal(e.Id == failId ? employees[2].CompanyName : "Patched", e.CompanyName));
+        }
+        finally
+        {
+            await _client.Ingest.DeletePipelineAsync(pipelineId, cancellationToken: TestCancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task IsMissingDocumentConflict_MatchesTheReasonElasticsearchReturns()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        await _client.DeleteAsync(new Elastic.Clients.Elasticsearch.DeleteRequest(_configuration.Employees.Name, employee.Id) { Refresh = Elastic.Clients.Elasticsearch.Refresh.True }, TestCancellationToken);
+        var version = ElasticDocumentVersion.Parse(employee.Version);
+
+        // Act
+        var response = await _client.DeleteAsync(new Elastic.Clients.Elasticsearch.DeleteRequest(_configuration.Employees.Name, employee.Id) { IfSeqNo = version.SequenceNumber, IfPrimaryTerm = version.PrimaryTerm }, TestCancellationToken);
+        var changed = await _client.IndexAsync(employee, i => i.Index(_configuration.Employees.Name).Id(employee.Id).Refresh(Elastic.Clients.Elasticsearch.Refresh.True), TestCancellationToken);
+        var conflict = await _client.DeleteAsync(new Elastic.Clients.Elasticsearch.DeleteRequest(_configuration.Employees.Name, employee.Id) { IfSeqNo = version.SequenceNumber, IfPrimaryTerm = version.PrimaryTerm }, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(409, response.ApiCallDetails.HttpStatusCode);
+        Assert.True(ElasticWriteErrors.IsMissingDocumentConflict(response.ElasticsearchServerError?.Error?.Reason), response.ElasticsearchServerError?.Error?.Reason);
+        Assert.True(changed.IsValidResponse);
+        Assert.Equal(409, conflict.ApiCallDetails.HttpStatusCode);
+        Assert.False(ElasticWriteErrors.IsMissingDocumentConflict(conflict.ElasticsearchServerError?.Error?.Reason));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithSameIdInTwoIndexes_PatchesBoth()
+    {
+        // Arrange
+        var index = new MonthlyEmployeeIndex(_configuration, 1);
+        await index.DeleteAsync();
+        try
+        {
+            await index.ConfigureAsync();
+            var repository = new EmployeeRepository(index);
+            string id = ObjectId.GenerateNewId().ToString();
+            var now = DateTime.UtcNow;
+            string thisMonth = index.GetIndex(now);
+            string lastMonth = index.GetIndex(now.AddMonths(-1));
+            await index.EnsureIndexAsync(now);
+            await index.EnsureIndexAsync(now.AddMonths(-1));
+            foreach (string name in new[] { thisMonth, lastMonth })
+                await _client.IndexAsync(EmployeeGenerator.Generate(id: id, companyId: "dup"), i => i.Index(name).Id(id).Refresh(Elastic.Clients.Elasticsearch.Refresh.True), TestCancellationToken);
+
+            // Act
+            long patched = await repository.PatchAllAsync(q => q.Company("dup"), new ActionPatch<Employee>(e => e.CompanyName = "Patched"), o => o.ImmediateConsistency());
+
+            // Assert
+            Assert.Equal(2, patched);
+            foreach (string name in new[] { thisMonth, lastMonth })
+            {
+                var stored = await _client.GetAsync<Employee>(new Elastic.Clients.Elasticsearch.GetRequest(name, id), TestCancellationToken);
+                Assert.Equal("Patched", stored.Source?.CompanyName);
+            }
+        }
+        finally
+        {
+            await index.DeleteAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData("script")]
+    [InlineData("partial")]
+    [InlineData("json")]
+    [InlineData("action")]
+    public async Task PatchAllAsync_WhenPatchChangesSortBetweenBatches_PatchesEachDocumentOnce(string patchType)
+    {
+        // Arrange
+        var employees = Enumerable.Range(20, 4).Select(age => EmployeeGenerator.Generate(age: age)).ToList();
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var invoker = new FaultInjectingRequestInvoker(new HttpRequestInvoker());
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { RequestInvoker = invoker };
+        var repository = new NoCacheEmployeeRepository(configuration);
+        invoker.BeforeNthRequest(2, HttpMethod.POST, "_search", async () =>
+        {
+            var response = await _client.Indices.RefreshAsync(_configuration.Employees.Name, cancellationToken: TestCancellationToken);
+            Assert.True(response.IsValidResponse);
+        });
+        invoker.BeforeNthRequest(5, HttpMethod.POST, "_search", () =>
+            Task.FromException(new InvalidOperationException("Patch paging did not terminate after processing the matching documents.")));
+        IPatchOperation patch = patchType switch
+        {
+            "script" => new ScriptPatch("ctx._source.age += 10;"),
+            "partial" => new PartialPatch(new { Age = 30 }),
+            "json" => new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "/age", Value = 30 })),
+            _ => new ActionPatch<Employee>(e => e.Age += 10)
+        };
+        var updatedIds = new List<string>();
+
+        // Act
+        long patched = await repository.PatchAllAsync(q => q.SortAscending(e => e.Age), patch,
+            o => o.PageLimit(2).ImmediateConsistency().UpdateCallback(updatedIds.AddRange));
+
+        // Assert
+        Assert.Equal(employees.Count, patched);
+        Assert.Equal(employees.Select(e => e.Id).Order(), updatedIds.Order());
+        var stored = await repository.GetByIdsAsync(employees.Select(e => e.Id).ToArray(), o => o.Cache(false));
+        Assert.All(stored, e => Assert.Equal(patchType is "script" or "action" ? employees.Single(original => original.Id == e.Id).Age + 10 : 30, e.Age));
     }
 
     [Fact]
@@ -569,6 +991,98 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         finally
         {
             await index.DeleteAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BatchProcessAsync_WhenProcessingStops_ClosesOwnedPointInTime(bool throws)
+    {
+        // Arrange
+        await _employeeRepository.AddAsync(EmployeeGenerator.GenerateEmployees(3), o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+
+        Task<long> ProcessAsync() => repository.BatchProcessAsync(q => q, _ => throws
+            ? Task.FromException<bool>(new InvalidOperationException("processing failed"))
+            : Task.FromResult(false), o => o.PageLimit(1).SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+
+        // Act
+        if (throws)
+            await Assert.ThrowsAsync<InvalidOperationException>(ProcessAsync);
+        else
+            Assert.Equal(0, await ProcessAsync());
+
+        // Assert
+        Assert.Equal(1, invoker.CountRequests(HttpMethod.DELETE, "_pit"));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PartialPatchAsyncIds_WithPipelineOnTimeSeriesIndex_ReadsResolvableDocumentsBeforeRefresh(bool monthly, bool mixedDiscoveryIds)
+    {
+        // Arrange
+        const string pipelineId = "write-failure-realtime-pipeline";
+        IIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
+        await index.DeleteAsync();
+        try
+        {
+            var pipeline = await _client.Ingest.PutPipelineAsync(pipelineId,
+                p => p.Processors(pr => pr.Lowercase(l => l.Field("name"))), TestCancellationToken);
+            Assert.True(pipeline.IsValidResponse, pipeline.DebugInformation);
+            using var repository = new EmployeeWithPipelineRepository(index, pipelineId);
+            var now = DateTime.UtcNow;
+            var earlier = monthly ? now.AddMonths(-1) : now.AddDays(-1);
+            var employees = new[]
+            {
+                EmployeeGenerator.Generate(id: ObjectId.GenerateNewId(now).ToString(), name: "ORIGINAL", age: 37, createdUtc: now),
+                EmployeeGenerator.Generate(id: mixedDiscoveryIds ? "custom-realtime-patch-id" : ObjectId.GenerateNewId(earlier).ToString(),
+                    name: "ORIGINAL", age: 37, createdUtc: earlier)
+            };
+            await index.EnsureIndexAsync(now);
+            await index.EnsureIndexAsync(earlier);
+            var settings = await _client.Indices.PutSettingsAsync(index.Name,
+                s => s.Settings(i => i.RefreshInterval(Elastic.Clients.Elasticsearch.Duration.MinusOne)), TestCancellationToken);
+            Assert.True(settings.IsValidResponse, settings.DebugInformation);
+
+            if (mixedDiscoveryIds)
+            {
+                // The custom id needs search discovery; only that document is refreshed.
+                await repository.AddAsync(employees[1], o => o.ImmediateConsistency());
+                await repository.AddAsync(employees[0], o => o.Consistency(Consistency.Eventual));
+            }
+            else
+            {
+                await repository.AddAsync(employees, o => o.Consistency(Consistency.Eventual));
+            }
+
+            var searchable = await _client.SearchAsync<Employee>(s => s.Indices(index.Name).Size(0), TestCancellationToken);
+            Assert.True(searchable.IsValidResponse, searchable.DebugInformation);
+            Assert.Equal(mixedDiscoveryIds ? 1L : 0L, searchable.Total);
+
+            // Act
+            long patched = await repository.PatchAsync(employees.Select(e => e.Id).ToArray(),
+                new PartialPatch(new { name = "PATCHED" }), o => o.Consistency(Consistency.Eventual).Retry(0));
+
+            // Assert
+            Assert.Equal(2, patched);
+            foreach (var employee in employees)
+            {
+                var stored = await _client.GetAsync<Employee>(
+                    new Elastic.Clients.Elasticsearch.GetRequest(index.GetIndex(employee), employee.Id), TestCancellationToken);
+                Assert.True(stored.Found, stored.DebugInformation);
+                Assert.Equal("patched", stored.Source?.Name);
+                Assert.Equal(37, stored.Source?.Age);
+            }
+        }
+        finally
+        {
+            await index.DeleteAsync();
+            await _client.Ingest.DeletePipelineAsync(pipelineId, cancellationToken: TestCancellationToken);
         }
     }
 
@@ -679,6 +1193,25 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         }
     }
 
+    [Fact]
+    public async Task PatchAllAsync_WhenFirstSnapshotSearchFails_ClosesOwnedPointInTime()
+    {
+        // Arrange
+        await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        var (repository, invoker, configuration) = CreateFaultInjectingRepository();
+        using var _ = configuration;
+        invoker.FailNext(1, 500, HttpMethod.POST, "_search");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q,
+            new ScriptPatch("ctx._source.age += 1;"), o => o.PageLimit(1)));
+
+        // Assert
+        Assert.Contains("injected 500", exception.Message);
+        Assert.Equal(1, invoker.CountRequests(HttpMethod.DELETE, "_pit"));
+        Assert.Equal(0, invoker.CountRequests(HttpMethod.POST, "_bulk"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -701,6 +1234,39 @@ public sealed class WriteFailureTests : ElasticRepositoryTestBase
         Assert.Equal(employees.Select(e => e.Id).Order(), repository.PublishedIds.Order());
         Assert.Equal(clientSide ? employees.Count : 0, repository.PublishedDocuments.Count);
         Assert.Equal(0, _messageBus.MessagesSent);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ClientPatch_WithSourceProjection_PreservesUnreturnedFields(bool byIds, bool includes)
+    {
+        IIndex index = byIds ? _configuration.MonthlyEmployees : _configuration.Employees;
+        using var repository = new EmployeeRepository(index);
+        var employees = EmployeeGenerator.GenerateEmployees(2, age: 37, companyId: "projected-patch");
+        await repository.AddAsync(employees, o => o.ImmediateConsistency());
+        var patch = new ActionPatch<Employee>(employee => employee.CompanyName = "Patched");
+
+        long patched = byIds
+            ? await repository.PatchAsync(employees.Select(e => e.Id).ToArray(), patch, o => includes
+                ? o.Include(e => e.CompanyName).ImmediateConsistency()
+                : o.Exclude(e => e.Age).ImmediateConsistency())
+            : await repository.PatchAllAsync(q => includes ? q.Include(e => e.CompanyName) : q.Exclude(e => e.Age),
+                patch, o => o.ImmediateConsistency());
+
+        Assert.Equal(employees.Count, patched);
+        foreach (var employee in employees)
+        {
+            var stored = await _client.GetAsync<Employee>(
+                new Elastic.Clients.Elasticsearch.GetRequest(index.GetIndex(employee), employee.Id), TestCancellationToken);
+            Assert.True(stored.Found);
+            Assert.Equal("Patched", stored.Source?.CompanyName);
+            Assert.Equal(employee.Age, stored.Source?.Age);
+            Assert.Equal(employee.CompanyId, stored.Source?.CompanyId);
+            Assert.Equal(employee.Name, stored.Source?.Name);
+        }
     }
 
     [Theory]

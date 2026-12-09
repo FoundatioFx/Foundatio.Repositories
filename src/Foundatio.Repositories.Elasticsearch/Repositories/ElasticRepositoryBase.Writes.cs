@@ -116,7 +116,7 @@ public abstract partial class ElasticRepositoryBase<T>
                 var request = new BulkRequest { Refresh = Refresh, Operations = pending.Select(CreateBulkIndexOperation).ToList() };
                 var response = await WriteClient.BulkAsync(request, ct).AnyContext();
                 _logger.LogRequest(response, options.GetQueryLogLevel());
-                results = ClassifiedBulkResult.From(response).ToWriteResults(pending.Count);
+                results = BulkResult.From(response).ToWriteResults(pending.Count);
             }
 
             for (int index = 0; index < pending.Count; index++)
@@ -281,7 +281,7 @@ public abstract partial class ElasticRepositoryBase<T>
             };
             var bulkResponse = await WriteClient.BulkAsync(bulk, ct).AnyContext();
             _logger.LogRequest(bulkResponse, options.GetQueryLogLevel());
-            return ClassifiedBulkResult.From(bulkResponse).ToWriteResults(pending.Count);
+            return BulkResult.From(bulkResponse).ToWriteResults(pending.Count);
         }, null, DisposedCancellationToken).AnyContext();
     }
 

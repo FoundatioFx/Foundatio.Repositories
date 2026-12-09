@@ -1250,6 +1250,27 @@ public sealed class ProjectionCacheTests
         Assert.Equal(0, configuration.Invoker.MultiGets);
     }
 
+    [Theory]
+    [InlineData("Include")]
+    [InlineData("Exclude")]
+    public async Task ClientPatch_WithNativeSourceQueryParameters_PreservesUnpatchedFields(string restriction)
+    {
+        using var configuration = new TestConfiguration();
+        using var repository = new TestRepository(configuration) { NativeSourceProjection = restriction };
+        var patch = new ActionPatch<TestDocument>(document => document.Name = "patched");
+
+        long modified = await repository.PatchAllAsync(new RepositoryQuery<TestDocument>().Id("one"), patch,
+            new CommandOptions().Cache(false).Retry(0));
+
+        Assert.Equal(1, modified);
+        var source = Assert.Single(configuration.Invoker.WrittenSources);
+        Assert.Equal("patched", source.GetProperty("name").GetString());
+        Assert.Equal("full detail", source.GetProperty("detail").GetString());
+        Assert.NotNull(configuration.Invoker.LastSearchPath);
+        Assert.DoesNotContain("_source_includes", configuration.Invoker.LastSearchPath, StringComparison.Ordinal);
+        Assert.DoesNotContain("_source_excludes", configuration.Invoker.LastSearchPath, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task FindOneAsync_WithRepositoryDefaultExclude_StillPopulatesTheDefaultIdCache()
     {

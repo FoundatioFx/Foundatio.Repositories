@@ -16,20 +16,20 @@ public sealed class BulkResultTests
 {
     private static readonly ElasticsearchClient _client = new(new ElasticsearchClientSettings(new InMemoryRequestInvoker()));
 
-    private static async Task<ClassifiedBulkResult> GetBulkResultAsync(string responseJson, int statusCode = 200, string contentType = "application/json")
+    private static async Task<BulkResult> GetBulkResultAsync(string responseJson, int statusCode = 200, string contentType = "application/json")
     {
         if (statusCode is not 200)
         {
             var invoker = new InMemoryRequestInvoker(Encoding.UTF8.GetBytes(responseJson), statusCode, null, contentType, null);
             var client = new ElasticsearchClient(new ElasticsearchClientSettings(invoker));
             var failed = await client.BulkAsync(new BulkRequest { Operations = [new BulkDeleteOperation("1") { Index = "employees" }] });
-            return ClassifiedBulkResult.From(failed);
+            return BulkResult.From(failed);
         }
 
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(responseJson));
         var response = _client.ElasticsearchClientSettings.RequestResponseSerializer.Deserialize<BulkResponse>(stream);
         Assert.NotNull(response);
-        return ClassifiedBulkResult.From(response);
+        return BulkResult.From(response);
     }
 
     [Fact]
