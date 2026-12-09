@@ -109,6 +109,61 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
         });
 
     [Fact]
+    public Task QuiescedDeleteReconciliation_WhenDeleteIsOffsetByInsert_DoesNotTrustEqualCounts()
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange
+            await PutDocumentAsync(work.OldIndex, "keep");
+            await PutDocumentAsync(work.OldIndex, "removed");
+            bool changed = false;
+
+            // Act - replace one source document with another after the first pass, so counts stay equal
+            await Reindexer().ReindexAsync(work, async (progress, _) =>
+            {
+                if (progress is 91 && !changed)
+                {
+                    changed = true;
+                    await SendAsync(HttpMethod.DELETE, $"/{work.OldIndex}/_doc/removed?refresh=true");
+                    await PutDocumentAsync(work.OldIndex, "added");
+                }
+            }, TestCancellationToken);
+
+            // Assert
+            Assert.True(changed);
+            Assert.Equal(["added", "keep"], await IdsAsync(work.NewIndex));
+        });
+
+    [Fact]
+    public Task QuiescedDeleteReconciliation_WithSameIdOnDifferentRoutes_RemovesOnlyTheDeletedRoute()
+        => WithIndexesAsync(async work =>
+        {
+            // Arrange - one id stored twice under routes that resolve to different shards
+            var (deletedRoute, keptRoute) = await GetRoutesOnDifferentShardsAsync(work.OldIndex);
+            await PutDocumentAsync(work.OldIndex, "shared", routing: deletedRoute);
+            await PutDocumentAsync(work.OldIndex, "shared", routing: keptRoute);
+            bool deleted = false;
+
+            // Act
+            await Reindexer().ReindexAsync(work, async (progress, _) =>
+            {
+                if (progress is 91 && !deleted)
+                {
+                    deleted = true;
+                    await SendAsync(HttpMethod.DELETE, $"/{work.OldIndex}/_doc/shared?routing={deletedRoute}&refresh=true");
+                }
+            }, TestCancellationToken);
+
+            // Assert
+            Assert.True(deleted);
+            var removed = await _client.Transport.RequestAsync<StringResponse>(HttpMethod.GET,
+                $"/{work.NewIndex}/_doc/shared?routing={deletedRoute}", PostData.Empty, TestCancellationToken);
+            Assert.Equal(404, removed.ApiCallDetails.HttpStatusCode);
+            var kept = await SendAsync(HttpMethod.GET, $"/{work.NewIndex}/_doc/shared?routing={keptRoute}");
+            Assert.True(kept.GetProperty("found").GetBoolean());
+            Assert.Equal(keptRoute, kept.GetProperty("_routing").GetString());
+        });
+
+    [Fact]
     public Task DefaultCopy_CancellationAfterPromotionFinishesRequiredCatchUp()
         => WithIndexesAsync(async work =>
         {
@@ -588,6 +643,29 @@ public sealed class ReindexRecoveryTests(ITestOutputHelper output) : ElasticRepo
     private Task PutDocumentAsync(string index, string id, bool deleted = false, string? routing = null)
         => SendAsync(HttpMethod.PUT, $"/{index}/_doc/{id}?refresh=true" + (routing is null ? "" : "&routing=" + routing),
             new { id, isDeleted = deleted, updatedUtc = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc) });
+
+    private async Task<(string First, string Second)> GetRoutesOnDifferentShardsAsync(string index)
+    {
+        string? firstRoute = null;
+        int? firstShard = null;
+        for (int i = 0; i < 100; i++)
+        {
+            string route = $"tenant-{i}";
+            var shards = await SendAsync(HttpMethod.GET, $"/{index}/_search_shards?routing={route}");
+            int shard = shards.GetProperty("shards")[0][0].GetProperty("shard").GetInt32();
+            if (firstShard is null)
+            {
+                firstRoute = route;
+                firstShard = shard;
+            }
+            else if (shard != firstShard)
+            {
+                return (firstRoute!, route);
+            }
+        }
+
+        throw new InvalidOperationException($"Could not find routes that resolve to different shards of {index}.");
+    }
 
     private async Task<string[]> IdsAsync(string index)
     {

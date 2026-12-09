@@ -859,7 +859,9 @@ public class ElasticReindexer
             request => request.RequestConfiguration(config => SingleAttemptRequest.Configure(_client, config)), cancellationToken).AnyContext();
         _logger.LogRequest(deleteIndexResponse);
 
-        if (deleteIndexResponse.IsValidResponse)
+        // An unacknowledged delete does not confirm that the source is gone, so it is not reported as deleted.
+        // Cleanup stays advisory either way: the completion record already stands.
+        if (deleteIndexResponse.IsValidResponse && deleteIndexResponse.Acknowledged)
         {
             await progressCallbackAsync(99, $"Deleted index: {workItem.OldIndex}").AnyContext();
             return;

@@ -113,6 +113,62 @@ public sealed class ReindexSafetyTests
         Assert.Contains(pool.Nodes, node => node.Uri == bound.ForceNode);
     }
 
+    [Theory]
+    [InlineData(200, "{\"acknowledged\":true}", "Deleted index: source")]
+    [InlineData(200, "{\"acknowledged\":false}", "Failed to delete old index source")]
+    [InlineData(503, "{}", "Failed to delete old index source")]
+    public async Task SourceCleanup_RequiresAcknowledgementBeforeReportingDeletion(int status, string body, string expected)
+    {
+        // Arrange
+        int requests = 0;
+        var settings = new ElasticsearchClientSettings(ThreeNodePool(), new SequenceRequestInvoker((status, body), (status, body), (status, body)))
+            .DisablePing().MaximumRetries(2).OnRequestCompleted(_ => requests++);
+        var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), new Foundatio.Serializer.SystemTextJsonSerializer());
+        var method = typeof(ElasticReindexer).GetMethod("DeleteOldIndexAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var messages = new List<string?>();
+        Func<int, string?, Task> progress = (_, message) =>
+        {
+            messages.Add(message);
+            return Task.CompletedTask;
+        };
+
+        // Act
+        await (Task)method.Invoke(reindexer, [WorkItem(), progress, TestContext.Current.CancellationToken])!;
+
+        // Assert
+        Assert.StartsWith(expected, Assert.Single(messages), StringComparison.Ordinal);
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
+    public void SingleAttemptRequest_WithNodePredicate_PinsAnEligibleNode()
+    {
+        // Arrange
+        var settings = new ElasticsearchClientSettings(ThreeNodePool(), new SequenceRequestInvoker((200, "{}")))
+            .NodePredicate(node => node.Uri.Port is 9202);
+        var client = new ElasticsearchClient(settings);
+
+        // Act
+        var request = SingleAttemptRequest.Configure(client, new RequestConfigurationDescriptor());
+
+        // Assert
+        var bound = new BoundConfiguration(client.Transport.Configuration, request);
+        Assert.Equal(9202, bound.ForceNode?.Port);
+        Assert.Equal(0, bound.MaxRetries);
+    }
+
+    [Fact]
+    public void SingleAttemptRequest_WithNoEligibleNode_ThrowsBeforeDispatch()
+    {
+        // Arrange
+        var settings = new ElasticsearchClientSettings(ThreeNodePool(), new SequenceRequestInvoker((200, "{}")))
+            .NodePredicate(_ => false);
+        var client = new ElasticsearchClient(settings);
+
+        // Act & Assert
+        Assert.Throws<RepositoryException>(() => SingleAttemptRequest.Configure(client, new RequestConfigurationDescriptor()));
+    }
+
     [Fact]
     public async Task PriorTask_WhenTaskLookupReturns404_KeepsReplayFenced()
     {
@@ -382,4 +438,10 @@ public sealed class ReindexSafetyTests
     }
 
     private static ReindexWorkItem WorkItem() => new() { Alias = "alias", OldIndex = "source", NewIndex = "dest" };
+
+    private static StaticNodePool ThreeNodePool() => new([
+        new Uri("http://node-1.invalid:9201"),
+        new Uri("http://node-2.invalid:9202"),
+        new Uri("http://node-3.invalid:9203")
+    ]);
 }
