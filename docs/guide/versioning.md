@@ -25,19 +25,19 @@ public class Employee : IIdentity, IHaveDates, IVersioned
 
 ## What the Version Is
 
-`Version` is an `ElasticDocumentVersion` serialized as `"primaryTerm:sequenceNumber"`, e.g. `"1:42"`. Both numbers come from Elasticsearch **hit metadata**, not from the document body:
+`Version` is an `ElasticDocumentVersion` serialized as `"primaryTerm:sequenceNumber"`, e.g. `"1:42"`. Both numbers come from Elasticsearch **hit metadata**, never from the document body:
 
 | Field | Meaning |
 | --- | --- |
 | `_seq_no` | Increases with **every operation on the shard**, not per document. Two consecutive writes to the same document can go from `1:42` to `1:57` if other documents on that shard were written in between. |
 | `_primary_term` | Increases each time a new primary takes over the shard (failover). |
 
-Versions are ordered by primary term first, then by sequence number. They're only comparable for the **same document in the same index**. Different shards and different indexes have independent sequences.
+Versions are ordered by primary term first, then by sequence number. They're only comparable for the **same document in the same index**.
 
-Elasticsearch returns these values on GET/mget responses, on write responses, and on search hits **only** when the search asks for them with `seq_no_primary_term=true`. The repository does that automatically for `IVersioned` types.
+An `ElasticDocumentVersion` is **empty** when the primary term is not positive or the sequence number is negative. That covers a missing version, `"0:0"`, and the `-2`/`0` sentinels returned by indexes with sequence numbers disabled. Empty versions are equal to each other, sort first, and are never sent to Elasticsearch as `if_seq_no`/`if_primary_term`. `ToVersionString()` and the implicit `string` conversion both return `null` for an empty version. `ToString()` preserves the raw pair, so `ElasticDocumentVersion.Empty.ToString()` returns `"0:0"`. Reads set `Version` to `null` when there is no version.
 
 ::: tip `_version` is something else
-Elasticsearch also has `_version`, a per-document write counter. Since Elasticsearch 7.0 it can't be used for optimistic concurrency, because it isn't safe across primary failover. The supported mechanism is `if_seq_no` + `if_primary_term` ([Elasticsearch docs](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/optimistic-concurrency-control)). That's what this library uses. External versioning (`version_type=external`) isn't used. It's meant for a system where another store owns the version, it can't be combined with `if_seq_no`, and the Update API doesn't support it.
+Elasticsearch also has `_version`, a per-document write counter. Since Elasticsearch 7.0 it can't be used for optimistic concurrency, because it isn't safe across primary failover. The supported mechanism is `if_seq_no` + `if_primary_term` ([Elasticsearch docs](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/optimistic-concurrency-control)). That's what this library uses. External versioning (`version_type=external`) isn't used: it's meant for a system where another store owns the version, it can't be combined with `if_seq_no`, and the Update API doesn't support it.
 :::
 
 ## Read-Modify-Write Cycle
@@ -131,6 +131,43 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 - **`SaveAsync`/`AddAsync`**: `Retry(n)` has **no effect**.
 
 Normalizing these is tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
+
+### Expected-version patches (`IfVersion`)
+
+```csharp
+var employee = await repository.GetByIdAsync(id);
+// ... show the document to a user, who edits one field ...
+await repository.PatchAsync(id, new PartialPatch(new { Name = "New" }), o => o.IfVersion(employee.Version));
+// Throws VersionConflictDocumentException if anyone changed the document since it was read.
+```
+
+- Every write sends the expected version as `if_seq_no`/`if_primary_term`, including writes re-sent after a transient failure. The document is never re-read to pick up a newer version, so a concurrent change always fails the patch.
+- Script and partial patches send it to the Update API. Elasticsearch rejects it together with `retry_on_conflict`, so there are no server-side conflict retries.
+- JSON and action patches read the document, compare its version with the expected one, and write with the expected version.
+- `IfVersion` works for entities that don't implement `IVersioned` too: the check is enforced by Elasticsearch, not by the entity.
+- `IfVersion` can't be combined with `SkipVersionCheck()` (`ArgumentException`), and isn't supported for script patches with a default pipeline.
+- `IfVersion` is only supported by `PatchAsync(id)`. `PatchAsync(ids)` (with any number of ids, including one) and `PatchAllAsync` throw `ArgumentException`, because one expected version can't apply to several documents. Patch each document by id instead.
+- `AddAsync`, `SaveAsync`, `RemoveAsync` and `RemoveAllAsync` also throw `ArgumentException` when `IfVersion` is set, before anything is written: a save or remove already checks the `Version` of the document you pass in, so a second expected version would be silently ignored.
+
+### Grouped conflict retries
+
+For JSON, action and pipeline partial patches on many documents, a bulk write can return 409 (changed since read) or 429/503 for some items. Conflicting documents are re-read **together** with one multi-get, the patch is re-applied in memory (an action patch that no longer changes the document is not written), and they are re-sent in one bulk request with their fresh versions. Transient failures are re-sent unchanged. This repeats for up to `Retry(n)` rounds with exponential backoff (50 ms doubling, capped at 2 s) and jitter.
+
+The initial read for a multi-ID pipeline `PartialPatch` also uses real-time multi-get when the index and required routing are known. Only unresolved locations use search discovery; a mixed batch preserves real-time visibility for its resolvable IDs. The single-ID overload still requires a resolvable location. Multi-ID JSON/action patches always use search with repository query and soft-delete filters, including on a single index; unmatched or filtered IDs are skipped. `PatchAllAsync` also uses search. See [Patch by IDs](/guide/patch-operations#patch-by-ids).
+
+- `PatchAllAsync` skips documents deleted in the meantime. `PatchAsync(ids)` reports a selected document that disappears during a conflict re-read, after processing successful patches. Single-ID patches and pipeline partial patches by ID also report documents missing from their initial reads.
+- Cache invalidation and notifications follow each completed batch. `UpdateCallback` receives the successful IDs together for multi-ID calls and `PatchAllAsync` batches.
+- Documents still failing after the last round are reported in one exception, **after** the successes are invalidated and notified (see [Failure handling](#failure-handling) for the diagnostics included by each exception type).
+
+`benchmarks/Foundatio.Repositories.Benchmarks` measures this through `PatchAllAsync` on a repository, with every document changed by a concurrent writer right before the first bulk write. The per-id baseline is the previous behavior: write the batch once, then patch each conflicting document again with `PatchAsync(id)`. Short job, Elasticsearch 9.5 on a laptop:
+
+| Conflicting documents | Per-id | Grouped | Allocated (per-id / grouped) |
+| --- | --- | --- | --- |
+| 10 | 49 ms | 80 ms | 501 KB / 233 KB |
+| 100 | 276 ms | 76 ms | 4.2 MB / 1.4 MB |
+| 500 | 2,569 ms | 103 ms | 20.8 MB / 6.3 MB |
+
+For a handful of documents the grouped round is slower, because it waits for the retry backoff before re-reading; from about 30 conflicting documents on, one multi-get and one bulk request per round win by a wide margin.
 
 ## Handling Version Conflicts
 

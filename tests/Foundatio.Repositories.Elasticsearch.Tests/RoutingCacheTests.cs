@@ -22,6 +22,28 @@ public sealed class RoutingCacheTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task PatchAsync_WithRouting_InvalidatesAndNotifiesTheRawDocumentId(bool script)
+    {
+        var stored = new StoredDocument("same", "second", "before", 2, 22);
+        var collision = new StoredDocument("second-same", null, "unrelated value", 3, 33);
+        using var configuration = new TestConfiguration([stored, collision]);
+        using var repository = new TestRepository(configuration);
+        await repository.SeedAsync(stored.Id, [stored.ToHit()]);
+        await repository.SeedAsync(collision.Id, [collision.ToHit()]);
+        IPatchOperation patch = script ? new ScriptPatch("ctx._source.value = 'patched';") : new PartialPatch(new { value = "patched" });
+
+        bool patched = await repository.PatchAsync(new Id(stored.Id, stored.Routing), patch, o => o.Retry(0));
+
+        Assert.True(patched);
+        Assert.False(await repository.CacheContainsAsync(stored.Id));
+        Assert.True(await repository.CacheContainsAsync(collision.Id));
+        Assert.Equal((ChangeType.Saved, stored.Id), Assert.Single(repository.PublishedChanges));
+        Assert.Equal(new Id(stored.Id, stored.Routing), Assert.Single(configuration.Invoker.UpdatedLocations));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task GetByIdAsync_WithRoutedCachedDocuments_ReturnsTheRequestedLocationWithoutReadingElasticsearch(bool customCacheKey)
     {
         var first = new StoredDocument("same", "first", "first value", 1, 11);
