@@ -102,7 +102,7 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | --- | --- | --- | --- |
 | `AddAsync` | `op_type=create` | No (a duplicate id raises `DuplicateDocumentException`) | Bulk only: 429/503 |
 | `SaveAsync` (one document) | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | None. **Known gap:** no 429/503 retry |
-| `SaveAsync` / `AddAsync` (many documents) | bulk with `if_seq_no` per document | **Yes**, unless `SkipVersionCheck()` | 429/503: up to 4 attempts (1s/2s/4s backoff). 409 is never retried |
+| `SaveAsync` / `AddAsync` (many documents) | bulk with `if_seq_no` per document | **Yes**, unless `SkipVersionCheck()` | 429/503: up to 4 attempts (about 1s/2s/4s backoff, jittered). 409 is never retried |
 | `PatchAsync(id)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | Server-side, `Retry(n)` times (default 10) |
 | `PatchAsync(id)` JsonPatch / ActionPatch, or Partial with a default pipeline | GET, apply, index. `if_seq_no` **from that GET** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh GET (versioned only). **Non-versioned entities:** no check, so a change between the GET and the write is silently overwritten | Resilience policy: `Retry(n)` **attempts**, otherwise the policy default |
 | `PatchAsync(id)` ScriptPatch with a default pipeline | update-by-query on the id | No | None. Throws on conflict |

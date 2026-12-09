@@ -16,6 +16,7 @@ using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Queries.Builders;
+using Foundatio.Repositories.Elasticsearch.Utility;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Models;
@@ -794,7 +795,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     break;
 
                 docsToDelete = docsToDelete.Where(d => result.RetryableIds.Contains(d.Id)).ToList();
-                var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
+                var delay = RetryDelay.Get(attempt + 1, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(4));
                 await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
 
                 if (DisposedCancellationToken.IsCancellationRequested)
@@ -2021,7 +2022,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 break;
 
             docsToIndex = docsToIndex.Where(d => result.RetryableIds.Contains(d.Id)).ToList();
-            var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
+            var delay = RetryDelay.Get(attempt + 1, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(4));
             await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
 
             if (DisposedCancellationToken.IsCancellationRequested)

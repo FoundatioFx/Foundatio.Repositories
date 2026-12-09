@@ -394,6 +394,14 @@ ReindexRequestsPerSecond = 500; // default: unlimited
 
 See [Throttling Reindex Load](./index-management.md#throttling-reindex-load) for more on both properties. Reindex task-status polling also backs off automatically (starting at 1 second, doubling up to a 30 second cap, with +/-25% jitter) after this library's fix for this exact scenario, so transient rejections while polling no longer retry in a tight loop or in lockstep with other reindex operations hitting the same cluster-wide condition.
 
+A copy pass that Elasticsearch refuses only for load is also retried automatically. That covers a `_reindex` start request rejected with `429`/`503`, and a finished pass whose document failures all carry `429` or `503`. The pass is rerun up to 3 times, waiting 5 seconds, then 10, then 20 (+/-25% jitter, capped at 60 seconds). Rerunning is safe because each pass recopies the same source range and overwrites what the previous attempt wrote. Each retry logs a warning:
+
+```text
+Reindex employees-v1 -> employees-v2 was throttled by Elasticsearch (...); retrying the pass in 00:00:05 (retry 1 of 3)
+```
+
+Occasional warnings are harmless. If they show up on most reindexes, lower `ReindexBatchSize` or set `ReindexRequestsPerSecond`. When all retries are used up, the reindex throws `ReindexIncompleteException` with a message ending in `Elasticsearch was still throttling after 3 retries`, the alias stays on the old index, and the failures from the last attempt are written to `{destination}-error`. Failures from attempts that were retried are not recorded there, so the error index lists only documents that are actually missing. Any failure that isn't a `429`/`503`, such as a mapping error, fails the pass immediately with no retry.
+
 If you configure a low `ReindexRequestsPerSecond` to work around this, note that the reindex's stall-detection timeout (10 minutes by default) automatically extends to accommodate the resulting longer pause between batches, so throttling to avoid indexing pressure rejections won't itself cause the reindex to be cancelled as falsely "stalled."
 
 ## Reindex Failures

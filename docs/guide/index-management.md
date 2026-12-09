@@ -874,7 +874,7 @@ The per-document failure list and the created/updated/deleted/noop counters that
 
 #### Finding the documents that were left behind
 
-Failed documents are recorded in a searchable error index (`{destination}-error`), keyed by the source document id:
+Failed documents are recorded in a searchable error index (`{destination}-error`), keyed by the source document id. Only the final attempt of a pass is recorded: a pass that Elasticsearch rejected purely for load (`429`/`503`) is retried first (see [Reindex Rejected Due to Indexing Pressure](/guide/troubleshooting#reindex-rejected-due-to-indexing-pressure)). Recording is best effort. If a failure can't be written, for example because the error index is blocked or full, the write error is logged and the reindex still throws `ReindexIncompleteException` for the original copy failure:
 
 ```csharp
 string errorIndex = "employees-v2-error";
