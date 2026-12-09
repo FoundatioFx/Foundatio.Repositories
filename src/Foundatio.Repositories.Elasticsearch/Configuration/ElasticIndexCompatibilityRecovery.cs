@@ -67,6 +67,8 @@ internal sealed class ElasticIndexCompatibilityRecovery
             RecoveryLockDuration,
             acquisitionCancellation.Token).AnyContext();
 
+        await ReindexSafetyState.EnsureNoPendingPromotionAsync(_client, index.Name, cancellationToken).AnyContext();
+
         await using var lease = new ReindexLeaseGuard(reindexLock, index.Configuration.TimeProvider);
         using var guarded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.LostToken);
         return await RecoverUnderLockAsync(index, sourceIndex, () => lease.RenewAsync(), guarded.Token).AnyContext();

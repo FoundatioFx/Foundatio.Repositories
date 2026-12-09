@@ -205,6 +205,9 @@ public partial class IndexCompatibilityTests
 
     private sealed record StubResponse(int StatusCode, string Content, Exception? Exception = null, string? Request = null);
 
+    private static string PromotionIntentRequest(string alias)
+        => $"GET /{ReindexSafetyState.Index}/_doc/{ReindexSafetyState.GetId("promotion", alias)}";
+
     private sealed class SequenceRequestInvoker : IRequestInvoker
     {
         private static readonly Dictionary<string, IEnumerable<string>> _headers = new()
