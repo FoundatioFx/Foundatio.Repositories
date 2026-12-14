@@ -220,6 +220,74 @@ public class MigrationManagerDiscoveryTests : TestWithLoggingBase
         Assert.Throws<ArgumentNullException>(() => manager.AddMigration((IMigration)null!));
     }
 
+    [Fact]
+    public void Migrations_AfterDiscovery_IsReadOnly()
+    {
+        // Arrange
+        var services = new ServiceCollection().AddMigrationsFromAssembly(_testAssembly);
+        var manager = CreateManager(services);
+
+        // Act
+        var migrations = manager.Migrations;
+
+        // Assert
+        Assert.True(migrations.IsReadOnly);
+        Assert.Throws<NotSupportedException>(() => migrations.Add(new FirstTestMigration()));
+        Assert.Throws<NotSupportedException>(() => migrations.Clear());
+    }
+
+    [Fact]
+    public void AddMigration_AfterFirstAccess_ThrowsInvalidOperationException()
+    {
+        // Arrange
+        var services = new ServiceCollection().AddMigrationsFromAssembly(_testAssembly);
+        var manager = CreateManager(services);
+        Assert.Equal(3, manager.Migrations.Count);
+
+        // Act and Assert
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigration<FirstTestMigration>());
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigration(typeof(FirstTestMigration)));
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigration(new FirstTestMigration()));
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigration([typeof(FirstTestMigration)]));
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigrationsFromAssembly(_testAssembly));
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigrationsFromAssembly<FirstTestMigration>());
+        Assert.Throws<InvalidOperationException>(() => manager.AddMigrationsFromLoadedAssemblies());
+        Assert.Equal(3, manager.RawMigrations.Count);
+    }
+
+    [Fact]
+    public void AddMigration_AfterFirstAccessWithExplicitMigrations_ThrowsInvalidOperationException()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddSingleton<FirstTestMigration>();
+        services.AddSingleton<SecondTestMigration>();
+        var manager = CreateManager(services);
+        manager.AddMigration<FirstTestMigration>();
+        Assert.Single(manager.Migrations);
+
+        // Act and Assert
+        var exception = Assert.Throws<InvalidOperationException>(() => manager.AddMigration<SecondTestMigration>());
+        Assert.Contains("frozen", exception.Message);
+    }
+
+    [Fact]
+    public void AddMigration_WhenDiscoveryFailed_DoesNotFreezeTheList()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddSingleton<IMigration, FirstTestMigration>();
+        services.AddSingleton<IMigration, DuplicateVersionTestMigration>();
+        var manager = CreateManager(services);
+        Assert.Throws<ArgumentException>(() => manager.Migrations);
+
+        // Act
+        manager.AddMigration(new FirstTestMigration());
+
+        // Assert
+        Assert.Single(manager.RawMigrations);
+    }
+
     private TestMigrationManager CreateManager(IServiceCollection services, params Assembly[] loadedAssemblies)
     {
         return new TestMigrationManager(services.BuildServiceProvider(), Log, loadedAssemblies);

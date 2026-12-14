@@ -228,9 +228,11 @@ services.AddMigrationsFromAssemblyContaining<AddDepartmentFieldMigration>();
 
 On first use (`GetMigrationStatus` or `RunMigrationsAsync`, after the migration lock is acquired for a run), the manager picks its migrations once:
 
-1. Migrations you added explicitly (`AddMigration`, `AddMigrationsFromAssembly`) win. Add them before first use, for example in the manager's registration factory or in `ElasticMigrationJobBase.Configure`. Explicit adds made later are combined with the discovered migrations, and adding a migration type that was already added is ignored.
+1. Migrations you added explicitly (`AddMigration`, `AddMigrationsFromAssembly`) win. Add them before first use, for example in the manager's registration factory or in `ElasticMigrationJobBase.Configure`. Adding a migration type that was already added is ignored.
 2. Otherwise, the `IMigration` services registered in dependency injection are used.
 3. If none are registered, the manager falls back to scanning every loaded assembly and logs a warning. **This fallback is deprecated.** It is slow, it requires each migration to be registered in dependency injection, and it is not trim or Native AOT safe. If you register your migrations only by their concrete type, register them as `IMigration` (or use the extension above) so they are found without the fallback.
+
+After first use the list is frozen: `Migrations` is read-only, and calling any `AddMigration*` or `AddMigrationsFrom*` method throws an `InvalidOperationException`. Do not guard with `if (manager.Migrations.Count == 0) manager.AddMigrationsFromLoadedAssemblies();`, because reading `Migrations` already discovers and freezes the list; register your migrations with the extension above instead.
 
 Calling `GetMigrationStatus` on a database that has never run migrations records the highest migration version as completed, because a new database does not need earlier migrations.
 

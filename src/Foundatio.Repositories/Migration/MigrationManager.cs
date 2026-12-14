@@ -30,11 +30,11 @@ public class MigrationManager
     protected readonly ILoggerFactory _loggerFactory;
     protected readonly ILogger _logger;
     protected readonly List<IMigration> _migrations = new();
-    private readonly Lazy<bool> _discovery;
+    private readonly Lazy<ICollection<IMigration>> _frozenMigrations;
 
     public MigrationManager(IServiceProvider serviceProvider, IMigrationStateRepository migrationStatusRepository, ILockProvider lockProvider, ILoggerFactory loggerFactory)
     {
-        _discovery = new Lazy<bool>(DiscoverMigrations);
+        _frozenMigrations = new Lazy<ICollection<IMigration>>(DiscoverMigrations);
         _serviceProvider = serviceProvider;
         _timeProvider = serviceProvider.GetService<TimeProvider>() ?? TimeProvider.System;
         _migrationStatusRepository = migrationStatusRepository;
@@ -58,6 +58,7 @@ public class MigrationManager
     /// </remarks>
     public void AddMigrationsFromLoadedAssemblies()
     {
+        ThrowIfFrozen();
         AddMigration(GetMigrationTypes(GetLoadedAssemblies()));
     }
 
@@ -68,6 +69,7 @@ public class MigrationManager
     public void AddMigrationsFromAssembly(Assembly assembly)
     {
         ArgumentNullException.ThrowIfNull(assembly);
+        ThrowIfFrozen();
 
         AddMigration(GetMigrationTypes([assembly]));
     }
@@ -95,6 +97,7 @@ public class MigrationManager
     public void AddMigration(Type migrationType)
     {
         ArgumentNullException.ThrowIfNull(migrationType);
+        ThrowIfFrozen();
 
         TryAddMigration(_migrations, ResolveMigration(migrationType), nameof(migrationType));
     }
@@ -106,27 +109,31 @@ public class MigrationManager
     public void AddMigration(IMigration migration)
     {
         ArgumentNullException.ThrowIfNull(migration);
+        ThrowIfFrozen();
 
         TryAddMigration(_migrations, migration, nameof(migration));
     }
 
     public void AddMigration(IEnumerable<Type> migrationTypes)
     {
+        ArgumentNullException.ThrowIfNull(migrationTypes);
+        ThrowIfFrozen();
+
         foreach (var migrationType in migrationTypes)
             AddMigration(migrationType);
     }
 
     /// <summary>
-    /// The migrations that have been added so far. Migrations registered in dependency injection as
-    /// <see cref="IMigration"/> (see <c>services.AddMigrationsFromAssembly(...)</c>) are added automatically the first
-    /// time <see cref="GetMigrationStatus"/> or <see cref="RunMigrationsAsync"/> is used, unless migrations were
-    /// added explicitly before then.
+    /// The migrations that will be run, as a read-only collection. The first access freezes the list: if no
+    /// migrations were added explicitly, the migrations registered in dependency injection as <see cref="IMigration"/>
+    /// are used (see <c>services.AddMigrationsFromAssembly(...)</c>), and adding migrations afterwards throws an
+    /// <see cref="InvalidOperationException"/>. Add explicit migrations before first access.
     /// </summary>
-    public ICollection<IMigration> Migrations => _migrations;
+    public ICollection<IMigration> Migrations => _frozenMigrations.Value;
 
     /// <summary>
-    /// Runs pending migrations while the migration lock is held. A failed renewal stops the run. Migrations are
-    /// discovered on first use, after the lock is acquired, see <see cref="Migrations"/>.
+    /// Runs pending migrations while the migration lock is held. A failed renewal stops the run. The migration list
+    /// is frozen on first use, after the lock is acquired, see <see cref="Migrations"/>.
     /// </summary>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
@@ -288,8 +295,8 @@ public class MigrationManager
     }
 
     /// <summary>
-    /// Gets the pending migrations and current version. Migrations registered in dependency injection are discovered
-    /// on first use, see <see cref="Migrations"/>. If migrations have never run before, the highest migration version is recorded as completed.
+    /// Gets the pending migrations and current version. The migration list is frozen on first use, see
+    /// <see cref="Migrations"/>. If migrations have never run before, the highest migration version is recorded as completed.
     /// </summary>
     public async Task<MigrationStatus> GetMigrationStatus()
     {
@@ -362,15 +369,21 @@ public class MigrationManager
 
     internal void EnsureMigrationsDiscovered()
     {
-        _ = _discovery.Value;
+        _ = _frozenMigrations.Value;
     }
 
-    private bool DiscoverMigrations()
+    private void ThrowIfFrozen()
+    {
+        if (_frozenMigrations.IsValueCreated)
+            throw new InvalidOperationException("Can't add migrations after the list has been frozen.");
+    }
+
+    private ICollection<IMigration> DiscoverMigrations()
     {
         LogAssemblyLoadFailures();
 
         if (_migrations.Count is not 0)
-            return true;
+            return _migrations.AsReadOnly();
 
         var discovered = new List<IMigration>();
         foreach (var migration in _serviceProvider.GetServices<IMigration>())
@@ -387,7 +400,7 @@ public class MigrationManager
             _logger.LogWarning("No migrations were found. Migrations must be public, non-abstract classes that implement {MigrationInterface} and are registered in dependency injection", nameof(IMigration));
 
         _migrations.AddRange(discovered);
-        return true;
+        return _migrations.AsReadOnly();
     }
 
     internal virtual IEnumerable<Assembly> GetLoadedAssemblies()
