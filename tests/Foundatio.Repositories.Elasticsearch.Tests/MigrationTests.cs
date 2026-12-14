@@ -9,6 +9,7 @@ using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -142,6 +143,18 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         var migrationState = migrations.Documents.First(d => d.Id == "3");
         Assert.NotEqual(DateTime.MinValue, migrationState.CompletedUtc);
         Assert.Null(migrationState.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task WillThrowWhenMigrationJobConfiguresManagerAfterItWasUsed()
+    {
+        _migrationManager.AddMigration<Version1Migration>();
+        await _migrationManager.GetMigrationStatus();
+
+        var job = new ConfiguringMigrationJob(_migrationManager, _configuration, Log);
+
+        var exception = Assert.Throws<InvalidOperationException>(() => job.MigrationManager);
+        Assert.Contains("frozen", exception.Message);
     }
 
     [Fact]
@@ -341,7 +354,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
             if (migrationFails)
                 throw new ApplicationException("Original worker failed");
         });
-        _migrationManager.Migrations.Add(migration);
+        _migrationManager.AddMigration(migration);
         _migrationManager.AddMigration<Version3Migration>();
 
         // Act
@@ -372,7 +385,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         if (when is not LeaseLoss.DuringInitialization)
             await AddCompletedVersion1MigrationAsync();
         var migration = new CallbackMigration(MigrationType.Versioned, 2, _ => Task.CompletedTask);
-        _migrationManager.Migrations.Add(migration);
+        _migrationManager.AddMigration(migration);
         _migrationManager.AddMigration<Version3Migration>();
         Task LoseLeaseAsync(object sender, EventArgs args) => _lockProvider.ReleaseAsync("migration-manager");
         using var subscription = when switch
@@ -412,7 +425,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
             else
                 await context.Lock.RenewAsync();
         });
-        manager.Migrations.Add(migration);
+        manager.AddMigration(migration);
         manager.AddMigration<Version3Migration>();
 
         // Act
@@ -442,7 +455,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
                 context.CancellationToken.ThrowIfCancellationRequested();
             return Task.CompletedTask;
         });
-        _migrationManager.Migrations.Add(migration);
+        _migrationManager.AddMigration(migration);
         if (revision.HasValue)
             await AddCompletedVersion1MigrationAsync(migration);
 
@@ -466,7 +479,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         // Arrange
         await AddCompletedVersion1MigrationAsync();
         MigrationState? rewritten = null;
-        _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, async _ =>
+        _migrationManager.AddMigration(new CallbackMigration(MigrationType.Versioned, 2, async _ =>
         {
             var first = Assert.IsType<MigrationState>(await _migrationStateRepository.GetByIdAsync("2"));
             var second = Assert.IsType<MigrationState>(await _migrationStateRepository.GetByIdAsync("2"));
@@ -624,6 +637,19 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
             ReindexRequested = true;
             return base.ReindexAsync(progressCallbackAsync);
         }
+    }
+}
+
+public class ConfiguringMigrationJob : ElasticMigrationJobBase
+{
+    public ConfiguringMigrationJob(MigrationManager migrationManager, IElasticConfiguration configuration, ILoggerFactory loggerFactory)
+        : base(migrationManager, configuration, loggerFactory)
+    {
+    }
+
+    protected override void Configure(MigrationManager manager)
+    {
+        manager.AddMigration<Version2Migration>();
     }
 }
 
