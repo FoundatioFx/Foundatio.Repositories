@@ -176,7 +176,7 @@ var manager = new MigrationManager(
     lockProvider,
     loggerFactory);
 
-// Register migrations from assembly
+// Add the migrations in the assembly (each must be registered in dependency injection)
 manager.AddMigrationsFromAssembly<AddDepartmentFieldMigration>();
 
 // Run all pending migrations
@@ -203,16 +203,45 @@ On a fresh store, the manager records the highest configured numbered migration 
 
 ### Dependency Injection Setup
 
+Register your migrations with one call. `AddMigrationsFromAssemblyContaining<T>()` (or `AddMigrationsFromAssembly(assembly)`) registers every public, non-abstract `IMigration` in that assembly as a singleton and also registers `MigrationManager`. These extensions are in the `Foundatio.Repositories.Extensions` namespace.
+
 ```csharp
+using Foundatio.Repositories.Extensions;
+
 // Register migration services
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
 services.AddSingleton<ILockProvider>(new InMemoryLockProvider());
 
-// Register migrations
+// Register all migrations in the assembly and the migration manager
+services.AddMigrationsFromAssemblyContaining<AddDepartmentFieldMigration>();
+```
+
+`MigrationManager` uses the migrations registered in dependency injection, so there is no need to add them to the manager yourself.
+
+- Calling the extension more than once is safe. Each migration is registered once, and calls for different assemblies are combined.
+- Only the assembly you pass is scanned, and migration classes must be public. If no migrations are found, nothing is registered and `MigrationManager` logs a warning when it is first used.
+- If an assembly has types that fail to load (for example, a missing optional dependency), the types that did load are still registered and `MigrationManager` logs a warning for that assembly. Add a test that asserts the migrations you expect are present in `IEnumerable<IMigration>` so a broken assembly fails the build.
+- Two migrations with the same version are reported as an `ArgumentException` the first time `GetMigrationStatus` or `RunMigrationsAsync` is used.
+- Migrations should be stateless. Each migration is registered both as `IMigration` and as its own type.
+
+#### How `MigrationManager` finds migrations
+
+On first use (`GetMigrationStatus` or `RunMigrationsAsync`, after the migration lock is acquired for a run), the manager picks its migrations once:
+
+1. Migrations you added explicitly (`AddMigration`, `AddMigrationsFromAssembly`) win. Add them before first use, for example in the manager's registration factory or in `ElasticMigrationJobBase.Configure`. Explicit adds made later are combined with the discovered migrations, and adding a migration type that was already added is ignored.
+2. Otherwise, the `IMigration` services registered in dependency injection are used.
+3. If none are registered, the manager falls back to scanning every loaded assembly and logs a warning. **This fallback is deprecated.** It is slow, it requires each migration to be registered in dependency injection, and it is not trim or Native AOT safe. If you register your migrations only by their concrete type, register them as `IMigration` (or use the extension above) so they are found without the fallback.
+
+Calling `GetMigrationStatus` on a database that has never run migrations records the highest migration version as completed, because a new database does not need earlier migrations.
+
+#### Manual registration
+
+If you need full control, register the manager yourself and add migrations explicitly:
+
+```csharp
 services.AddTransient<AddDepartmentFieldMigration>();
 services.AddTransient<BackfillDataMigration>();
 
-// Register migration manager
 services.AddSingleton<MigrationManager>(sp =>
 {
     var manager = new MigrationManager(
@@ -220,8 +249,9 @@ services.AddSingleton<MigrationManager>(sp =>
         sp.GetRequiredService<IMigrationStateRepository>(),
         sp.GetRequiredService<ILockProvider>(),
         sp.GetRequiredService<ILoggerFactory>());
-    
-    manager.AddMigrationsFromAssembly<AddDepartmentFieldMigration>();
+
+    manager.AddMigration<AddDepartmentFieldMigration>();
+    manager.AddMigration<BackfillDataMigration>();
     return manager;
 });
 ```
