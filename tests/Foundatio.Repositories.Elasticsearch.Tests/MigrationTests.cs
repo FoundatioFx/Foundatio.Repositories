@@ -110,6 +110,41 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task CanRunMigrationsRegisteredInDependencyInjection()
+    {
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IMigration, Version3Migration>();
+        services.AddSingleton<Version3Migration>();
+        var serviceProvider = services.BuildServiceProvider();
+        var migrationManager = new MigrationManager(serviceProvider, _migrationStateRepository, _lockProvider, Log);
+
+        var migrationStatus = await migrationManager.GetMigrationStatus();
+        Assert.Single(migrationStatus.PendingMigrations);
+        Assert.True(migrationStatus.NeedsMigration);
+        Assert.Equal(1, migrationStatus.CurrentVersion);
+
+        var result = await migrationManager.RunMigrationsAsync(TestCancellationToken);
+        Assert.Equal(MigrationResult.Success, result);
+
+        await _client.Indices.RefreshAsync(cancellationToken: TestCancellationToken);
+
+        var migrations = await _migrationStateRepository.GetAllAsync();
+        Assert.Equal(2, migrations.Documents.Count);
+        var migrationState = migrations.Documents.First(d => d.Id == "3");
+        Assert.NotEqual(DateTime.MinValue, migrationState.CompletedUtc);
+        Assert.Null(migrationState.ErrorMessage);
+    }
+
+    [Fact]
     public async Task ConcurrentInitializationReadsTheWinningMigrationRecord()
     {
         // Arrange

@@ -30,9 +30,11 @@ public class MigrationManager
     protected readonly ILoggerFactory _loggerFactory;
     protected readonly ILogger _logger;
     protected readonly List<IMigration> _migrations = new();
+    private readonly Lazy<bool> _discovery;
 
     public MigrationManager(IServiceProvider serviceProvider, IMigrationStateRepository migrationStatusRepository, ILockProvider lockProvider, ILoggerFactory loggerFactory)
     {
+        _discovery = new Lazy<bool>(DiscoverMigrations);
         _serviceProvider = serviceProvider;
         _timeProvider = serviceProvider.GetService<TimeProvider>() ?? TimeProvider.System;
         _migrationStatusRepository = migrationStatusRepository;
@@ -44,45 +46,68 @@ public class MigrationManager
         _resiliencePolicy = _resiliencePolicyProvider.GetPolicy<MigrationManager>(fallback => fallback.WithMaxAttempts(3).WithDelay(TimeSpan.Zero), _logger, _timeProvider);
     }
 
+    /// <summary>
+    /// Adds every public <see cref="IMigration"/> found in any loaded assembly. Each migration must be registered in
+    /// dependency injection.
+    /// </summary>
+    /// <remarks>
+    /// This scans and reflects over every loaded assembly, which is slow and is not trim or Native AOT safe.
+    /// It is used implicitly only as a deprecated fallback when no migrations were registered. Prefer
+    /// <c>services.AddMigrationsFromAssembly(...)</c>, <see cref="AddMigrationsFromAssembly(Assembly)"/> or
+    /// <see cref="AddMigration{T}"/> instead.
+    /// </remarks>
     public void AddMigrationsFromLoadedAssemblies()
     {
-        var migrationTypes = GetDerivedTypes<IMigration>(AppDomain.CurrentDomain.GetAssemblies());
-        AddMigration(migrationTypes);
+        AddMigration(GetMigrationTypes(GetLoadedAssemblies()));
     }
 
+    /// <summary>
+    /// Adds every public <see cref="IMigration"/> found in the assembly. Each migration must be registered in
+    /// dependency injection.
+    /// </summary>
     public void AddMigrationsFromAssembly(Assembly assembly)
     {
-        var migrationTypes = GetDerivedTypes<IMigration>(new[] { assembly });
-        AddMigration(migrationTypes);
+        ArgumentNullException.ThrowIfNull(assembly);
+
+        AddMigration(GetMigrationTypes([assembly]));
     }
 
+    /// <summary>
+    /// Adds every public <see cref="IMigration"/> found in the assembly that contains <typeparamref name="T"/>.
+    /// </summary>
     public void AddMigrationsFromAssembly<T>() where T : IMigration
     {
         AddMigrationsFromAssembly(typeof(T).Assembly);
     }
 
+    /// <summary>
+    /// Adds a migration that is registered in dependency injection.
+    /// </summary>
     public void AddMigration<T>() where T : IMigration
     {
         AddMigration(typeof(T));
     }
 
+    /// <summary>
+    /// Adds a migration that is registered in dependency injection. Adding a migration type that was already added is ignored.
+    /// </summary>
+    /// <exception cref="ArgumentException">The type is not registered in dependency injection, is not an <see cref="IMigration"/>, or has the same version as another migration.</exception>
     public void AddMigration(Type migrationType)
     {
-        if (migrationType == null)
-            throw new ArgumentNullException(nameof(migrationType));
+        ArgumentNullException.ThrowIfNull(migrationType);
 
-        object? migrationInstance = _serviceProvider.GetService(migrationType);
-        if (migrationInstance == null)
-            throw new ArgumentException($"Unable to get instance of type '{migrationType.Name}'. Please ensure it's registered in Dependency Injection.", nameof(migrationType));
+        TryAddMigration(_migrations, ResolveMigration(migrationType), nameof(migrationType));
+    }
 
-        if (migrationInstance is not IMigration migration)
-            throw new ArgumentException($"Type '{migrationType.Name}' must implement interface '{nameof(IMigration)}'.", nameof(migrationType));
+    /// <summary>
+    /// Adds a migration instance. Adding a migration of a type that was already added is ignored.
+    /// </summary>
+    /// <exception cref="ArgumentException">The migration has the same version as another migration.</exception>
+    public void AddMigration(IMigration migration)
+    {
+        ArgumentNullException.ThrowIfNull(migration);
 
-        var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
-        if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
-            throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
-
-        _migrations.Add(migration);
+        TryAddMigration(_migrations, migration, nameof(migration));
     }
 
     public void AddMigration(IEnumerable<Type> migrationTypes)
@@ -91,9 +116,18 @@ public class MigrationManager
             AddMigration(migrationType);
     }
 
+    /// <summary>
+    /// The migrations that have been added so far. Migrations registered in dependency injection as
+    /// <see cref="IMigration"/> (see <c>services.AddMigrationsFromAssembly(...)</c>) are added automatically the first
+    /// time <see cref="GetMigrationStatus"/> or <see cref="RunMigrationsAsync"/> is used, unless migrations were
+    /// added explicitly before then.
+    /// </summary>
     public ICollection<IMigration> Migrations => _migrations;
 
-    /// <summary>Runs pending migrations while the migration lock is held. A failed renewal stops the run.</summary>
+    /// <summary>
+    /// Runs pending migrations while the migration lock is held. A failed renewal stops the run. Migrations are
+    /// discovered on first use, after the lock is acquired, see <see cref="Migrations"/>.
+    /// </summary>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
         if (cancellationToken.IsCancellationRequested)
@@ -106,9 +140,6 @@ public class MigrationManager
         var migrationLock = new MigrationLock(handle);
         try
         {
-            if (Migrations.Count is 0)
-                AddMigrationsFromLoadedAssemblies();
-
             var options = _migrationStatusRepository.CreateRunOptions();
             var migrationStatus = await GetMigrationStatusAsync(migrationLock, options, cancellationToken).AnyContext();
             foreach (var migrationInfo in migrationStatus.PendingMigrations)
@@ -256,6 +287,10 @@ public class MigrationManager
         return info.State is null ? _migrationStatusRepository.AddAsync(state, options) : _migrationStatusRepository.SaveAsync(state, options);
     }
 
+    /// <summary>
+    /// Gets the pending migrations and current version. Migrations registered in dependency injection are discovered
+    /// on first use, see <see cref="Migrations"/>. If migrations have never run before, the highest migration version is recorded as completed.
+    /// </summary>
     public async Task<MigrationStatus> GetMigrationStatus()
     {
         try
@@ -271,7 +306,8 @@ public class MigrationManager
 
     private async Task<MigrationStatus> GetMigrationStatusAsync(MigrationLock? migrationLock, ICommandOptions? options, CancellationToken cancellationToken)
     {
-        var migrations = Migrations.OrderBy(m => m.Version).ToList();
+        EnsureMigrationsDiscovered();
+        var migrations = _migrations.OrderBy(m => m.Version).ToList();
         string[] migrationIds = migrations.Select(m => m.GetId()!).ToArray();
 
         // get by id to ensure latest document versions
@@ -324,26 +360,88 @@ public class MigrationManager
         return new MigrationStatus(pendingMigrations, currentVersion);
     }
 
-    private IEnumerable<Type> GetDerivedTypes<TAction>(IList<Assembly>? assemblies = null)
+    internal void EnsureMigrationsDiscovered()
     {
-        if (assemblies == null || assemblies.Count == 0)
-            assemblies = AppDomain.CurrentDomain.GetAssemblies();
+        _ = _discovery.Value;
+    }
 
-        var types = new List<Type>();
-        foreach (var assembly in assemblies)
+    private bool DiscoverMigrations()
+    {
+        LogAssemblyLoadFailures();
+
+        if (_migrations.Count is not 0)
+            return true;
+
+        var discovered = new List<IMigration>();
+        foreach (var migration in _serviceProvider.GetServices<IMigration>())
+            TryAddMigration(discovered, migration, nameof(migration));
+
+        if (discovered.Count is 0)
         {
-            try
-            {
-                types.AddRange(from type in assembly.GetTypes() where type.IsClass && !type.IsNotPublic && !type.IsAbstract && typeof(TAction).IsAssignableFrom(type) select type);
-            }
-            catch (ReflectionTypeLoadException ex)
-            {
-                string loaderMessages = String.Join(", ", (ex.LoaderExceptions ?? []).OfType<Exception>().Select(le => le.Message));
-                _logger.LogInformation(ex, "Unable to search types from assembly {Assembly} for plugins of type {PluginType} (loader errors: {LoaderMessages}): {Message}", assembly.FullName, typeof(TAction).Name, loaderMessages, ex.Message);
-            }
+            _logger.LogWarning("No migrations are registered in dependency injection, scanning all loaded assemblies for migrations. Call services.AddMigrationsFromAssembly(...) to register migrations explicitly");
+            foreach (var migrationType in GetMigrationTypes(GetLoadedAssemblies()))
+                TryAddMigration(discovered, ResolveMigration(migrationType), nameof(migrationType));
         }
 
-        return types;
+        if (discovered.Count is 0)
+            _logger.LogWarning("No migrations were found. Migrations must be public, non-abstract classes that implement {MigrationInterface} and are registered in dependency injection", nameof(IMigration));
+
+        _migrations.AddRange(discovered);
+        return true;
+    }
+
+    internal virtual IEnumerable<Assembly> GetLoadedAssemblies()
+    {
+        return AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic);
+    }
+
+    private void LogAssemblyLoadFailures()
+    {
+        foreach (var failure in _serviceProvider.GetServices<MigrationAssemblyLoadFailure>())
+            _logger.LogWarning("Unable to load all types from assembly {Assembly}, migrations in types that failed to load will not run: {LoaderMessages}", failure.AssemblyName, failure.LoaderMessages);
+    }
+
+    private IMigration ResolveMigration(Type migrationType)
+    {
+        object? migrationInstance = _serviceProvider.GetService(migrationType);
+        if (migrationInstance is null)
+            throw new ArgumentException($"Unable to get instance of type '{migrationType.Name}'. Please ensure it's registered in Dependency Injection.", nameof(migrationType));
+
+        if (migrationInstance is not IMigration migration)
+            throw new ArgumentException($"Type '{migrationType.Name}' must implement interface '{nameof(IMigration)}'.", nameof(migrationType));
+
+        return migration;
+    }
+
+    private void TryAddMigration(List<IMigration> migrations, IMigration migration, string parameterName)
+    {
+        var migrationType = migration.GetType();
+        if (migrations.Any(m => m.GetType() == migrationType))
+        {
+            _logger.LogDebug("Migration {MigrationType} was already added, ignoring", migrationType.Name);
+            return;
+        }
+
+        var versionedMigrations = migrations.Where(m => m.MigrationType is not MigrationType.Repeatable && m.Version.HasValue);
+        if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
+            throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", parameterName);
+
+        migrations.Add(migration);
+    }
+
+    private IEnumerable<Type> GetMigrationTypes(IEnumerable<Assembly> assemblies)
+    {
+        var migrationTypes = new List<Type>();
+        foreach (var assembly in assemblies)
+        {
+            var scanResult = MigrationTypeScanner.Scan(assembly);
+            if (scanResult.LoaderMessages is not null)
+                _logger.LogDebug("Unable to load all types from assembly {Assembly} while searching for migrations: {LoaderMessages}", assembly.FullName, scanResult.LoaderMessages);
+
+            migrationTypes.AddRange(scanResult.Types);
+        }
+
+        return migrationTypes;
     }
 }
 
