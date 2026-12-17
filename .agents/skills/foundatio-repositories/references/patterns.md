@@ -184,6 +184,8 @@ Four patch types are available. All automatically set `UpdatedUtc` on models imp
 | `ActionPatch` | Client-side fetch-mutate-reindex | Complex logic, full document-based cache invalidation |
 | `JsonPatch` | Client-side RFC 6902 JSON Patch | Standard patch operations |
 
+Only `ActionPatch` runs `ValidateAndThrowAsync` (after the lambda, for modified documents only; `SkipValidation()` bypasses it). The other three patch types write without validation. See `docs/guide/validation.md`.
+
 ```csharp
 // PartialPatch -- update fields by value
 await repository.PatchAllAsync(

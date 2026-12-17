@@ -97,9 +97,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await OnDocumentsAddingAsync(docs, options).AnyContext();
 
-        if (options.ShouldValidate())
-            foreach (var doc in docs)
-                await ValidateAndThrowAsync(doc).AnyContext();
+        await ValidateDocumentsAsync(docs, options).AnyContext();
 
         var result = await IndexDocumentsAsync(docs, true, options).AnyContext();
 
@@ -115,7 +113,27 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             ThrowForBulkErrors(result, isCreateOperation: true);
     }
 
+    /// <summary>
+    /// Validates a document before it is persisted. Override to throw <see cref="DocumentValidationException"/>
+    /// for invalid documents. The default implementation accepts every document.
+    /// </summary>
+    /// <remarks>
+    /// Called by <c>AddAsync</c>, <c>SaveAsync</c>, and by <c>PatchAsync</c> / <c>PatchAllAsync</c> with an
+    /// <see cref="ActionPatch{T}"/> (once per document that the patch actually modified, after the actions
+    /// have been applied). It is not called for <see cref="ScriptPatch"/>, <see cref="PartialPatch"/> or
+    /// <see cref="JsonPatch"/> operations, or for removals. All callers honor
+    /// <c>SkipValidation()</c> / <c>Validation(false)</c>.
+    /// </remarks>
     protected virtual Task ValidateAndThrowAsync(T document) { return Task.CompletedTask; }
+
+    private async Task ValidateDocumentsAsync(IEnumerable<T> documents, ICommandOptions options)
+    {
+        if (!options.ShouldValidate())
+            return;
+
+        foreach (var document in documents)
+            await ValidateAndThrowAsync(document).AnyContext();
+    }
 
     public Task<T> SaveAsync(T document, CommandOptionsDescriptor<T>? options)
     {
@@ -154,9 +172,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var originalDocuments = await GetOriginalDocumentsAsync(ids, options).AnyContext();
         await OnDocumentsSavingAsync(docs, originalDocuments, options).AnyContext();
 
-        if (options.ShouldValidate())
-            foreach (var doc in docs)
-                await ValidateAndThrowAsync(doc).AnyContext();
+        await ValidateDocumentsAsync(docs, options).AnyContext();
 
         var result = await IndexDocumentsAsync(docs, false, options).AnyContext();
 
@@ -516,6 +532,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                 if (HasDateTracking)
                     SetDocumentDates(source, ElasticIndex.Configuration.TimeProvider);
+
+                await ValidateDocumentsAsync([source], options).AnyContext();
 
                 modifiedDocument = source;
                 await IndexDocumentsAsync([source], false, options).AnyContext();
@@ -991,6 +1009,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                 if (modifiedHits.Count is 0)
                     return true;
+
+                await ValidateDocumentsAsync(modifiedHits.Select(h => h.Document!), options).AnyContext();
 
                 var bulkResult = await _client.BulkAsync(b =>
                 {

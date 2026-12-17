@@ -53,6 +53,11 @@ public class PartialPatch : IPatchOperation
 /// always modify the document.
 /// <para><b>Cache invalidation:</b> Uses document-based invalidation. The modified <typeparamref name="T"/>
 /// is passed to <c>InvalidateCacheAsync</c>, so custom cache key overrides work correctly.</para>
+/// <para><b>Validation:</b> Each modified document is passed to the repository's <c>ValidateAndThrowAsync</c>
+/// after the actions run and before it is written, unless validation is disabled with <c>SkipValidation()</c>.
+/// A <c>DocumentValidationException</c> aborts the write (for <c>PatchAllAsync</c>, the current batch) and is not
+/// retried. Documents for which every action returned <c>false</c> are not validated. The other patch types
+/// (<see cref="ScriptPatch"/>, <see cref="PartialPatch"/>, <see cref="JsonPatch"/>) are not validated.</para>
 /// </remarks>
 public class ActionPatch<T> : IPatchOperation where T : class
 {

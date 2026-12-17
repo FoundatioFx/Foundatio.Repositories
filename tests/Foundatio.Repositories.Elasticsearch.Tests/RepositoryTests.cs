@@ -2564,6 +2564,181 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAsync_ActionPatchProducesInvalidDocument_ThrowsAndDoesNotPersist()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentValidationException>(() => _employeeRepository.PatchAsync(
+            employee.Id,
+            new ActionPatch<Employee>(e => e.Name = EmployeeRepository.InvalidName)));
+
+        Assert.Equal(validationCount + 1, _employeeRepository.ValidationCount);
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.NotNull(stored);
+        Assert.Equal(EmployeeGenerator.Default.Name, stored.Name);
+    }
+
+    [Fact]
+    public async Task PatchAsync_ActionPatchProducesInvalidDocumentWithSkipValidation_Persists()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act
+        bool modified = await _employeeRepository.PatchAsync(
+            employee.Id,
+            new ActionPatch<Employee>(e => e.Name = EmployeeRepository.InvalidName),
+            o => o.SkipValidation());
+
+        // Assert
+        Assert.True(modified);
+        Assert.Equal(validationCount, _employeeRepository.ValidationCount);
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.NotNull(stored);
+        Assert.Equal(EmployeeRepository.InvalidName, stored.Name);
+    }
+
+    [Fact]
+    public async Task PatchAsync_ActionPatchNoop_DoesNotValidate()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act
+        bool modified = await _employeeRepository.PatchAsync(employee.Id, new ActionPatch<Employee>(e => false));
+
+        // Assert
+        Assert.False(modified);
+        Assert.Equal(validationCount, _employeeRepository.ValidationCount);
+    }
+
+    [Fact]
+    public async Task PatchAsync_MultipleIdsWithActionPatchProducingInvalidDocument_ThrowsAndDoesNotPersist()
+    {
+        // Arrange
+        var employeeAlice = EmployeeGenerator.Generate(name: "Alice", age: 25);
+        var employeeBob = EmployeeGenerator.Generate(name: "Bob", age: 30);
+        await _employeeRepository.AddAsync(new List<Employee> { employeeAlice, employeeBob }, o => o.ImmediateConsistency());
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentValidationException>(() => _employeeRepository.PatchAsync(
+            new Ids(employeeAlice.Id, employeeBob.Id),
+            new ActionPatch<Employee>(e => e.Name = EmployeeRepository.InvalidName)));
+
+        var stored = await _employeeRepository.GetByIdsAsync(new Ids(employeeAlice.Id, employeeBob.Id), o => o.Cache(false));
+        Assert.Equal(["Alice", "Bob"], stored.Select(e => e.Name).Order());
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ActionPatchProducesInvalidDocument_ThrowsAndDoesNotWriteBatch()
+    {
+        // Arrange
+        var employeeAlice = EmployeeGenerator.Generate(name: "Alice", age: 25);
+        var employeeBob = EmployeeGenerator.Generate(name: "Bob", age: 30);
+        await _employeeRepository.AddAsync(new List<Employee> { employeeAlice, employeeBob }, o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act — Alice becomes valid, Bob becomes invalid; the batch must be rejected as a whole
+        await Assert.ThrowsAsync<DocumentValidationException>(() => _employeeRepository.PatchAllAsync(
+            q => q,
+            new ActionPatch<Employee>(e => e.Name = String.Equals(e.Name, "Bob", StringComparison.Ordinal) ? EmployeeRepository.InvalidName : "Changed"),
+            o => o.ImmediateConsistency()));
+
+        // Assert
+        Assert.True(_employeeRepository.ValidationCount > validationCount);
+        var stored = await _employeeRepository.GetByIdsAsync(new Ids(employeeAlice.Id, employeeBob.Id), o => o.Cache(false));
+        Assert.Equal(["Alice", "Bob"], stored.Select(e => e.Name).Order());
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ActionPatchProducesInvalidDocumentWithSkipValidation_Persists()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act
+        long modifiedCount = await _employeeRepository.PatchAllAsync(
+            q => q,
+            new ActionPatch<Employee>(e => e.Name = EmployeeRepository.InvalidName),
+            o => o.ImmediateConsistency().SkipValidation());
+
+        // Assert
+        Assert.Equal(1, modifiedCount);
+        Assert.Equal(validationCount, _employeeRepository.ValidationCount);
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.NotNull(stored);
+        Assert.Equal(EmployeeRepository.InvalidName, stored.Name);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ActionPatchMixed_ValidatesOnlyModifiedDocuments()
+    {
+        // Arrange
+        var employeeAlice = EmployeeGenerator.Generate(name: "Alice", age: 25);
+        var employeeTarget = EmployeeGenerator.Generate(name: "Target", age: 30);
+        await _employeeRepository.AddAsync(new List<Employee> { employeeAlice, employeeTarget }, o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act
+        long modifiedCount = await _employeeRepository.PatchAllAsync(
+            q => q,
+            new ActionPatch<Employee>(e =>
+            {
+                if (String.Equals(e.Name, "Target", StringComparison.Ordinal))
+                    return false;
+
+                e.Name = "Target";
+                return true;
+            }),
+            o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, modifiedCount);
+        Assert.Equal(validationCount + 1, _employeeRepository.ValidationCount);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ActionPatchNoop_DoesNotValidate()
+    {
+        // Arrange
+        await _employeeRepository.AddAsync(EmployeeGenerator.GenerateEmployees(3), o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act
+        long modifiedCount = await _employeeRepository.PatchAllAsync(q => q, new ActionPatch<Employee>(e => false), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(0, modifiedCount);
+        Assert.Equal(validationCount, _employeeRepository.ValidationCount);
+    }
+
+    [Fact]
+    public async Task PatchAsync_ScriptPartialAndJsonPatches_DoNotValidate()
+    {
+        // Arrange
+        var scriptEmployee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Script"), o => o.ImmediateConsistency());
+        var partialEmployee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Partial"), o => o.ImmediateConsistency());
+        var jsonEmployee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Json"), o => o.ImmediateConsistency());
+        long validationCount = _employeeRepository.ValidationCount;
+
+        // Act
+        await _employeeRepository.PatchAsync(scriptEmployee.Id, new ScriptPatch($"ctx._source.name = '{EmployeeRepository.InvalidName}';"));
+        await _employeeRepository.PatchAsync(partialEmployee.Id, new PartialPatch(new { name = EmployeeRepository.InvalidName }));
+        await _employeeRepository.PatchAsync(jsonEmployee.Id, new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "name", Value = EmployeeRepository.InvalidName })));
+
+        // Assert
+        Assert.Equal(validationCount, _employeeRepository.ValidationCount);
+        var stored = await _employeeRepository.GetByIdsAsync(new Ids(scriptEmployee.Id, partialEmployee.Id, jsonEmployee.Id), o => o.Cache(false));
+        Assert.All(stored, e => Assert.Equal(EmployeeRepository.InvalidName, e.Name));
+    }
+
+    [Fact]
     public async Task PatchAllAsync_ScriptNoop_ReturnsOnlyModifiedCount()
     {
         // Arrange

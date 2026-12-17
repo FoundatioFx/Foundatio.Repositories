@@ -39,13 +39,52 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 
 ### When Validation Runs
 
-Validation is called automatically during:
-- `AddAsync` - Before adding new documents
-- `SaveAsync` - Before saving/updating documents
+`ValidateAndThrowAsync` is called by the repository immediately before a document is written, and only when the repository holds the complete document that is about to be persisted.
 
-Validation is **not** called during:
-- `PatchAsync` / `PatchAllAsync` - Partial updates bypass validation
-- `RemoveAsync` / `RemoveAllAsync` - Deletions don't require validation
+| Operation | Validates? | Notes |
+| --- | --- | --- |
+| `AddAsync` | Yes | Every document, after `DocumentsAdding` handlers run |
+| `SaveAsync` | Yes | Every document, after `DocumentsSaving` handlers run |
+| `PatchAsync` / `PatchAllAsync` with `ActionPatch` | Yes | Each document the patch **modified**, after your actions run and before the write. See [ActionPatch validation](#actionpatch-validation) |
+| `PatchAsync` / `PatchAllAsync` with `JsonPatch` | No | The patch is applied to the stored JSON and the result is written back without validation |
+| `PatchAsync` / `PatchAllAsync` with `PartialPatch` | No | Merged into the stored document without validation |
+| `PatchAsync` / `PatchAllAsync` with `ScriptPatch` | No | Runs inside Elasticsearch, so the repository never has the resulting document |
+| `RemoveAsync` / `RemoveAllAsync` | No | Deletions don't require validation |
+| Any operation with `SkipValidation()` or `Validation(false)` | No | Explicit opt-out per call. See [Skipping Validation](#skipping-validation) |
+
+::: warning Patches are not all validated
+Only `ActionPatch` is validated. `JsonPatch`, `PartialPatch`, and `ScriptPatch` can still write a document that your `ValidateAndThrowAsync` would reject. If invariants must hold for those writes, enforce them in the patch itself, or use `ActionPatch` or `SaveAsync` instead.
+:::
+
+::: tip Event handlers are separate
+Validation done in `DocumentsAdding` / `DocumentsSaving` handlers only runs for `AddAsync` and `SaveAsync`. Patch operations do not raise those events, so an `ActionPatch` is checked by `ValidateAndThrowAsync` but not by `DocumentsSaving` handlers. Put rules that must apply to patches in `ValidateAndThrowAsync`.
+:::
+
+#### ActionPatch Validation
+
+An `ActionPatch` is validated against the document **after** all of its actions have been applied (and after `UpdatedUtc` is set), so your validator sees exactly what would be stored.
+
+- **No-op patches are not validated.** When every action returns `false` the document is never written, so `ValidateAndThrowAsync` is not called.
+- **Only modified documents are validated.** With `PatchAllAsync` and `PatchAsync(Ids, ...)`, documents whose action returned `false` are skipped.
+- **A failure writes nothing for that document or batch.** The exception is `DocumentValidationException` and it is not retried.
+- **`PatchAllAsync` is validated per batch.** All modified documents in a batch are validated before the batch is written, so one invalid document rejects the whole batch. Batches processed earlier have already been written, so a failed `PatchAllAsync` can leave the earlier part of the result set patched. Keep patches idempotent so they can be re-run.
+- **Version-conflict retries are validated again.** The action re-runs on the freshly fetched document and the result is validated again.
+- **Validator cost scales with the patch.** A validator that queries Elasticsearch (for example a uniqueness check) runs once per modified document.
+
+```csharp
+// Throws DocumentValidationException if the patched employee is invalid; nothing is written.
+await repository.PatchAsync(id, new ActionPatch<Employee>(e => e.Email = newEmail));
+
+// Skip validation for a trusted repair or backfill.
+await repository.PatchAllAsync(
+    q => q.FieldEmpty(e => e.Department),
+    new ActionPatch<Employee>(e => e.Department = "Unassigned"),
+    o => o.SkipValidation());
+```
+
+::: warning Existing invalid documents
+Because the whole patched document is validated, an `ActionPatch` that changes one field will fail if the document is already invalid for an unrelated reason. This is the same behavior as re-saving that document with `SaveAsync`. Use `SkipValidation()` for patches whose purpose is to repair such documents.
+:::
 
 ### Async Validation
 
@@ -178,6 +217,7 @@ await repository.SaveAsync(entity, o => o.Validation(false));
 - **Bulk imports** - Trusted data from verified sources
 - **System operations** - Internal updates that bypass business rules
 - **Migrations** - Data transformations during schema changes
+- **Repairs and backfills** - An `ActionPatch` whose job is to fix documents that are already invalid
 
 ::: warning
 Only skip validation when you're certain the data is valid. Invalid data can cause issues downstream.
