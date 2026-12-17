@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Foundatio.Caching;
 using Foundatio.Lock;
 using Foundatio.Messaging;
+using Foundatio.Repositories.Elasticsearch.Tests.Utility;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -214,6 +215,91 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.NotEqual(DateTime.MinValue, migrationState.StartedUtc);
         Assert.Null(migrationState.CompletedUtc);
         Assert.Equal("Boom", migrationState.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithVersionedMigration_LogsWithinMigrationScope()
+    {
+        // Arrange
+        var loggerFactory = new ScopeCapturingLoggerFactory(Log);
+        var migrationManager = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, loggerFactory);
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        migrationManager.AddMigration<Version3Migration>();
+
+        // Act
+        var result = await migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        var started = Assert.Single(loggerFactory.Entries, e => e.Message.StartsWith("Starting migration"));
+        var completed = Assert.Single(loggerFactory.Entries, e => e.Message.StartsWith("Completed migration"));
+        foreach (var entry in new[] { started, completed })
+        {
+            Assert.Equal("3", entry.Scope["MigrationId"]);
+            Assert.Equal(MigrationType.Versioned, entry.Scope["MigrationType"]);
+            Assert.Equal(3, entry.Scope["MigrationVersion"]);
+        }
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithRepeatableMigrationWithoutVersion_LogsWithoutMigrationVersion()
+    {
+        // Arrange
+        var loggerFactory = new ScopeCapturingLoggerFactory(Log);
+        var migrationManager = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, loggerFactory);
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        migrationManager.AddMigration<RepeatableMigration>();
+
+        // Act
+        var result = await migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        var started = Assert.Single(loggerFactory.Entries, e => e.Message.StartsWith("Starting migration"));
+        Assert.Equal(typeof(RepeatableMigration).FullName, started.Scope["MigrationId"]);
+        Assert.Equal(MigrationType.Repeatable, started.Scope["MigrationType"]);
+        Assert.False(started.Scope.ContainsKey("MigrationVersion"));
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithFailingMigration_LogsFailureWithinMigrationScope()
+    {
+        // Arrange
+        var loggerFactory = new ScopeCapturingLoggerFactory(Log);
+        var migrationManager = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, loggerFactory);
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        migrationManager.AddMigration<FailingMigration>();
+
+        // Act
+        var result = await migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Failed, result);
+        var failed = Assert.Single(loggerFactory.Entries, e => e.Message.StartsWith("Failed running migration"));
+        Assert.Equal("3", failed.Scope["MigrationId"]);
+        Assert.Equal(MigrationType.Versioned, failed.Scope["MigrationType"]);
+        Assert.Equal(3, failed.Scope["MigrationVersion"]);
     }
 
     [Fact]
