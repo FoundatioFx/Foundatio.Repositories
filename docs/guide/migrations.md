@@ -344,6 +344,18 @@ public override async Task RunAsync(MigrationContext context)
 }
 ```
 
+### Log Scope Properties
+
+While a migration runs, `MigrationManager` opens a logging scope that is attached to every log entry written during that migration, including entries from `context.Logger`, your own injected loggers, and repository calls. Use these properties to filter or group logs in your logging backend:
+
+| Property | Value |
+| --- | --- |
+| `MigrationId` | The migration id: the version number for versioned migrations, or the type's full name for repeatable migrations |
+| `MigrationType` | `Versioned`, `VersionedAndResumable`, or `Repeatable` |
+| `MigrationVersion` | The migration's `Version`. Omitted when the migration has no version |
+
+Scope properties require a logging provider that supports scopes (for example Serilog with `Enrich.FromLogContext()` or the console logger with `IncludeScopes` enabled).
+
 ### Handling Cancellation
 
 ```csharp
