@@ -21,7 +21,7 @@ Console.WriteLine($"Created with ID: {result.Id}");
 The repository automatically:
 - Generates an ID if not provided
 - Sets `CreatedUtc` and `UpdatedUtc` (if `IHaveDates`)
-- Validates the document (if validation is configured)
+- Validates the document (if the repository overrides `ValidateAndThrowAsync`; `SaveAsync` and `ActionPatch` are validated the same way, see [Validation](/guide/validation#when-validation-runs))
 - Publishes `EntityChanged` notification (if message bus is configured)
 
 ### Add Multiple Documents

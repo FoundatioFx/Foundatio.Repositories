@@ -512,7 +512,7 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 | `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists | No — remove the existing document or use `SaveAsync` |
 | `VersionConflictDocumentException` | `SaveAsync` / `PatchAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
 | `DocumentNotFoundException` | `PatchAsync` when the target document doesn't exist (HTTP 404) | No — verify the document ID |
-| `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
+| `DocumentValidationException` | `AddAsync`, `SaveAsync`, or `ActionPatch` when document validation fails (`JsonPatch`, `PartialPatch`, `ScriptPatch` and removals are not validated) | No — fix the document data |
 | `DocumentException` | Other Elasticsearch errors not covered above | Depends on the underlying cause |
 
 ### Partial Failures on Bulk Operations

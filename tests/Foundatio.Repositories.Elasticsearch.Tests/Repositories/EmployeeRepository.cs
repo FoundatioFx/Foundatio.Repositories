@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
 
@@ -16,6 +18,7 @@ public interface IEmployeeRepository : ISearchableRepository<Employee>
     TimeProvider TimeProvider { get; set; }
     long DocumentsChangedCount { get; }
     long QueryCount { get; }
+    long ValidationCount { get; }
 
     Task<FindHit<Employee>> GetByEmailAddressAsync(string emailAddress);
     Task<FindResults<Employee>> GetAllByAgeAsync(int age);
@@ -83,8 +86,23 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>, IEmployeeRepo
         return companies.Single();
     }
 
+    public const string InvalidName = "invalid-name";
+
+    private long _validationCount;
+
     public long DocumentsChangedCount { get; private set; }
     public long QueryCount { get; private set; }
+    public long ValidationCount => Interlocked.Read(ref _validationCount);
+
+    protected override Task ValidateAndThrowAsync(Employee document)
+    {
+        Interlocked.Increment(ref _validationCount);
+
+        if (String.Equals(document.Name, InvalidName, StringComparison.Ordinal))
+            throw new DocumentValidationException($"Name '{InvalidName}' is not allowed.");
+
+        return Task.CompletedTask;
+    }
 
     public Task<FindResults<Employee>> GetAllByAgeAsync(int age)
     {

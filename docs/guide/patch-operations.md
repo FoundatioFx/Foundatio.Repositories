@@ -197,6 +197,10 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
 `ActionPatch` fetches the document, applies the lambda, and saves it. For true partial updates without fetching, use `PartialPatch` or `ScriptPatch`.
 :::
 
+::: warning Validation
+`ActionPatch` is the only patch type that runs your repository's `ValidateAndThrowAsync`. It validates each modified document after the lambda runs and before the write, throwing `DocumentValidationException` (nothing is written) on failure. No-op patches (every action returns `false`) are not validated, and `SkipValidation()` bypasses it. See [When Validation Runs](/guide/validation#when-validation-runs).
+:::
+
 ## Return Values
 
 All `PatchAsync` overloads return status information:
@@ -342,6 +346,9 @@ await repository.PatchAsync(id, patch, o => o.SkipVersionCheck());
 
 // Change the conflict retry budget (default 10)
 await repository.PatchAsync(id, patch, o => o.Retry(3));
+
+// Skip document validation (only affects ActionPatch; other patch types never validate)
+await repository.PatchAsync(id, new ActionPatch<Employee>(e => e.Name = "Repaired"), o => o.SkipValidation());
 
 // Disable notifications
 await repository.PatchAsync(id, patch, o => o.Notifications(false));
@@ -545,7 +552,7 @@ All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConf
 | `PartialPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict` (with a default pipeline: get, merge, index) |
 | `ScriptPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict`; thrown only after the server-side retries run out |
 | `JsonPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies patch, then indexes |
-| `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, then indexes |
+| `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, validates, then indexes. Throws `DocumentValidationException` (not retried) when `ValidateAndThrowAsync` rejects the patched document |
 
 ::: tip
 `ScriptPatch` and `PartialPatch` execute on the Elasticsearch node via the Update API. On a conflict, Elasticsearch re-applies them to the latest document up to `o.Retry(n)` times (default 10) without a round trip. `JsonPatch` and `ActionPatch` perform a client-side fetch-mutate-index cycle. On a conflict the resilience policy re-runs the whole cycle with a fresh fetch (see [Automatic Retry Behavior](#automatic-retry-behavior)).
