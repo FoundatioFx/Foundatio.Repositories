@@ -114,14 +114,21 @@ public class CleanupIndexesJob : IJob
                     _logger.LogRequest(response);
 
                     if (response.IsValidResponse)
+                    {
                         await OnIndexDeleted(oldIndex.Index, sw.Elapsed).AnyContext();
+                    }
                     else
+                    {
+                        // The client reports a request canceled by a shutdown as a failed response.
+                        cancellationToken.ThrowIfCancellationRequested();
                         shouldContinue = await OnIndexDeleteFailure(oldIndex.Index, sw.Elapsed, response, null).AnyContext();
+                    }
                 }, TimeSpan.FromMinutes(30), cancellationToken).AnyContext();
             }
             catch (Exception ex)
             {
                 sw.Stop();
+                cancellationToken.ThrowIfCancellationRequested();
                 shouldContinue = await OnIndexDeleteFailure(oldIndex.Index, sw.Elapsed, null, ex).AnyContext();
             }
         }

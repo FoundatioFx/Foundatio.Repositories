@@ -1,0 +1,145 @@
+using System;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
+using Elastic.Transport;
+using Foundatio.Caching;
+using Foundatio.Jobs;
+using Foundatio.Lock;
+using Foundatio.Messaging;
+using Foundatio.Repositories.Elasticsearch.Jobs;
+using Foundatio.Resilience;
+using Foundatio.Xunit;
+using Xunit;
+using HttpMethod = System.Net.Http.HttpMethod;
+using LogLevel = Microsoft.Extensions.Logging.LogLevel;
+
+namespace Foundatio.Repositories.Elasticsearch.Tests;
+
+public sealed class CleanupJobTests : TestWithLoggingBase
+{
+    private const string Indexes = """{"logstash-2020.01.01":{"aliases":{}},"logstash-2020.01.02":{"aliases":{}},"logstash-2020.01.03":{"aliases":{}}}""";
+    private const string Snapshots = """
+        {"snapshots":[
+            {"snapshot":"snapshot-1","uuid":"1","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-01T00:00:00.000Z"},
+            {"snapshot":"snapshot-2","uuid":"2","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-02T00:00:00.000Z"},
+            {"snapshot":"snapshot-3","uuid":"3","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-03T00:00:00.000Z"}
+        ],"total":3,"remaining":0}
+        """;
+
+    public CleanupJobTests(ITestOutputHelper output) : base(output)
+    {
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RunAsync_WhenShutdownCancelsDelete_StopsWithoutLoggingFailure(bool cleanupSnapshots, bool throwExceptions)
+    {
+        // Arrange
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var handler = new CleanupHandler(async token =>
+        {
+            shutdown.Cancel();
+            await Task.Delay(Timeout.Infinite, token);
+        });
+        var job = CreateJob(cleanupSnapshots, handler, throwExceptions);
+
+        // Act
+        var result = await job.TryRunAsync(shutdown.Token);
+
+        // Assert
+        Assert.DoesNotContain(Log.LogEntries, IsDeleteFailure);
+        Assert.Equal(1, handler.DeleteCount);
+        Assert.True(result.IsCancelled);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RunAsync_WhenDeleteTimesOut_LogsFailureAndContinues(bool cleanupSnapshots, bool throwExceptions)
+    {
+        // Arrange
+        var handler = new CleanupHandler(_ => throw new TaskCanceledException("The request timed out."));
+        var job = CreateJob(cleanupSnapshots, handler, throwExceptions);
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        AssertEveryDeleteFailureLogged(cleanupSnapshots ? "snapshot-" : "logstash-2020.01.0");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_WhenResiliencePolicyTimesOut_LogsFailureAndContinues(bool throwExceptions)
+    {
+        // Arrange
+        var handler = new CleanupHandler(token => Task.Delay(Timeout.Infinite, token));
+        var policyProvider = new ResiliencePolicyProvider().WithPolicy<CleanupSnapshotJob>(new ResiliencePolicy { MaxAttempts = 1, Timeout = TimeSpan.FromMilliseconds(50) });
+        var job = new CleanupSnapshotJob(CreateClient(handler, throwExceptions), TimeProvider.System, policyProvider, Log);
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        AssertEveryDeleteFailureLogged("snapshot-");
+    }
+
+    private IJob CreateJob(bool cleanupSnapshots, HttpMessageHandler handler, bool throwExceptions)
+    {
+        var client = CreateClient(handler, throwExceptions);
+        if (cleanupSnapshots)
+            return new CleanupSnapshotJob(client, Log);
+
+        var lockProvider = new CacheLockProvider(new InMemoryCacheClient(), new InMemoryMessageBus(), Log);
+        return new CleanupIndexesJob(client, lockProvider, TimeProvider.System, Log);
+    }
+
+    private static ElasticsearchClient CreateClient(HttpMessageHandler handler, bool throwExceptions)
+    {
+        var invoker = new HttpRequestInvoker((_, _) => handler);
+        return new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://localhost")), invoker).ThrowExceptions(throwExceptions));
+    }
+
+    private void AssertEveryDeleteFailureLogged(string namePrefix)
+    {
+        for (int i = 1; i <= 3; i++)
+            Assert.Contains(Log.LogEntries, e => IsDeleteFailure(e) && e.LogLevel is LogLevel.Error && e.Message.Contains($"{namePrefix}{i} after", StringComparison.Ordinal));
+    }
+
+    private static bool IsDeleteFailure(LogEntry entry) => entry.Message.StartsWith("Failed to delete", StringComparison.Ordinal);
+
+    private sealed class CleanupHandler(Func<CancellationToken, Task> onDelete) : HttpMessageHandler
+    {
+        public int DeleteCount { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Delete)
+            {
+                DeleteCount++;
+                await onDelete(cancellationToken);
+            }
+
+            string content = request.RequestUri!.AbsolutePath.StartsWith("/_snapshot", StringComparison.Ordinal) ? Snapshots : Indexes;
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new StringContent(content, Encoding.UTF8, "application/json")
+            };
+            response.Headers.Add("X-Elastic-Product", "Elasticsearch");
+            return response;
+        }
+    }
+}
