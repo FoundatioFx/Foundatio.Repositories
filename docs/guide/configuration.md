@@ -256,11 +256,10 @@ await repository.FindAsync(query, o => o.SoftDeleteMode(SoftDeleteQueryMode.Acti
 ```csharp
 // Skip optimistic concurrency check
 await repository.SaveAsync(entity, o => o.SkipVersionCheck());
-```
 
-::: warning
-`o.VersionCheck(bool)` is currently inverted: `VersionCheck(false)` keeps the check on and `VersionCheck(true)` skips it. Use `SkipVersionCheck()`. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-:::
+// Remove the document even if it changed after it was read
+await repository.RemoveAsync(entity, o => o.SkipVersionCheck());
+```
 
 ### Originals Options
 
@@ -300,11 +299,12 @@ await repository.FindAsync(query, o => o.ExcludeMask("largeContent,internal*"));
 // Set query timeout
 await repository.FindAsync(query, o => o.Timeout(TimeSpan.FromSeconds(30)));
 
-// Set the conflict retry budget for patches and delete-by-query
+// Set how many times a write is retried after the first attempt
+await repository.SaveAsync(entity, o => o.Retry(3));
 await repository.PatchAsync(id, patch, o => o.Retry(5));
 ```
 
-`Retry(n)` has no effect on `AddAsync`/`SaveAsync`, and its meaning differs between the patch paths. See [Versioning: Retry options](/guide/versioning#retry-options).
+What is retried depends on the operation. See [Versioning: Retry options](/guide/versioning#retry-options).
 
 ### Query Logging Options
 
