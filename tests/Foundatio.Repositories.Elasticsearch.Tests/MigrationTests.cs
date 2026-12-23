@@ -1,11 +1,15 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
 using Foundatio.Caching;
 using Foundatio.Lock;
 using Foundatio.Messaging;
+using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -13,9 +17,11 @@ namespace Foundatio.Repositories.Elasticsearch.Tests;
 
 public sealed class MigrationTests : ElasticRepositoryTestBase
 {
+    private readonly FakeTimeProvider _timeProvider = new(DateTimeOffset.UtcNow);
     private MigrationIndex _migrationIndex = null!;
     private MigrationManager _migrationManager = null!;
     private MigrationStateRepository _migrationStateRepository = null!;
+    private LockCacheClient _lockCache = null!;
     private ILockProvider _lockProvider = null!;
     private IServiceProvider _serviceProvider = null!;
 
@@ -31,12 +37,13 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         await _migrationIndex.DeleteAsync();
         await _migrationIndex.ConfigureAsync();
 
-        var cacheClient = new InMemoryCacheClient();
+        _lockCache = new LockCacheClient(_timeProvider);
         var messageBus = new InMemoryMessageBus();
-        _lockProvider = new CacheLockProvider(cacheClient, messageBus, Log);
+        _lockProvider = new CacheLockProvider(_lockCache, messageBus, Log);
         _migrationStateRepository = new MigrationStateRepository(_migrationIndex);
 
         var serviceCollection = new ServiceCollection();
+        serviceCollection.AddSingleton<TimeProvider>(_timeProvider);
         serviceCollection.AddSingleton<VersionedWithoutVersionMigration>();
         serviceCollection.AddSingleton<Version1Migration>();
         serviceCollection.AddSingleton<Version2Migration>();
@@ -265,6 +272,324 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.NotNull(migrationState.CompletedUtc);
         Assert.Null(migrationState.ErrorMessage);
     }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenAnotherRunnerHoldsTheLock_ReturnsUnableToAcquireLock()
+    {
+        // Arrange
+        await using var otherRunner = await _lockProvider.AcquireAsync(MigrationLockName, cancellationToken: TestCancellationToken);
+        var migration = new CallbackMigration(MigrationType.Versioned, 2, () => Task.CompletedTask);
+        _migrationManager.Migrations.Add(migration);
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.UnableToAcquireLock, result);
+        Assert.Equal(0, migration.Runs);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_WhenLockIsLostDuringMigration_PreservesTheNextRunnersState(bool migrationFails)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        var nextRunner = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, Log);
+        nextRunner.Migrations.Add(new CallbackMigration(MigrationType.VersionedAndResumable, 2, () => Task.CompletedTask));
+
+        MigrationState? nextRunnerState = null;
+        var migration = new CallbackMigration(MigrationType.VersionedAndResumable, 2, async () =>
+        {
+            await _lockProvider.ReleaseAsync(MigrationLockName);
+            _timeProvider.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal(MigrationResult.Success, await nextRunner.RunMigrationsAsync(TestCancellationToken));
+            nextRunnerState = await _migrationStateRepository.GetByIdAsync("2");
+
+            if (migrationFails)
+                throw new ApplicationException("Boom");
+        });
+        _migrationManager.Migrations.Add(migration);
+        _migrationManager.AddMigration<Version3Migration>();
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Failed, result);
+        Assert.Equal(1, migration.Runs);
+        var state = await _migrationStateRepository.GetByIdAsync("2");
+        Assert.NotNull(state?.CompletedUtc);
+        Assert.Equal(nextRunnerState?.CompletedUtc, state.CompletedUtc);
+        Assert.Null(state.ErrorMessage);
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("3"));
+        Assert.Equal(migrationFails, Log.LogEntries.Any(e => e.Exception is ApplicationException));
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenLockIsLostAfterMigrationCompletes_DoesNotStartTheNextMigration()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        _migrationManager.AddMigration<Version2Migration>();
+        _migrationManager.AddMigration<Version3Migration>();
+        using var subscription = _migrationStateRepository.DocumentsSaved.AddHandler(async (_, _) => await TakeLockFromRunnerAsync());
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Failed, result);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("3"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(2)]
+    public async Task RunMigrationsAsync_WhenLockIsLostDuringRepeatableMigration_RunsItAgain(int? revision)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        ILock? otherRunner = null;
+        var migration = new CallbackMigration(MigrationType.Repeatable, revision, async () => otherRunner ??= await TakeLockFromRunnerAsync());
+        if (revision.HasValue)
+            await AddCompletedStateAsync(migration.GetId()!, MigrationType.Repeatable);
+        _migrationManager.Migrations.Add(migration);
+
+        // Act
+        var interruptedResult = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+        await otherRunner!.ReleaseAsync();
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Failed, interruptedResult);
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(2, migration.Runs);
+        Assert.Empty((await _migrationManager.GetMigrationStatus()).PendingMigrations);
+    }
+
+    [Theory]
+    [InlineData(MigrationType.Versioned)]
+    [InlineData(MigrationType.VersionedAndResumable)]
+    public async Task RunMigrationsAsync_WhenMigrationOutlivesTheLockDuration_RecordsItAsCompleted(MigrationType type)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        _migrationManager.Migrations.Add(new CallbackMigration(type, 2, async context =>
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int renewals = context.Lock.RenewalCount;
+                await AdvanceTimeAsync(TimeSpan.FromMinutes(10), () => context.Lock.RenewalCount > renewals);
+            }
+        }));
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+    }
+
+    [Theory]
+    [InlineData(MigrationType.Versioned, false)]
+    [InlineData(MigrationType.Versioned, true)]
+    [InlineData(MigrationType.VersionedAndResumable, false)]
+    [InlineData(MigrationType.VersionedAndResumable, true)]
+    public async Task RunMigrationsAsync_WhenAnotherRunnerTakesTheLock_StopsTheMigration(MigrationType type, bool throwOnCancellation)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        bool stopped = false;
+        var migration = new CallbackMigration(type, 2, async context =>
+        {
+            var otherRunner = await TakeLockFromRunnerAsync();
+            await AdvanceTimeAsync(TimeSpan.FromMinutes(1), () => context.CancellationToken.IsCancellationRequested);
+            stopped = context.CancellationToken.IsCancellationRequested;
+            await otherRunner.ReleaseAsync();
+
+            if (throwOnCancellation)
+                context.CancellationToken.ThrowIfCancellationRequested();
+        });
+        _migrationManager.Migrations.Add(migration);
+        _migrationManager.AddMigration<Version3Migration>();
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(stopped);
+        Assert.Equal(MigrationResult.Failed, result);
+        Assert.Equal(1, migration.Runs);
+        var state = await _migrationStateRepository.GetByIdAsync("2");
+        Assert.NotNull(state);
+        Assert.Null(state.CompletedUtc);
+        Assert.Null(state.ErrorMessage);
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("3"));
+        Assert.Single(Log.LogEntries, e => e.Message.StartsWith("Lost the migration lock, stopping at migration 2"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_WhenLockExpiresAndNobodyTakesIt_RecordsItAsCompleted(bool noticedDuringMigration)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, async context =>
+        {
+            string expiredLockId = context.Lock.LockId;
+            await _lockProvider.ReleaseAsync(MigrationLockName);
+            if (!noticedDuringMigration)
+                return;
+
+            await AdvanceTimeAsync(TimeSpan.FromMinutes(1), () => context.Lock.LockId != expiredLockId);
+            await context.Lock.RenewAsync();
+            context.CancellationToken.ThrowIfCancellationRequested();
+        }));
+        _migrationManager.AddMigration<Version3Migration>();
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("3"))?.CompletedUtc);
+        Assert.False(await _lockProvider.IsLockedAsync(MigrationLockName));
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenAnotherRunnerCannotResumeTheMigration_RecordsItAsCompleted()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        MigrationResult? otherResult = null;
+        _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, async () =>
+        {
+            await _lockProvider.ReleaseAsync(MigrationLockName);
+            otherResult = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+        }));
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Failed, otherResult);
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+    }
+
+    [Theory]
+    [InlineData(10, MigrationResult.Success)]
+    [InlineData(29.5, MigrationResult.Failed)]
+    public async Task RunMigrationsAsync_WhenLockCacheIsUnreachable_FailsOnlyWhenTheLockIsAboutToExpire(double outageMinutes, MigrationResult expectedResult)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, async context =>
+        {
+            _lockCache.IsUnreachable = true;
+            await AdvanceTimeAsync(TimeSpan.FromMinutes(outageMinutes), () => Log.LogEntries.Any(e => e.Message.Contains("the migration lock")));
+        }));
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(expectedResult, result);
+        var state = await _migrationStateRepository.GetByIdAsync("2");
+        Assert.NotNull(state);
+        Assert.Equal(expectedResult is MigrationResult.Success, state.CompletedUtc.HasValue);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ElasticMigrationJob_WithPendingMigration_ReindexesOnlyWhenItSucceeds(bool migrationFails)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, () => migrationFails ? Task.FromException(new ApplicationException("Boom")) : Task.CompletedTask));
+
+        const string indexName = "migration-job-test";
+        await DeleteWildcardIndicesAsync($"{indexName}-v*");
+        await new VersionedIndex(_configuration, indexName, 1).ConfigureAsync();
+        using var configuration = new MigrationJobConfiguration(_client);
+        var index = new VersionedIndex(configuration, indexName, 2);
+        configuration.AddIndex(index);
+
+        // Act
+        var result = await new TestMigrationJob(_migrationManager, configuration).RunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(!migrationFails, result.IsSuccess);
+        Assert.Equal(migrationFails ? 1 : 2, await index.GetCurrentVersionAsync());
+    }
+
+    private const string MigrationLockName = "migration-manager";
+
+    private Task AddCompletedStateAsync(string id, MigrationType type)
+    {
+        return _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = id,
+            Version = 1,
+            MigrationType = type,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+    }
+
+    private async Task<ILock> TakeLockFromRunnerAsync()
+    {
+        await _lockProvider.ReleaseAsync(MigrationLockName);
+        return await _lockProvider.AcquireAsync(MigrationLockName, cancellationToken: TestCancellationToken);
+    }
+
+    private async Task AdvanceTimeAsync(TimeSpan duration, Func<bool> condition)
+    {
+        _timeProvider.Advance(duration);
+        for (int attempt = 0; attempt < 100 && !condition(); attempt++)
+            await Task.Delay(20, TestCancellationToken);
+
+        Assert.True(condition());
+    }
+
+    private sealed class LockCacheClient(TimeProvider timeProvider) : InMemoryCacheClient(o => o.TimeProvider(timeProvider)), ICacheClient
+    {
+        public bool IsUnreachable { get; set; }
+
+        Task<bool> ICacheClient.AddAsync<T>(string key, T value, TimeSpan? expiresIn) => IsUnreachable ? throw new CacheException("Unreachable") : AddAsync(key, value, expiresIn);
+
+        Task<bool> ICacheClient.ReplaceIfEqualAsync<T>(string key, T value, T expected, TimeSpan? expiresIn) => IsUnreachable ? throw new CacheException("Unreachable") : ReplaceIfEqualAsync(key, value, expected, expiresIn);
+    }
+
+    private sealed class CallbackMigration(MigrationType type, int? version, Func<MigrationContext, Task> run) : IMigration
+    {
+        public CallbackMigration(MigrationType type, int? version, Func<Task> run) : this(type, version, _ => run()) { }
+
+        public MigrationType MigrationType => type;
+        public int? Version => version;
+        public bool RequiresOffline => false;
+        public int Runs { get; private set; }
+
+        public Task RunAsync(MigrationContext context)
+        {
+            Runs++;
+            return run(context);
+        }
+    }
+
+    private sealed class MigrationJobConfiguration(ElasticsearchClient client) : ElasticConfiguration
+    {
+        protected override ElasticsearchClient CreateElasticClient() => client;
+    }
+
+    private sealed class TestMigrationJob(MigrationManager manager, IElasticConfiguration configuration) : ElasticMigrationJobBase(manager, configuration);
 }
 
 public class VersionedWithoutVersionMigration : MigrationBase
