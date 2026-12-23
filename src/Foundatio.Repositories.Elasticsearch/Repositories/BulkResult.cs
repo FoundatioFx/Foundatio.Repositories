@@ -11,8 +11,6 @@ internal sealed record BulkResult
 {
     private static readonly IReadOnlySet<string> _emptySet = new HashSet<string>();
 
-    public static readonly BulkResult Empty = new();
-
     public IReadOnlySet<string> SuccessfulIds { get; init; } = _emptySet;
     public IReadOnlySet<string> NoopIds { get; init; } = _emptySet;
     public IReadOnlySet<string> ConflictIds { get; init; } = _emptySet;
@@ -33,7 +31,6 @@ internal sealed record BulkResult
 
     public bool HasErrors => !IsSuccess;
     public bool HasConflicts => ConflictIds.Count > 0;
-    public bool HasRetryableErrors => RetryableIds.Count > 0;
 
     internal static BulkResult From(BulkResponse response)
     {
