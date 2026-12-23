@@ -139,6 +139,11 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="document">The document to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <remarks>
+    /// An <see cref="IVersioned"/> document is removed only if the stored document still has the same version, unless
+    /// <c>SkipVersionCheck()</c> is set or the document has no version. Removing a document that is already gone succeeds.
+    /// </remarks>
+    /// <exception cref="Exceptions.VersionConflictDocumentException">The stored document changed after this one was read.</exception>
     Task RemoveAsync(T document, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(T, CommandOptionsDescriptor{T})"/>
@@ -149,6 +154,11 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="documents">The documents to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <remarks>
+    /// An <see cref="IVersioned"/> document is removed only if the stored document still has the same version, unless
+    /// <c>SkipVersionCheck()</c> is set or the document has no version. Removing a document that is already gone succeeds.
+    /// </remarks>
+    /// <exception cref="Exceptions.VersionConflictDocumentException">A stored document changed after it was read. The other documents are removed.</exception>
     Task RemoveAsync(IEnumerable<T> documents, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(IEnumerable{T}, CommandOptionsDescriptor{T})"/>

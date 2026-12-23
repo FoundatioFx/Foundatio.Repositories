@@ -6,14 +6,21 @@ namespace Foundatio.Repositories
     {
         internal const string SkipVersionCheckKey = "@SkipVersionCheck";
 
+        /// <summary>
+        /// Sets whether saving or removing an <see cref="Models.IVersioned"/> document fails when the stored document has a
+        /// different version. The check is on by default.
+        /// </summary>
+        /// <param name="options">The options to change.</param>
+        /// <param name="shouldCheckVersion"><c>true</c> to check the version, <c>false</c> to write regardless of it.</param>
         public static T VersionCheck<T>(this T options, bool shouldCheckVersion) where T : ICommandOptions
         {
-            return options.BuildOption(SkipVersionCheckKey, shouldCheckVersion);
+            return options.BuildOption(SkipVersionCheckKey, !shouldCheckVersion);
         }
 
+        /// <summary>Overwrites or removes the stored document whatever its version is. Same as <c>VersionCheck(false)</c>.</summary>
         public static T SkipVersionCheck<T>(this T options) where T : ICommandOptions
         {
-            return options.VersionCheck(true);
+            return options.VersionCheck(false);
         }
     }
 }

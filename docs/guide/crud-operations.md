@@ -161,10 +161,6 @@ await repository.SaveAsync(employee, o => o.ImmediateConsistency());
 await repository.SaveAsync(employee, o => o.AddOriginals(originalEmployee));
 ```
 
-::: warning
-Don't use `o.VersionCheck(false)` to skip the check. It's currently inverted: `VersionCheck(false)` keeps the check on and `VersionCheck(true)` skips it. Use `SkipVersionCheck()`. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-:::
-
 ## Deleting Documents
 
 ### Remove by ID
@@ -179,6 +175,10 @@ await repository.RemoveAsync("employee-123");
 var employee = await repository.GetByIdAsync(id);
 await repository.RemoveAsync(employee);
 ```
+
+For `IVersioned` documents, removing a document checks its version just like saving does. If someone changed it after you read it, `VersionConflictDocumentException` is thrown and the document stays. Use `o.SkipVersionCheck()`, or remove it by ID, to delete it whatever its version is.
+
+Removing a document that is already gone succeeds.
 
 ### Remove Multiple Documents
 
@@ -446,20 +446,23 @@ For simple changes like counters, a `ScriptPatch` avoids the round trip entirely
 
 ## Partial Failure Behavior
 
-When adding or saving multiple documents in a single call, some documents may succeed while others fail. The repository processes successes before throwing an exception for failures.
+When adding, saving or removing multiple documents in a single call, some documents may succeed while others fail. The repository processes successes before throwing an exception for failures.
 
 ### How It Works
 
 1. **Successful documents are fully processed** — events are fired, cache is populated, and change notifications are sent.
 2. **Failed documents leave cache unchanged** — failed writes don't mutate Elasticsearch, so existing cache entries remain valid. Cache consistency for concurrent writes is handled by message bus notifications.
-3. **A typed exception is thrown** after all successes are processed.
+3. **A typed exception is thrown** after all successes are processed. Its message has the number of failed documents, the IDs of the first ten and Elasticsearch's reason.
+
+Results are tracked per document, so if the same ID appears twice in one call, only the copy that was written is cached and notified.
 
 ### Exception Types by Operation
 
 | Operation | Failure Cause | Exception |
 |-----------|---------------|-----------|
 | `AddAsync` | Document ID already exists | `DuplicateDocumentException` |
-| `SaveAsync` | Version conflict | `VersionConflictDocumentException` |
+| `SaveAsync`, `RemoveAsync` | Version conflict | `VersionConflictDocumentException` |
+| `SaveAsync`, `RemoveAsync` | The index has sequence numbers disabled, so the version can't be checked | `DocumentVersioningNotSupportedException` |
 | `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
 | Any | Other Elasticsearch error | `DocumentException` |
@@ -482,13 +485,13 @@ catch (DuplicateDocumentException ex)
 
 ### Automatic Retry Behavior
 
-- **Bulk `AddAsync`/`SaveAsync`** (more than one document) retry items that fail with HTTP **429** or **503** up to 3 more times with exponential backoff (1s, 2s, 4s).
-- **Single-document `AddAsync`/`SaveAsync`** are **not** retried on 429/503 today. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-- **Version conflicts (409)** on `AddAsync`/`SaveAsync` are **never** retried; the caller has to re-read and re-apply.
-- `o.Retry(n)` has **no effect** on `AddAsync`/`SaveAsync`.
-- `DuplicateDocumentException` is **not** retried.
+`AddAsync`, `SaveAsync` and `RemoveAsync` send a document again when Elasticsearch rejects it because of load, for one document or many:
 
-**Bulk delete retry**: Multi-document `RemoveAsync` (bulk delete) has its own dedicated retry loop — up to 3 retries with exponential backoff (1s, 2s, 4s) for transient 429/503 errors. Successfully deleted documents from earlier attempts are processed (events, cache, notifications) even if later retries fail for remaining documents. Fatal and conflict (HTTP 409) item IDs are accumulated across all attempts; remaining retryable errors and transport failures are surfaced through the final `BulkResult`, and any final error state (`HasErrors`) is thrown after the loop.
+- **HTTP 429**, and **HTTP 503** reported by Elasticsearch itself, are retried up to 10 times. In a batch, only the rejected documents are sent again.
+- The wait doubles from 50 ms up to 2 seconds, partly random so that writers don't all retry together. With the default, a write that keeps being rejected fails after about 6 to 11 seconds.
+- `o.Retry(n)` changes the number of retries. `o.Retry(0)` fails right away.
+- **Version conflicts and duplicates (409)** are **never** retried; the caller has to re-read and re-apply.
+- Timeouts and a 503 from a gateway or proxy are **not** retried here, because the write may have been applied.
 
 ::: tip
 For operations where version conflicts are expected (e.g., high-contention counters), use a `ScriptPatch` instead of `SaveAsync`. Script patches run on the Elasticsearch node and conflicts are retried server-side (`retry_on_conflict`, set with `o.Retry(n)`, default 10).

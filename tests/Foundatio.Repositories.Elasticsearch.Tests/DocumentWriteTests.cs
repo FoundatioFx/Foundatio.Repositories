@@ -1,0 +1,368 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Elastic.Transport;
+using Foundatio.Caching;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Exceptions;
+using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Utility;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace Foundatio.Repositories.Elasticsearch.Tests;
+
+/// <summary>What adds, saves and removes report, cache and notify when some or all documents fail.</summary>
+public sealed class DocumentWriteTests : ElasticRepositoryTestBase
+{
+    private const string RejectedError = """{"type":"es_rejected_execution_exception","reason":"queue full"}""";
+    private const string UnavailableError = """{"type":"unavailable_shards_exception","reason":"primary shard is not active"}""";
+
+    private readonly FaultInjectingRequestInvoker _invoker;
+    private readonly EmployeeRepository _repository;
+    private readonly List<string?> _notified = [];
+
+    public DocumentWriteTests(ITestOutputHelper output) : base(output)
+    {
+        var configuration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        _invoker = configuration.Invoker;
+        _repository = new EmployeeRepository(configuration);
+        _repository.DocumentsChanged.AddSyncHandler((_, args) => _notified.AddRange(args.Documents.Select(d => d.Value.Name)));
+    }
+
+    public override async ValueTask InitializeAsync()
+    {
+        await base.InitializeAsync();
+        await RemoveDataAsync();
+    }
+
+    public override ValueTask DisposeAsync()
+    {
+        _repository.Dispose();
+        return base.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(429, RejectedError)]
+    [InlineData(503, UnavailableError)]
+    public async Task WriteAsync_WhenSingleDocumentIsRejected_RetriesAndNotifiesOnce(int status, string error)
+    {
+        // Arrange
+        string body = $$"""{"error":{{error}},"status":{{status}}}""";
+        var employee = NewEmployee("added");
+
+        // Act
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", status, body, count: 2);
+        await _repository.AddAsync(employee);
+
+        employee.Name = "saved";
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", status, body, count: 2);
+        await _repository.SaveAsync(employee);
+        string? savedName = (await _repository.GetByIdAsync(employee.Id, o => o.Cache(false)))?.Name;
+
+        _invoker.Respond(HttpMethod.DELETE, "/_doc/", status, body, count: 2);
+        await _repository.RemoveAsync(employee);
+
+        // Assert
+        Assert.Equal("saved", savedName);
+        Assert.False(await _repository.ExistsAsync(employee.Id));
+        Assert.Equal(["added", "saved", "saved"], _notified);
+        Assert.Equal(6, _invoker.CountRequests(HttpMethod.PUT, "/_doc/"));
+        Assert.Equal(3, _invoker.CountRequests(HttpMethod.DELETE, "/_doc/"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task WriteAsync_WhenAlwaysRejected_StopsAfterRetryCount(int retries)
+    {
+        // Arrange
+        string body = $$"""{"error":{{RejectedError}},"status":429}""";
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        var other = await _repository.AddAsync(NewEmployee("two"));
+        int putsBefore = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
+        _notified.Clear();
+
+        // Act
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 429, body, retries + 1);
+        var single = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employee, o => o.Retry(retries)));
+
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 429, body, retries + 1);
+        var bulk = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync([employee, other], o => o.Retry(retries)));
+
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 429, body, retries + 1);
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.RemoveAsync([employee, other], o => o.Retry(retries)));
+
+        // Assert
+        Assert.Equal(retries + 1, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
+        Assert.Equal(2 * (retries + 1), _invoker.CountRequests(HttpMethod.POST, "/_bulk"));
+        Assert.Contains("queue full", single.Message);
+        Assert.Contains($"2 of 2 documents (ids: {employee.Id}, {other.Id})", bulk.Message);
+        Assert.Empty(_notified);
+        Assert.Equal(retries * 3, Log.LogEntries.Count(l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"of {retries} in ")));
+    }
+
+    [Fact]
+    public async Task SaveAsync_WhenGatewayReturns503_DoesNotRetry()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        int putsBefore = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 503, "{}");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employee));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenBulkIsPartlyRejected_ResendsOnlyRejectedDocuments()
+    {
+        // Arrange
+        var written = NewEmployee("written");
+        var first = NewEmployee("first");
+        var second = NewEmployee("second");
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"create":{"_index":"employees","_id":"{{first.Id}}","status":429,"error":{{RejectedError}} } },
+              {"create":{"_index":"employees","_id":"{{written.Id}}","status":201,"result":"created","_version":1,"_seq_no":7,"_primary_term":1 } },
+              {"create":{"_index":"employees","_id":"{{second.Id}}","status":503,"error":{{UnavailableError}} } }
+            ]}
+            """);
+
+        // Act
+        await _repository.AddAsync([first, written, second], o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(["first", "written", "second"], _notified);
+        Assert.Equal("1:7", written.Version);
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, "/_bulk"));
+        Assert.Equal(2, await _repository.CountAsync());
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenBulkResponseHasNoResults_Throws()
+    {
+        // Arrange
+        Employee[] employees = [NewEmployee("one"), NewEmployee("two")];
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, "{}");
+
+        // Act & Assert
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.AddAsync(employees));
+        Assert.Contains("0 results for 2 documents", exception.Message);
+        Assert.Empty(_notified);
+    }
+
+    [Fact]
+    public async Task AddAsync_WithSameIdTwice_ReportsOnlyTheWrittenDocument()
+    {
+        // Arrange
+        var first = NewEmployee("first");
+        var second = EmployeeGenerator.Generate(first.Id, "second");
+
+        // Act
+        await Assert.ThrowsAsync<DuplicateDocumentException>(() => _repository.AddAsync([first, second], o => o.Cache()));
+
+        // Assert
+        Assert.Equal(["first"], _notified);
+        Assert.Equal("first", (await _repository.GetByIdAsync(first.Id, o => o.Cache()))?.Name);
+        Assert.Null(second.Version);
+    }
+
+    [Fact]
+    public async Task SaveAsync_WithSameIdTwice_ReportsOnlyTheWrittenDocument()
+    {
+        // Arrange
+        var first = await _repository.AddAsync(NewEmployee("added"));
+        var second = EmployeeGenerator.Generate(first.Id, "second");
+        second.Version = first.Version;
+        first.Name = "first";
+        _notified.Clear();
+
+        // Act
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync([first, second], o => o.Cache()));
+
+        // Assert
+        Assert.Equal(["first"], _notified);
+        Assert.Equal("first", (await _repository.GetByIdAsync(first.Id, o => o.Cache()))?.Name);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAsync_WithStaleDocument_ThrowsAndRemovesTheOthers(bool bulk)
+    {
+        // Arrange
+        var stale = await _repository.AddAsync(NewEmployee("stale"));
+        var current = await _repository.AddAsync(NewEmployee("current"));
+        var changed = await _repository.GetByIdAsync(stale.Id);
+        Assert.NotNull(changed);
+        await _repository.SaveAsync(changed);
+        _notified.Clear();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<VersionConflictDocumentException>(() => bulk
+            ? _repository.RemoveAsync([stale, current])
+            : _repository.RemoveAsync(stale));
+
+        // Assert
+        Assert.Contains(stale.Id, exception.Message);
+        Assert.True(await _repository.ExistsAsync(stale.Id));
+        Assert.Equal(!bulk, await _repository.ExistsAsync(current.Id));
+        Assert.Equal(bulk ? ["current"] : [], _notified);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"employees/{stale.Id} at version {stale.Version}"));
+
+        await _repository.RemoveAsync(stale, o => o.SkipVersionCheck());
+        Assert.False(await _repository.ExistsAsync(stale.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAsync_ByIdWithStaleCachedDocument_Removes()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"), o => o.Cache());
+        using var otherCache = new InMemoryCacheClient();
+        using var otherConfiguration = new MyAppElasticConfiguration(_workItemQueue, otherCache, _messageBus, Log);
+        using var otherRepository = new EmployeeRepository(otherConfiguration);
+        var changed = await otherRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(changed);
+        await otherRepository.SaveAsync(changed);
+
+        // Act
+        await _repository.RemoveAsync(employee.Id);
+
+        // Assert
+        Assert.False(await _repository.ExistsAsync(employee.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDocumentChangesAfterItWasRead_Removes()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"), o => o.ImmediateConsistency());
+        _repository.DocumentsRemoving.AddHandler((_, _) => _repository.SaveAsync([employee]));
+
+        // Act
+        long removed = await _repository.RemoveAllAsync();
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.Equal("1:1", employee.Version);
+        Assert.False(await _repository.ExistsAsync(employee.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WhenAlreadyGoneOrNeverRead_Succeeds()
+    {
+        // Arrange
+        var gone = await _repository.AddAsync(NewEmployee("gone"));
+        var alsoGone = await _repository.AddAsync(NewEmployee("also gone"));
+        var stored = await _repository.AddAsync(NewEmployee("stored"));
+        await _repository.RemoveAsync(new Ids(gone.Id, alsoGone.Id));
+
+        // Act
+        await _repository.RemoveAsync(gone);
+        await _repository.RemoveAsync([gone, alsoGone]);
+        await _repository.RemoveAsync(new Employee { Id = stored.Id });
+
+        // Assert
+        Assert.False(await _repository.ExistsAsync(stored.Id));
+    }
+
+    [Fact]
+    public async Task SaveAsync_WithVersionCheckOption_ChecksOnlyWhenTrue()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        employee.Version = "1:9999";
+
+        // Act & Assert
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee, o => o.VersionCheck(true)));
+        await _repository.SaveAsync(employee, o => o.VersionCheck(false));
+    }
+
+    [Fact]
+    public async Task SaveAsync_WhenIndexHasNoSequenceNumbers_Throws()
+    {
+        // Arrange: what Elasticsearch returns for an index with index.disable_sequence_numbers
+        var fromWrite = NewEmployee("one");
+        fromWrite.Version = "0:-2";
+        var fromOtherIndex = NewEmployee("two");
+        fromOtherIndex.Version = "1:1";
+        _invoker.Respond(HttpMethod.PUT, $"/_doc/{fromOtherIndex.Id}", 400, """{"error":{"type":"o_c_c_not_supported_exception","reason":"not supported"},"status":400}""");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.SaveAsync(fromWrite));
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.SaveAsync([fromWrite, fromOtherIndex]));
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.SaveAsync(fromOtherIndex));
+        Assert.Empty(_notified);
+
+        await _repository.SaveAsync(fromWrite, o => o.SkipVersionCheck());
+        Assert.Equal(["one"], _notified);
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenDisposedWhileWaitingToRetry_ReportsWhatWasWritten()
+    {
+        // Arrange
+        var written = NewEmployee("written");
+        var rejected = NewEmployee("rejected");
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"create":{"_index":"employees","_id":"{{written.Id}}","status":201,"result":"created","_version":1,"_seq_no":7,"_primary_term":1 } },
+              {"create":{"_index":"employees","_id":"{{rejected.Id}}","status":429,"error":{{RejectedError}} } }
+            ]}
+            """);
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 429, $$"""{"error":{{RejectedError}},"status":429}""", count: 10);
+
+        // Act
+        var add = _repository.AddAsync([written, rejected]);
+        while (_invoker.CountRequests(HttpMethod.PUT, "/_doc/") is 0 && !add.IsCompleted)
+            await Task.Delay(5, TestCancellationToken);
+        _repository.Dispose();
+
+        // Assert
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => add);
+        Assert.Contains($"1 of 2 documents (ids: {rejected.Id})", exception.Message);
+        Assert.Equal(["written"], _notified);
+        Assert.InRange(_invoker.CountRequests(HttpMethod.PUT, "/_doc/"), 1, 9);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAsync_WhenAlwaysRejected_MakesOneAttemptPlusRetryCount(bool useActionPatch)
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        int putsBefore = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 429, $$"""{"error":{{RejectedError}},"status":429}""", count: 10);
+        IPatchOperation patch = useActionPatch
+            ? new ActionPatch<Employee>(e => e.Name = "patched")
+            : new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "name", Value = "patched" }));
+
+        // Act
+        await Assert.ThrowsAnyAsync<Exception>(() => _repository.PatchAsync(employee.Id, patch, o => o.Retry(1)));
+
+        // Assert
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
+    }
+
+    [Fact]
+    public void GetWriteRetryDelay_ForAnyRetry_StaysWithinCap()
+    {
+        double[] caps = [50, 100, 200, 400, 800, 1600, 2000, 2000, 2000, 2000];
+        for (int retry = 1; retry <= caps.Length; retry++)
+        {
+            double cap = caps[retry - 1];
+            double[] delays = Enumerable.Range(0, 200).Select(_ => ElasticRepositoryBase<Employee>.GetWriteRetryDelay(retry).TotalMilliseconds).ToArray();
+
+            Assert.All(delays, d => Assert.InRange(d, cap / 2, cap));
+            Assert.True(delays.Max() - delays.Min() > cap / 10, "Delays should be spread out");
+        }
+    }
+
+    private static Employee NewEmployee(string name) => EmployeeGenerator.Generate(ObjectId.GenerateNewId().ToString(), name);
+}
