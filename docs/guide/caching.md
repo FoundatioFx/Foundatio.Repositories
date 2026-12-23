@@ -109,6 +109,16 @@ var employee = await repository.GetByIdAsync(id,
     o => o.Cache().CacheExpiresIn(TimeSpan.FromMinutes(30)));
 ```
 
+### What Is Cached by ID
+
+Entries stored by document ID answer later unfiltered reads and supply the originals that `SaveAsync` and `RemoveAsync` load, so only complete, current documents are stored there:
+
+- **Projected reads** (`Include`, `Exclude`, `IncludeMask`, `ExcludeMask`) are never cached by ID. `GetByIdAsync`, `GetByIdsAsync` and `FindOneAsync` only cache them under an explicit cache key, not under the repository's `DefaultCacheKey`. They don't call `AddDocumentsToCacheAsync`, so an override can't store a partial document under its own keys.
+- **Projected ID reads can be answered by a complete cached document**. The exception is a repository that uses `AddDefaultExclude` or has custom fields, which excludes `Idx`: cached documents don't have the excluded fields, so these reads go to Elasticsearch unless they have an explicit cache key.
+- **Search results** can lag behind writes, so `FindOneAsync` and ID reads that have to search only cache by ID with `ImmediateConsistency()`. ID reads search for a child document without routing, and `GetByIdsAsync` also searches for a time-series document that isn't in the index its ID maps to. If that search finds a document, none of the documents from that call are cached by ID.
+- **Documents read from a custom cache key** can be outdated because writes don't invalidate it. When `GetByIdsAsync` finds only some IDs under its key, the combined result is stored under that key only.
+- **Routed IDs** only match a cached document with the same routing. An ID without routing matches any cached document with that ID.
+
 ### Cache Options
 
 ```csharp
@@ -130,6 +140,9 @@ o.CacheExpiresAt(DateTime.UtcNow.AddHours(1))
 
 // Read from cache only (don't write)
 o.ReadCache()
+
+// Refresh the cache: skip reading, but still write
+o.Cache().ReadCache(false)
 
 // Disable caching for this operation
 o.Cache(false)
@@ -473,7 +486,8 @@ protected virtual async Task AddDocumentsToCacheAsync(
     }
 
     // Don't add dirty read documents by ID - they may be out of sync
-    if (isDirtyRead)
+    // Don't add partial documents by ID - later reads expect complete ones
+    if (isDirtyRead || HasProjection(options))
         return;
 
     // Only cache by ID for real-time reads

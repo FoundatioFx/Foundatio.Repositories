@@ -1,6 +1,14 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using Foundatio.AsyncEx;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -79,6 +87,115 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         var resultsWithRouting = await _childRepository.GetByIdsAsync(idsWithRouting);
         Assert.NotNull(resultsWithRouting);
         Assert.Equal(2, resultsWithRouting.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetByIdAsync_WithoutRouting_CachesChildByIdOnlyWhenConsistent(bool immediateConsistency)
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await repository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var found = await repository.GetByIdAsync(child.Id, o => o.Cache().Consistency(immediateConsistency ? Consistency.Immediate : Consistency.Eventual));
+        _cache.ResetStats();
+        var unrouted = await repository.GetByIdAsync(child.Id, o => o.ReadCache());
+        var routed = await repository.GetByIdAsync(new Id(child.Id, parent.Id), o => o.ReadCache());
+
+        // Assert
+        Assert.Equal(child.Id, found?.Id);
+        Assert.Equal(child.Id, unrouted?.Id);
+        Assert.Equal(child.Id, routed?.Id);
+        Assert.Equal(immediateConsistency ? 2 : 0, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithCacheAndMissingChild_ReturnsNull()
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+
+        // Act
+        var child = await repository.GetByIdAsync(ObjectId.GenerateNewId().ToString(), o => o.Cache());
+
+        // Assert
+        Assert.Null(child);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PatchAsync_WithRoutedChildren_InvalidatesAndPublishesDocumentIds(int count)
+    {
+        // Arrange
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var children = Enumerable.Range(0, count).Select(_ => ChildGenerator.Generate(ObjectId.GenerateNewId().ToString(), parent.Id)).ToList();
+        await _childRepository.AddAsync(children, o => o.ImmediateConsistency());
+
+        var ids = new Ids(children.Select(c => new Id(c.Id, parent.Id)));
+        await _childRepository.GetByIdsAsync(ids, o => o.Cache());
+
+        var publishedIds = new ConcurrentBag<string?>();
+        var published = new AsyncCountdownEvent(children.Count);
+        await _messageBus.SubscribeAsync<EntityChanged>((msg, ct) =>
+        {
+            publishedIds.Add(msg.Id);
+            published.Signal();
+            return Task.CompletedTask;
+        }, TestCancellationToken);
+
+        // Act
+        await _childRepository.PatchAsync(ids, new ScriptPatch("ctx._source.childProperty = 'patched';"));
+
+        // Assert
+        var results = await _childRepository.GetByIdsAsync(ids, o => o.Cache());
+        Assert.Equal(children.Count, results.Count);
+        Assert.All(results, c => Assert.Equal("patched", c.ChildProperty));
+        await published.WaitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+        Assert.Equal(children.Select(c => c.Id).Order(), publishedIds.Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithCachedChild_ReturnsItOnceFromCache(bool withRouting)
+    {
+        // Arrange
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        var ids = new Ids(withRouting ? new Id(child.Id, parent.Id) : new Id(child.Id));
+        await _childRepository.GetByIdsAsync(ids, o => o.Cache());
+        _cache.ResetStats();
+
+        // Act
+        var results = await _childRepository.GetByIdsAsync(ids, o => o.Cache());
+
+        // Assert
+        Assert.Equal(child.Id, Assert.Single(results).Id);
+        Assert.Equal(1, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithChildCachedFromAnotherRoute_ReadsTheRequestedRoute()
+    {
+        // Arrange
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        await _childRepository.GetByIdsAsync(new Ids(new Id(child.Id, parent.Id)), o => o.Cache());
+        string cacheKey = Assert.Single(_cache.Keys);
+        var otherChild = ChildGenerator.Generate(child.Id, "other-parent");
+        await _cache.SetAsync<ICollection<FindHit<Child>>>(cacheKey, [new FindHit<Child>(child.Id, otherChild, 0, routing: "other-parent")]);
+
+        // Act
+        var single = await _childRepository.GetByIdAsync(new Id(child.Id, parent.Id), o => o.ReadCache());
+        var results = await _childRepository.GetByIdsAsync(new Ids(new Id(child.Id, parent.Id)), o => o.Cache());
+
+        // Assert
+        Assert.Equal(parent.Id, single?.ParentId);
+        Assert.Equal(parent.Id, Assert.Single(results).ParentId);
     }
 
     [Fact]
