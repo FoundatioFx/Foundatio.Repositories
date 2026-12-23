@@ -257,7 +257,7 @@ public class DailyIndex : VersionedIndex
         if (indexes.Count == 0)
             return;
 
-        var failures = new List<ReindexIncompleteException>();
+        var failures = new List<Exception>();
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, _logger);
         foreach (var index in indexes)
         {
@@ -284,12 +284,12 @@ public class DailyIndex : VersionedIndex
 
             reindexWorkItem.DeleteOld = DiscardIndexesOnReindex && reindexWorkItem.OldIndex != reindexWorkItem.NewIndex;
 
-            // attempt to create the index. If it exists the index will not be created.
-            await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
-
-            await reindexLock.RenewAsync().AnyContext();
             try
             {
+                // attempt to create the index. If it exists the index will not be created.
+                await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
+
+                await reindexLock.RenewAsync().AnyContext();
                 await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
                 {
                     await reindexLock.RenewAsync().AnyContext();
@@ -300,11 +300,17 @@ public class DailyIndex : VersionedIndex
                         _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
                 }).AnyContext();
             }
-            catch (ReindexIncompleteException ex)
+            catch (RepositoryException ex)
             {
                 // The other partitions don't depend on this one.
                 _logger.LogError(ex, "Failed to reindex {OldIndex}: {Message}", index.Index, ex.Message);
                 failures.Add(ex);
+            }
+            catch (Exception ex) when (failures.Count > 0)
+            {
+                // Stop, for example because the lock was lost, but also report the partitions that failed before.
+                failures.Add(ex);
+                break;
             }
         }
 

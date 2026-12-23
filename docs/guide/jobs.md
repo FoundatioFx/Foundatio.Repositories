@@ -224,12 +224,12 @@ Handles reindexing operations as background work items with automatic lock renew
 public class ReindexWorkItem
 {
     public string OldIndex { get; set; }
-    public string NewIndex { get; set; }
+    public string NewIndex { get; set; }      // Has to exist, otherwise the work item fails
     public string Alias { get; set; }
     public string Script { get; set; }        // Painless script for data transformation
     public bool DeleteOld { get; set; }       // Delete old index once everything it holds was copied
-    public string TimestampField { get; set; } // Field for incremental reindex
-    public DateTime? StartUtc { get; set; }   // Only copy documents changed since then, also after the alias has moved (default: all)
+    public string TimestampField { get; set; } // Only used with StartUtc (default: the ObjectId in the id field)
+    public DateTime? StartUtc { get; set; }   // Only copy documents with a later timestamp, also after the alias has moved (default: all)
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
     public float? ReindexRequestsPerSecond { get; set; } // Throttle in docs/sec (default: unlimited)
 }
@@ -238,7 +238,7 @@ public class ReindexWorkItem
 **Features:**
 - **Automatic Lock Renewal**: The handler sets `AutoRenewLockOnProgress = true`, which automatically renews the distributed lock whenever progress is reported
 - **Progress Reporting**: Reports progress percentage and status messages during reindex
-- **Catch-Up**: Copies documents that were modified during the first pass, once before and once after the alias moves. Uses `TimestampField` if available; falls back to ObjectId-based range queries if document IDs are ObjectId-format; fails if neither is available and the old index changed. See [Catch-Up Strategy](/guide/index-management#catch-up-strategy)
+- **Catch-Up**: Copies documents that were added or updated during the first pass, once before and once after the alias moves. See [Catch-Up Strategy](/guide/index-management#catch-up-strategy)
 - **Error Handling**: The alias only moves after every document was copied. Otherwise the work item fails with a `ReindexIncompleteException`, and rejected documents are stored in an error index (`{newIndex}-error`). See [Error Handling During Reindex](/guide/index-management#error-handling-during-reindex)
 - **Resilient Status Polling**: Progress is tracked by repeatedly polling the Elasticsearch task status API; failures back off exponentially with jitter (1 second, doubling up to a 30 second cap, +/-25% jitter) instead of retrying immediately, so a struggling cluster isn't hammered with repeated requests, and multiple work items failing at once don't retry in lockstep
 - **Stall Detection Scales With Throttle**: A reindex making no progress for too long is treated as stalled and abandoned. The threshold defaults to 10 minutes, but when `ReindexRequestsPerSecond` is set low enough that Elasticsearch's own inter-batch pause (`ReindexBatchSize` ÷ `ReindexRequestsPerSecond`, with a 3x safety margin) would exceed 10 minutes, the threshold extends to cover it - so a healthy, intentionally throttled reindex isn't mistaken for a stalled one
@@ -259,7 +259,6 @@ await queue.EnqueueAsync(new ReindexWorkItem
     Alias = "employees",
     Script = "ctx._source.department = ctx._source.dept; ctx._source.remove('dept');",
     DeleteOld = true,
-    TimestampField = "updatedUtc",  // Finds documents changed during the reindex
     ReindexBatchSize = 200,          // Lower this if large documents trip indexing pressure limits
     ReindexRequestsPerSecond = 500   // Optional: throttle to reduce load on a busy cluster
 });
@@ -314,7 +313,8 @@ Example progress messages during reindex:
 90%: [employees-v2] Total: 150 Completed: 150 VersionConflicts: 0
 91%: Total: 1,000,000 Completed: 1,000,000
 92%: Updated aliases: employees Remove: employees-v1 Add: employees-v2
-97%: Total: 3 Completed: 3
+96%: [employees-v2] Total: 3 Completed: 3 VersionConflicts: 0
+97%: Copied the last changes
 98%: Old Docs: 1,000,012 Copied Docs: 1,000,012
 99%: Deleted index: employees-v1
 100%: Complete

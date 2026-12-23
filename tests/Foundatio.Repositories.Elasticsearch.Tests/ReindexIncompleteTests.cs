@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
@@ -8,11 +9,13 @@ using Elastic.Clients.Elasticsearch.Mapping;
 using Foundatio.Jobs;
 using Foundatio.Lock;
 using Foundatio.Repositories.Elasticsearch.Jobs;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Xunit;
+using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
 
@@ -54,7 +57,8 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => new ElasticReindexer(client, _serializer, _logger).ReindexAsync(CreateWorkItem()));
 
         // Assert
-        Assert.Contains("1 document(s) could not be copied", ex.Reason);
+        Assert.Contains("1 failure(s)", ex.Reason);
+        Assert.Contains("failed to parse field [name]", ex.Reason);
         Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
         Assert.Equal(1, await CountAsync(OldIndex));
         Assert.Equal(1, await CountAsync($"{NewIndex}-error"));
@@ -72,8 +76,7 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         await _client.Indices.CreateAsync(NewIndex, d => d.Mappings(m => m.Properties(new Properties { ["name"] = new IntegerNumberProperty() })), TestCancellationToken);
 
         // These routings are stored in different shards, so the documents don't replace each other.
-        await _client.Indices.DeleteAsync(OldIndex, cancellationToken: TestCancellationToken);
-        await CreateIndexAsync(OldIndex, d => d.Aliases(a => a.Add(Alias, _ => { })).Settings(s => s.NumberOfShards(2).NumberOfReplicas(0)));
+        await RecreateOldIndexAsync(shards: 2);
         await AddAsync(OldIndex, new Doc("1", "first", LongAgo), routing: "7");
         await AddAsync(OldIndex, new Doc("1", "second", LongAgo), routing: "1507");
         Assert.Equal(2, await CountAsync(OldIndex));
@@ -125,28 +128,69 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData("updatedUtc")]
-    [InlineData(null)]
-    public async Task ReindexAsync_WhenADocumentIsAddedDuringTheFirstPass_CopiesItBeforeMovingTheAlias(string? timestampField)
+    [InlineData(85, 1)]
+    [InlineData(85, 3)]
+    [InlineData(91, 1)]
+    [InlineData(91, 3)]
+    [InlineData(92, 1)]
+    [InlineData(92, 3)]
+    public async Task ReindexAsync_WhenTheOldIndexChangesMeanwhile_CopiesTheChanges(int changeAtProgress, int shards)
     {
-        // Arrange - the client sets the time, so its clock can be behind and the write can arrive late
-        var addedUtc = DateTime.UtcNow.AddMinutes(-1);
-        await AddAsync(OldIndex, new Doc(ObjectId.GenerateNewId(LongAgo).ToString(), "existing", LongAgo));
-        long? countBeforeAliasMoved = null;
+        // Arrange - the times and ids don't reveal the changes, as with a write that arrives late or a patch that leaves the timestamp alone
+        await RecreateOldIndexAsync(shards);
+        for (int i = 0; i < 10; i++)
+            await AddAsync(OldIndex, new Doc(i.ToString(), "existing", LongAgo));
+        bool changed = false;
+        var countsBeforeAliasMoved = new List<long>();
 
         // Act
-        await _reindexer.ReindexAsync(CreateWorkItem() with { TimestampField = timestampField }, OnFirstPassCompleted(
-            () => AddAsync(OldIndex, new Doc(ObjectId.GenerateNewId(addedUtc).ToString(), "added", addedUtc)),
-            async progress =>
-            {
-                if (progress is 91)
-                    countBeforeAliasMoved = await CountAsync(NewIndex);
-            }));
+        await _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
+        {
+            if (progress is 91)
+                countsBeforeAliasMoved.Add(await CountAsync(NewIndex));
+
+            if (changed || progress != changeAtProgress)
+                return;
+
+            changed = true;
+            for (int i = 5; i < 15; i++)
+                await AddAsync(OldIndex, new Doc(i.ToString(), "changed", LongAgo));
+        });
 
         // Assert
-        Assert.Equal(2, countBeforeAliasMoved);
-        Assert.Equal(2, await CountAsync(NewIndex));
+        Assert.Equal(changeAtProgress is 85 ? 15 : 10, Assert.Single(countsBeforeAliasMoved));
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        await _client.Indices.RefreshAsync(NewIndex, cancellationToken: TestCancellationToken);
+        var response = await _client.SearchAsync<Doc>(d => d.Indices(NewIndex).Size(100), TestCancellationToken);
+        Assert.Equal(15, response.Documents.Count);
+        Assert.Equal(10, response.Documents.Count(d => d.Name is "changed"));
         Assert.False(await ExistsAsync(OldIndex));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenOneShardChangesBeforeTheAliasMoves_DoesNotCopyTheOthersAgain()
+    {
+        // Arrange - with this routing the documents are in different shards, and the shard that changes has the lower sequence numbers
+        await RecreateOldIndexAsync(shards: 2);
+        for (int i = 0; i < 10; i++)
+            await AddAsync(OldIndex, new Doc(i.ToString(), "existing", LongAgo), routing: "7");
+        await AddAsync(OldIndex, new Doc("other shard", "existing", LongAgo), routing: "1507");
+
+        // Act
+        await _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
+        {
+            if (progress is 91)
+                await AddAsync(OldIndex, new Doc("other shard", "changed", LongAgo), routing: "1507");
+            else if (progress is 92)
+                await AddAsync(NewIndex, new Doc("9", "changed in the new index", LongAgo), routing: "7");
+        });
+
+        // Assert
+        await _client.Indices.RefreshAsync(NewIndex, cancellationToken: TestCancellationToken);
+        var response = await _client.SearchAsync<Doc>(d => d.Indices(NewIndex).Size(100), TestCancellationToken);
+        Assert.Equal(11, response.Documents.Count);
+        Assert.Equal("changed", response.Documents.Single(d => d.Id is "other shard").Name);
+        Assert.Equal("changed in the new index", response.Documents.Single(d => d.Id is "9").Name);
     }
 
     [Fact]
@@ -171,21 +215,87 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ReindexAsync_WhenADocumentIsUpdatedAfterTheLastPass_KeepsTheOldIndex()
+    public async Task ReindexAsync_WhenAWriteArrivesDuringTheLastPass_CopiesItToo()
     {
         // Arrange
         await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        bool isUpdated = false;
 
         // Act
         await _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
         {
-            if (progress is 97)
-                await AddAsync(OldIndex, new Doc("1", "updated", DateTime.UtcNow));
+            if (progress is 92 && !isUpdated)
+                await AddAsync(OldIndex, new Doc("1", "accepted before the alias moved", LongAgo));
+
+            if (progress is not 96 || isUpdated)
+                return;
+
+            isUpdated = true;
+            await AddAsync(OldIndex, new Doc("1", "arrived late", LongAgo));
+        });
+
+        // Assert
+        var document = await _client.GetAsync<Doc>("1", d => d.Index(NewIndex), TestCancellationToken);
+        Assert.Equal("arrived late", document.Source?.Name);
+        Assert.False(await ExistsAsync(OldIndex));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WhenTheOldIndexKeepsChanging_KeepsItAndWarns(bool deleteOld)
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        var reindexer = new ElasticReindexer(_client, _serializer, new ImmediateTimeProvider(), _logger);
+
+        // Act
+        await reindexer.ReindexAsync(CreateWorkItem() with { DeleteOld = deleteOld }, async (progress, _) =>
+        {
+            if (progress is 92 or 96)
+                await AddAsync(OldIndex, new Doc("1", "updated", LongAgo));
         });
 
         // Assert
         Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
         Assert.True(await ExistsAsync(OldIndex));
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"Keeping old index {OldIndex}"));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheNewIndexDoesNotExist_DoesNotLetElasticsearchCreateIt()
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        await _client.Indices.DeleteAsync(NewIndex, cancellationToken: TestCancellationToken);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem()));
+
+        // Assert
+        Assert.Contains("the new index does not exist", ex.Reason);
+        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
+        Assert.False(await ExistsAsync(NewIndex));
+    }
+
+    [Fact]
+    public async Task VersionedIndexReindexAsync_WhenTheNewIndexWasDeleted_CreatesItWithItsMappings()
+    {
+        // Arrange - the documentation says to delete an incomplete new index and to run the reindex again
+        await new VersionedEmployeeIndex(_configuration, 1).ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2, createMappings: m => m.Dynamic(DynamicMapping.False).Properties(p => p.Keyword(e => e.Name)));
+        await version2Index.ConfigureAsync();
+        string expected = await GetMappingAsync(version2Index.VersionedName);
+        await _client.Indices.DeleteAsync(version2Index.VersionedName, cancellationToken: TestCancellationToken);
+
+        // Act
+        await version2Index.ReindexAsync();
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal(1, await CountAsync(version2Index.VersionedName));
+        Assert.Equal(expected, await GetMappingAsync(version2Index.VersionedName));
     }
 
     [Theory]
@@ -224,6 +334,13 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         // Act & Assert - it is unknown whether the earlier reindex copied everything
         await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem()));
 
+        // Act & Assert - a second work item for a completed reindex that keeps the old index
+        var workItem = CreateWorkItem() with { DeleteOld = false };
+        if (aliasedIndex is NewIndex)
+            await _reindexer.ReindexAsync(workItem);
+        else
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(workItem));
+
         // Act & Assert - the old index is only deleted after everything was copied
         await _client.Indices.DeleteAsync(OldIndex, cancellationToken: TestCancellationToken);
         await _reindexer.ReindexAsync(CreateWorkItem());
@@ -234,21 +351,22 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ReindexAsync_WithAStartTimeAndAMovedAlias_CopiesTheChangesSince()
+    public async Task ReindexAsync_WithAStartTimeAndAMovedAlias_CopiesTheChangesSinceAndKeepsTheOldIndex()
     {
-        // Arrange
+        // Arrange - both indexes end up with the same number of documents, but not with the same ones
         await _client.Indices.UpdateAliasesAsync(d => d.Actions(
             a => a.Remove(r => r.Alias(Alias).Index(OldIndex)),
             a => a.Add(r => r.Alias(Alias).Index(NewIndex))), TestCancellationToken);
         await AddAsync(OldIndex, new Doc("1", "old", LongAgo));
         await AddAsync(OldIndex, new Doc("2", "missed", LongAgo.AddDays(2)));
+        await AddAsync(NewIndex, new Doc("3", "added since", LongAgo.AddDays(3)));
 
         // Act
         await _reindexer.ReindexAsync(CreateWorkItem() with { StartUtc = LongAgo.AddDays(1) });
 
         // Assert
         Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
-        Assert.Equal(1, await CountAsync(NewIndex));
+        Assert.Equal(2, await CountAsync(NewIndex));
         Assert.True(await ExistsAsync(OldIndex));
     }
 
@@ -269,53 +387,6 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.Equal(20, await CountAsync(NewIndex));
         var tasks = await _client.Tasks.ListAsync(d => d.Actions("*reindex"), TestCancellationToken);
         Assert.Empty(tasks.Nodes?.Values.SelectMany(n => n.Tasks.Keys) ?? []);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ReindexAsync_WhenChangesCannotBeFound_OnlyMovesTheAliasIfNothingChanged(bool changeDuringFirstPass)
-    {
-        // Arrange - neither a timestamp field nor ObjectId ids
-        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
-        var workItem = CreateWorkItem() with { TimestampField = null };
-
-        if (!changeDuringFirstPass)
-        {
-            // Act
-            await _reindexer.ReindexAsync(workItem);
-
-            // Assert
-            Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
-            Assert.False(await ExistsAsync(OldIndex));
-            return;
-        }
-
-        // Act
-        await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(workItem,
-            OnFirstPassCompleted(() => AddAsync(OldIndex, new Doc("1", "updated", LongAgo)))));
-
-        // Assert
-        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
-        Assert.Equal(1, await CountAsync(OldIndex));
-    }
-
-    [Theory]
-    [InlineData("updatedUtc")]
-    [InlineData(null)]
-    public async Task ReindexAsync_WhenAnUpdateCannotBeFound_KeepsTheOldIndex(string? timestampField)
-    {
-        // Arrange - an update doesn't change the time in an ObjectId, a created date or a timestamp that a patch leaves alone
-        string id = ObjectId.GenerateNewId(LongAgo).ToString();
-        await AddAsync(OldIndex, new Doc(id, "existing", LongAgo));
-
-        // Act
-        await _reindexer.ReindexAsync(CreateWorkItem() with { TimestampField = timestampField },
-            OnFirstPassCompleted(() => AddAsync(OldIndex, new Doc(id, "updated", LongAgo))));
-
-        // Assert
-        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
-        Assert.True(await ExistsAsync(OldIndex));
     }
 
     [Fact]
@@ -437,6 +508,32 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task DailyIndexReindexAsync_WhenItStopsAfterAPartitionFailed_ReportsBoth()
+    {
+        // Arrange - the new partition for yesterday rejects every document
+        using var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        using var version2Index = new DailyEmployeeIndex(_configuration, 2);
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        var repository = new EmployeeRepository(version1Index);
+        var today = DateTime.UtcNow;
+        await repository.AddAsync([EmployeeGenerator.Generate(createdUtc: today.AddDays(-1)), EmployeeGenerator.Generate(createdUtc: today)], o => o.ImmediateConsistency());
+        await _client.Indices.CreateAsync(version2Index.GetVersionedIndex(today.AddDays(-1)), d => d.Mappings(m => m.Properties(new Properties { ["id"] = new IntegerNumberProperty() })), TestCancellationToken);
+        int partitions = 0;
+
+        // Act
+        var ex = await Assert.ThrowsAsync<AggregateException>(() => version2Index.ReindexAsync((_, message) =>
+        {
+            if (message is "Starting reindex..." && ++partitions is 2)
+                throw new InvalidOperationException("Stop");
+
+            return Task.CompletedTask;
+        }));
+
+        // Assert
+        Assert.Collection(ex.InnerExceptions, e => Assert.IsType<ReindexIncompleteException>(e), e => Assert.IsType<InvalidOperationException>(e));
+    }
+
+    [Fact]
     public async Task DailyIndexMaintainAsync_WhenTheOldPartitionWasKept_LeavesTheAliasesOnTheNewOne()
     {
         // Arrange
@@ -456,6 +553,42 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync(version2Index.GetIndex(today))));
         Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync(version2Index.Name)));
         Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync($"{version2Index.Name}-last7days")));
+    }
+
+    [Fact]
+    public async Task MonthlyIndexMaintainAsync_WithAnErrorIndex_LeavesItAlone()
+    {
+        // Arrange
+        using var index = new MonthlyEmployeeIndex(_configuration, 1) { MaxIndexAge = TimeSpan.FromDays(90) };
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        await new EmployeeRepository(index).AddAsync(EmployeeGenerator.Generate(createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+        string partition = index.GetVersionedIndex(DateTime.UtcNow);
+        await CreateIndexAsync($"{partition}-error");
+
+        // Act
+        await index.MaintainAsync();
+
+        // Assert
+        Assert.True(await ExistsAsync($"{partition}-error"));
+        Assert.Equal(partition, Assert.Single(await GetAliasedIndexesAsync(index.Name)));
+        Assert.Equal(1, await index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task ConfigureIndexesAsync_WithOutdatedDailyIndex_DoesNotNeedAWorkItemQueue()
+    {
+        // Arrange - no queue, because it would not be used
+        using var configuration = new MyAppElasticConfiguration(null!, _cache, _messageBus, Log);
+        using var version1Index = new DailyEmployeeIndex(configuration, 1);
+        using var version2Index = new DailyEmployeeIndex(configuration, 2);
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+
+        // Act
+        await configuration.ConfigureIndexesAsync([version2Index]);
+
+        // Assert
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains(version2Index.Name) && l.Message.Contains("ReindexAsync"));
     }
 
     [Fact]
@@ -481,20 +614,17 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         return new ReindexWorkItem { OldIndex = OldIndex, NewIndex = NewIndex, Alias = Alias, TimestampField = "updatedUtc", DeleteOld = true };
     }
 
-    private static Func<int, string?, Task> OnFirstPassCompleted(Func<Task> action, Func<int, Task>? onProgress = null)
+    private async Task RecreateOldIndexAsync(int shards)
     {
-        bool completed = false;
-        return async (progress, message) =>
-        {
-            if (!completed && message?.Contains("Total: 1 Completed: 1") is true)
-            {
-                completed = true;
-                await action();
-            }
+        await _client.Indices.DeleteAsync(OldIndex, cancellationToken: TestCancellationToken);
+        await CreateIndexAsync(OldIndex, d => d.Aliases(a => a.Add(Alias, _ => { })).Settings(s => s.NumberOfShards(shards).NumberOfReplicas(0)));
+    }
 
-            if (onProgress is not null)
-                await onProgress(progress);
-        };
+    private async Task<string> GetMappingAsync(string index)
+    {
+        var response = await _client.Indices.GetMappingAsync(d => d.Indices(index), TestCancellationToken);
+        Assert.True(response.IsValidResponse);
+        return Encoding.UTF8.GetString(response.ApiCallDetails.ResponseBodyInBytes!);
     }
 
     private Task LoseReindexLockAsync() => _cache.RemoveByPrefixAsync("lock:");

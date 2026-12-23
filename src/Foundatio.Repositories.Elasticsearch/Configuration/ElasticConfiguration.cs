@@ -202,15 +202,15 @@ public class ElasticConfiguration : IElasticConfiguration
         if (versionedIndex.Version <= currentVersion)
             return;
 
-        if (_workItemQueue == null || _beginReindexLockProvider == null)
-            throw new InvalidOperationException("Must specify work item queue and lock provider in order to migrate index versions.");
-
         if (idx.HasMultipleIndexes)
         {
             // A work item describes a single index, not the partitions of a time series.
             _logger.LogWarning("Index {IndexName} is outdated but time-series indexes can't be reindexed from the work item queue, call ReindexAsync instead", idx.Name);
             return;
         }
+
+        if (_workItemQueue == null || _beginReindexLockProvider == null)
+            throw new InvalidOperationException("Must specify work item queue and lock provider in order to migrate index versions.");
 
         var reindexWorkItem = versionedIndex.CreateReindexWorkItem(currentVersion);
         bool isReindexing = await _lockProvider.IsLockedAsync(ElasticReindexer.GetLockName(versionedIndex.Name)).AnyContext();
@@ -290,7 +290,7 @@ public class ElasticConfiguration : IElasticConfiguration
         await TryRemoveCacheMarkerAsync().AnyContext();
 
         if (failures.Count > 0)
-            throw new AggregateException($"Failed to reindex {failures.Count} of {outdatedIndexes.Count} outdated indexes", failures);
+            throw new AggregateException($"Failed to reindex {failures.Count} of {outdatedIndexes.Count} outdated indexes", failures).Flatten();
     }
 
     private string GetConfigureIndexesCacheKey()

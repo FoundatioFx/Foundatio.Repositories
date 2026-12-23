@@ -11,7 +11,7 @@ using Foundatio.Resilience;
 namespace Foundatio.Repositories.Elasticsearch.Tests;
 
 /// <summary>
-/// Answers the requests of a successful reindex of 10 documents, unless a response is replaced.
+/// Answers the requests of a successful reindex of 10 documents that don't change meanwhile, unless a response is replaced.
 /// </summary>
 internal sealed class StubElasticsearch : IRequestInvoker
 {
@@ -20,16 +20,21 @@ internal sealed class StubElasticsearch : IRequestInvoker
     /// <summary>The task details that the client requires in every task status.</summary>
     public const string Task = """{ "node": "node", "id": 1, "type": "transport", "action": "indices:data/write/reindex", "start_time_in_millis": 1, "running_time_in_nanos": 1, "cancellable": true, "headers": {} }""";
 
+    /// <summary>The body of the response when Elasticsearch refuses a request because it is too busy.</summary>
+    public const string Rejection = """{ "error": { "type": "es_rejected_execution_exception", "reason": "rejected execution" }, "status": 429 }""";
+
     private readonly InMemoryRequestInvoker _responseFactory = new();
     private readonly Dictionary<string, (int StatusCode, string Body)> _responses = new()
     {
         ["GET /_alias/alias"] = (200, """{ "old": { "aliases": { "alias": {} } } }"""),
         ["GET /old/_alias"] = (200, """{ "old": { "aliases": { "alias": {} } } }"""),
-        ["GET /old/_stats"] = (200, """{ "_shards": {}, "_all": {}, "indices": { "old": { "shards": { "0": [{ "routing": { "primary": true, "node": "a", "state": "STARTED" }, "seq_no": { "max_seq_no": 9, "local_checkpoint": 9, "global_checkpoint": 9 } }] } } } }"""),
+        ["HEAD /new"] = (200, ""),
+        ["GET /old/_stats"] = (200, CreateStats(9)),
         ["GET /_tasks"] = (200, """{ "nodes": {} }"""),
         ["POST /old/_refresh"] = (200, """{ "_shards": { "total": 1, "successful": 1, "failed": 0 } }"""),
         ["GET /new/_alias"] = (200, """{ "new": { "aliases": {} } }"""),
         ["POST /new/_refresh"] = (200, """{ "_shards": { "total": 1, "successful": 1, "failed": 0 } }"""),
+        ["POST /old/_search"] = (200, CreateChange(10)),
         ["POST /_reindex"] = (200, """{ "task": "node:1" }"""),
         ["GET /_tasks/node:1"] = (200, $$"""{ "completed": true, "task": {{Task}}, "response": { "total": 10, "updated": 10, "failures": [] } }"""),
         ["POST /_tasks/node:1/_cancel"] = (200, """{ "nodes": {} }"""),
@@ -44,11 +49,23 @@ internal sealed class StubElasticsearch : IRequestInvoker
     public List<string> Requests { get; } = [];
     public ResponseFactory ResponseFactory => _responseFactory.ResponseFactory;
 
+    /// <summary>The statistics of the old index after a write with this sequence number.</summary>
+    /// <param name="sequenceNumber">The sequence number of the last write.</param>
+    /// <param name="globalCheckpoint">The last write that has reached the replicas, by default all of them.</param>
+    public static string CreateStats(long sequenceNumber, long? globalCheckpoint = null) =>
+        $$"""{ "_shards": { "total": 1, "successful": 1, "failed": 0 }, "_all": {}, "indices": { "old": { "health": "green", "shards": { "0": [{ "routing": { "primary": true, "node": "a", "state": "STARTED" }, "seq_no": { "max_seq_no": {{sequenceNumber}}, "local_checkpoint": {{sequenceNumber}}, "global_checkpoint": {{globalCheckpoint ?? sequenceNumber}} } }] } } } }""";
+
+    /// <summary>The search result for a document that was written with this sequence number.</summary>
+    public static string CreateChange(long sequenceNumber) =>
+        $$"""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [{ "_index": "old", "_id": "{{sequenceNumber}}", "_seq_no": {{sequenceNumber}}, "_primary_term": 1 }] } }""";
+
     public ElasticReindexer CreateReindexer()
     {
-        var client = new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://localhost:9200")), this));
+        // Two nodes, because the client only repeats requests on another node.
+        var nodes = new StaticNodePool([new Uri("http://localhost:9200"), new Uri("http://localhost:9201")]);
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(nodes, this).DisablePing());
         var resiliencePolicyProvider = new ResiliencePolicyProvider().WithPolicy<ElasticReindexer>(p => p.WithMaxAttempts(2).WithDelay(TimeSpan.Zero));
-        return new ElasticReindexer(client, new Foundatio.Serializer.SystemTextJsonSerializer(), TimeProvider.System, resiliencePolicyProvider);
+        return new ElasticReindexer(client, new Foundatio.Serializer.SystemTextJsonSerializer(), new ImmediateTimeProvider(), resiliencePolicyProvider);
     }
 
     public Task<TResponse> RequestAsync<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData, CancellationToken cancellationToken = default) where TResponse : TransportResponse, new()
@@ -66,4 +83,15 @@ internal sealed class StubElasticsearch : IRequestInvoker
     public TResponse Request<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData) where TResponse : TransportResponse, new() => throw new NotSupportedException();
 
     public void Dispose() { }
+}
+
+/// <summary>
+/// Doesn't wait for delays.
+/// </summary>
+internal sealed class ImmediateTimeProvider : TimeProvider
+{
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        return base.CreateTimer(callback, state, dueTime > TimeSpan.Zero ? TimeSpan.Zero : dueTime, period);
+    }
 }

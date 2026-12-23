@@ -35,9 +35,8 @@ public class ElasticReindexer
     private readonly IResiliencePolicy _resiliencePolicy;
     private const string ID_FIELD = "id";
     private const int MAX_STATUS_FAILS = 10;
-
-    // Clients set the timestamps, so their clocks can be behind and their writes can arrive late.
-    private static readonly TimeSpan _catchUpMargin = TimeSpan.FromMinutes(5);
+    private const int MAX_LAST_PASSES = 5;
+    private const int CHANGES_PAGE_SIZE = 10_000;
 
     // Not the application's serializer, because its naming policy doesn't have to match the names Elasticsearch uses.
     private static readonly JsonSerializerOptions _taskSerializerOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -73,13 +72,13 @@ public class ElasticReindexer
     }
 
     /// <summary>
-    /// Copies <see cref="ReindexWorkItem.OldIndex"/> to <see cref="ReindexWorkItem.NewIndex"/>, moves the aliases to the new
-    /// index and, when <see cref="ReindexWorkItem.DeleteOld"/> is set, deletes the old index.
+    /// Copies <see cref="ReindexWorkItem.OldIndex"/> to <see cref="ReindexWorkItem.NewIndex"/>, which has to exist, moves the
+    /// aliases to the new index and, when <see cref="ReindexWorkItem.DeleteOld"/> is set, deletes the old index.
     /// </summary>
     /// <remarks>
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
-    /// if it is set. The old index is only deleted if no change was missed and the number of copied documents matches; otherwise
-    /// it is kept and a warning is logged. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex,
+    /// if it is set. A warning is logged if the old index still changes after that or the number of copied documents doesn't
+    /// match, and the old index is then never deleted. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex,
     /// unless the aliases have already moved.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
@@ -122,99 +121,156 @@ public class ElasticReindexer
         });
 
         _logger.LogInformation("Received reindex work item for {OldIndex} -> {NewIndex}", workItem.OldIndex, workItem.NewIndex);
-        if (await WasAlreadyReindexedAsync(workItem).AnyContext())
-        {
-            if (await OldIndexExistsAsync(workItem).AnyContext())
-                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"alias {workItem.Alias} has already moved, so copying the old index again could overwrite newer documents. If an earlier reindex failed after moving the alias, copy the missing documents before deleting the old index");
+        bool isNewIndexInUse = await HasAliasMovedAsync(workItem).AnyContext();
 
-            _logger.LogInformation("Reindex {OldIndex} -> {NewIndex} has already completed", workItem.OldIndex, workItem.NewIndex);
+        // With a start time the caller asks for the changes since then, which can also be copied after the alias has moved.
+        if (isNewIndexInUse && !workItem.StartUtc.HasValue)
+        {
+            await EnsureAlreadyReindexedAsync(workItem).AnyContext();
             await progressCallbackAsync(100, "Reindex already complete").AnyContext();
             return;
         }
 
-        var firstPassTime = _timeProvider.GetUtcNow().UtcDateTime;
-        var firstPassState = await GetWriteStateAsync(workItem.OldIndex).AnyContext();
+        if (!await IndexExistsAsync(workItem, workItem.NewIndex).AnyContext())
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the new index does not exist. Create it with its mappings first, because Elasticsearch would guess them from the documents");
+
+        var firstPassState = await GetWriteStateAsync(workItem).AnyContext();
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 85, workItem.StartUtc.HasValue ? CreateRangeQuery(workItem.TimestampField, workItem.StartUtc.Value) : null).AnyContext();
 
         // Catch up before moving the aliases so that the new index isn't missing the writes made during the first pass.
-        bool canCatchUp = !String.IsNullOrEmpty(workItem.TimestampField) || await HasObjectIdsAsync(workItem).AnyContext();
-        var catchUpTime = _timeProvider.GetUtcNow().UtcDateTime;
-        var catchUpState = await GetWriteStateAsync(workItem.OldIndex).AnyContext();
+        var catchUpState = await GetWriteStateAsync(workItem).AnyContext();
+        await CopyChangesAsync(workItem, progressCallbackAsync, 85, 90, firstPassState, catchUpState).AnyContext();
 
-        // The new index isn't in use yet, so the first catch-up can safely copy more than necessary. The last one can overwrite newer documents.
-        var catchUpQuery = canCatchUp ? CreateRangeQuery(workItem.TimestampField, firstPassTime.Subtract(_catchUpMargin)) : null;
-        var lastCatchUpQuery = canCatchUp ? CreateRangeQuery(workItem.TimestampField, catchUpTime.AddSeconds(-1)) : null;
-        if (canCatchUp)
-            await InternalReindexAsync(workItem, progressCallbackAsync, 85, 90, catchUpQuery).AnyContext();
-        else if (await HasUncopiedChangesAsync(workItem, firstPassState, catchUpState, null).AnyContext())
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the old index may have changed during the reindex, and its documents have neither a timestamp field nor ObjectId ids to find the changes by. Pause writes and run the reindex again");
-
+        // Once the new index is in use it also holds other documents, so its count doesn't tell what was copied.
         await RefreshAsync(workItem, workItem.NewIndex).AnyContext();
-        long? copiedCount = await CountAsync(workItem.NewIndex).AnyContext();
+        long? copiedCount = isNewIndexInUse ? null : await CountAsync(workItem.NewIndex).AnyContext();
 
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
         var aliases = await MoveAliasesAsync(workItem).AnyContext();
 
         // Writes accepted by the old index until now still need to be copied, so a failing callback can't stop the reindex anymore.
-        var reportProgressAsync = progressCallbackAsync;
-        progressCallbackAsync = async (progress, message) =>
+        progressCallbackAsync = LogProgressErrors(workItem, progressCallbackAsync);
+        if (aliases.Count > 0)
+            await progressCallbackAsync(92, $"Updated aliases: {String.Join(", ", aliases)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
+
+        await CopyLastChangesAsync(workItem, progressCallbackAsync, firstPassState, catchUpState, copiedCount).AnyContext();
+        await progressCallbackAsync(100, "Reindex complete").AnyContext();
+    }
+
+    /// <summary>
+    /// Copies what the old index accepted before its aliases moved and then deletes it, if requested and nothing was missed.
+    /// </summary>
+    private async Task CopyLastChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState firstPassState, WriteState catchUpState, long? copiedCount)
+    {
+        try
+        {
+            var copiedState = catchUpState;
+            bool hasChanged = false;
+            for (int pass = 0; pass < MAX_LAST_PASSES; pass++)
+            {
+                var currentState = await GetWriteStateAsync(workItem).AnyContext();
+                hasChanged = currentState.GetShardsChangedSince(copiedState).Any();
+                if (hasChanged)
+                {
+                    copiedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, copiedState, currentState).AnyContext();
+                    copiedState = currentState;
+                }
+                else if (pass > 0 || !currentState.GetShardsChangedSince(firstPassState).Any())
+                {
+                    break;
+                }
+
+                // The old index was in use, so writes that were already in progress when the aliases moved can still arrive.
+                await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider).AnyContext();
+            }
+
+            await progressCallbackAsync(97, "Copied the last changes").AnyContext();
+            long? oldCount = await CountAsync(workItem.OldIndex).AnyContext();
+            await progressCallbackAsync(98, $"Old Docs: {oldCount} Copied Docs: {copiedCount}").AnyContext();
+
+            if (hasChanged || oldCount is null || oldCount != copiedCount)
+                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because it may hold changes that were not copied. Still changing: {HasChanged}, Last copied: {CopiedUtc:O}, Old Docs: {OldCount}, Copied Docs: {CopiedCount}",
+                    workItem.OldIndex, workItem.NewIndex, hasChanged, copiedState.Time, oldCount, copiedCount);
+            else if (workItem.DeleteOld)
+                await DeleteOldIndexAsync(workItem, progressCallbackAsync).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"the aliases have moved, but changes made to the old index since {catchUpState.Time:O} may be missing from the new index. {ex.Message}", ex);
+        }
+    }
+
+    private Func<int, string?, Task> LogProgressErrors(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync)
+    {
+        return async (progress, message) =>
         {
             try
             {
-                await reportProgressAsync(progress, message).AnyContext();
+                await progressCallbackAsync(progress, message).AnyContext();
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Error reporting reindex progress for {OldIndex} -> {NewIndex}: {Message}", workItem.OldIndex, workItem.NewIndex, ex.Message);
             }
         };
-
-        if (aliases.Count > 0)
-            await progressCallbackAsync(92, $"Updated aliases: {String.Join(", ", aliases)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
-
-        var aliasMovedState = await GetWriteStateAsync(workItem.OldIndex).AnyContext();
-        if (canCatchUp)
-        {
-            TaskReindexResult lastPassResult;
-            try
-            {
-                lastPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 92, 96, lastCatchUpQuery).AnyContext();
-            }
-            catch (Exception ex)
-            {
-                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"the aliases have moved, but documents written to the old index since {catchUpTime:O} may be missing from the new index. {ex.Message}", ex);
-            }
-
-            copiedCount += lastPassResult.Created;
-            await progressCallbackAsync(97, $"Total: {lastPassResult.Total:N0} Completed: {lastPassResult.Completed:N0}").AnyContext();
-        }
-
-        if (workItem.DeleteOld)
-        {
-            // Not every change is found by its timestamp or id, for example a patch that leaves the timestamp alone.
-            bool isEverythingCopied = !await HasUncopiedChangesAsync(workItem, firstPassState, aliasMovedState, catchUpQuery).AnyContext()
-                && !await HasUncopiedChangesAsync(workItem, catchUpState, aliasMovedState, lastCatchUpQuery).AnyContext()
-                && !await HasUncopiedChangesAsync(workItem, aliasMovedState, await GetWriteStateAsync(workItem.OldIndex).AnyContext(), null).AnyContext();
-            await DeleteOldIndexAsync(workItem, progressCallbackAsync, isEverythingCopied, copiedCount).AnyContext();
-        }
-
-        await progressCallbackAsync(100, "Reindex complete").AnyContext();
     }
 
-    private async Task DeleteOldIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, bool isEverythingCopied, long? copiedCount)
+    /// <summary>
+    /// Copies the documents that changed in the old index between the two states and returns how many of them are new.
+    /// Unlike timestamps and ids, sequence numbers also reveal late writes and updates, but not deletes.
+    /// </summary>
+    private async Task<long> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, WriteState before, WriteState after)
     {
-        // The new index is already in use, so compare what was copied rather than what it holds now.
-        long? oldCount = await CountAsync(workItem.OldIndex).AnyContext();
-        await progressCallbackAsync(98, $"Old Docs: {oldCount} Copied Docs: {copiedCount}").AnyContext();
-
-        if (!isEverythingCopied || oldCount is null || oldCount != copiedCount)
+        long created = 0;
+        foreach (int shard in after.GetShardsChangedSince(before))
         {
-            _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because it may hold changes that were not copied. Every change copied: {IsEverythingCopied}, Old Docs: {OldCount}, Copied Docs: {CopiedCount}",
-                workItem.OldIndex, workItem.NewIndex, isEverythingCopied, oldCount, copiedCount);
-            return;
+            long copiedSequenceNumber = before.Shards[shard].GlobalCheckpoint;
+            while (copiedSequenceNumber < after.Shards[shard].MaxSequenceNumber)
+            {
+                var changes = await GetChangesAsync(workItem, shard, copiedSequenceNumber).AnyContext();
+                if (changes.Count is 0)
+                    break;
+
+                var query = new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(changes.Select(c => c.Id)) };
+                var result = await InternalReindexAsync(workItem, progressCallbackAsync, startProgress, endProgress, query).AnyContext();
+                created += result.Created;
+                copiedSequenceNumber = changes.Last().SeqNo!.Value;
+            }
         }
 
+        return created;
+    }
+
+    /// <summary>
+    /// Returns the next documents of a shard that were written after the sequence number. Every shard has its own sequence
+    /// numbers, and a reindex can't be limited to one shard.
+    /// </summary>
+    private async Task<IReadOnlyCollection<Hit<object>>> GetChangesAsync(ReindexWorkItem workItem, int shard, long sequenceNumber)
+    {
+        return await _resiliencePolicy.ExecuteAsync(async ct =>
+        {
+            // A search only sees refreshed documents.
+            await RefreshAsync(workItem, workItem.OldIndex).AnyContext();
+
+            var response = await _client.SearchAsync<object>(d => d
+                .Indices(workItem.OldIndex)
+                .Preference($"_shards:{shard}")
+                .Query(new NumberRangeQuery("_seq_no") { Gt = sequenceNumber })
+                .Sort(s => s.Field("_seq_no", f => f.Order(SortOrder.Asc)))
+                .Source(false)
+                .SeqNoPrimaryTerm()
+                .Size(CHANGES_PAGE_SIZE), ct).AnyContext();
+            _logger.LogRequest(response);
+            if (!response.IsValidResponse || response.TimedOut || response.Shards.Failed > 0)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not read which documents of the old index changed"), response.OriginalException());
+
+            return response.Hits;
+        }).AnyContext();
+    }
+
+    private async Task DeleteOldIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync)
+    {
         var response = await _client.Indices.DeleteAsync(Indices.Index(workItem.OldIndex)).AnyContext();
         if (response.IsValidResponse)
         {
@@ -230,7 +286,7 @@ public class ElasticReindexer
 
     private async Task<TaskReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, Query? query)
     {
-        var taskId = await _resiliencePolicy.ExecuteAsync(async ct => await StartReindexTaskAsync(workItem, query, ct).AnyContext()).AnyContext();
+        var taskId = await StartReindexTaskAsync(workItem, query).AnyContext();
         _logger.LogInformation("Reindex Task Id: {ReindexTaskId}", taskId.FullyQualifiedId);
 
         TaskWithReindexResponse task;
@@ -256,7 +312,7 @@ public class ElasticReindexer
         if (task.Response.Failures is { Count: > 0 } failures)
         {
             await RecordFailuresAsync(workItem, failures).AnyContext();
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} document(s) could not be copied, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Cause?.Reason}");
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}");
         }
 
         // A canceled or timed out task also completes, without reporting an error.
@@ -266,20 +322,54 @@ public class ElasticReindexer
         return task.Response;
     }
 
-    private async Task<TaskId> StartReindexTaskAsync(ReindexWorkItem workItem, Query? query, CancellationToken cancellationToken)
+    /// <summary>
+    /// Starts a copy. This is only tried again if Elasticsearch refused the request. Without a clear answer the copy may already
+    /// have finished, and another one would replace documents that were changed in the new index since.
+    /// </summary>
+    private async Task<TaskId> StartReindexTaskAsync(ReindexWorkItem workItem, Query? query)
     {
-        // This also stops a task that was started by an earlier attempt whose response was lost.
-        await CancelRunningReindexTasksAsync(workItem).AnyContext();
+        ReindexIncompleteException? failure = null;
+        var taskId = await _resiliencePolicy.ExecuteAsync(async ct =>
+        {
+            await CancelRunningReindexTasksAsync(workItem).AnyContext();
 
-        // A reindex only sees refreshed documents.
-        await RefreshAsync(workItem, workItem.OldIndex).AnyContext();
+            // A reindex only sees refreshed documents.
+            await RefreshAsync(workItem, workItem.OldIndex).AnyContext();
 
+            ReindexResponse response;
+            try
+            {
+                response = await SendReindexRequestAsync(workItem, query, ct).AnyContext();
+            }
+            catch (Exception ex)
+            {
+                failure = new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"Elasticsearch did not confirm that the reindex started. {ex.Message}", ex);
+                return null;
+            }
+
+            if (response.Task is not null)
+                return response.Task;
+
+            failure = new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("Elasticsearch did not confirm that the reindex started"), response.OriginalException());
+            if (response.ElasticsearchServerError?.Status is 429 or 503)
+                throw failure;
+
+            return null;
+        }).AnyContext();
+
+        return taskId ?? throw failure!;
+    }
+
+    private async Task<ReindexResponse> SendReindexRequestAsync(ReindexWorkItem workItem, Query? query, CancellationToken cancellationToken)
+    {
+        var settings = _client.ElasticsearchClientSettings;
+        var node = settings.NodePool.CreateView().First(settings.NodePredicate ?? settings.ProductRegistration.NodePredicate);
         var response = await _client.ReindexAsync(d =>
         {
             d.Source(src =>
             {
                 src.Indices(workItem.OldIndex);
-                if (query != null)
+                if (query is not null)
                     src.Query(query);
                 if (workItem.ReindexBatchSize.HasValue)
                     src.Size(workItem.ReindexBatchSize.Value);
@@ -287,6 +377,9 @@ public class ElasticReindexer
             d.Dest(dest => dest.Index(workItem.NewIndex));
             d.Conflicts(Conflicts.Proceed);
             d.WaitForCompletion(false);
+
+            // Without an answer the client would otherwise send the request again to another node. It ignores MaxRetries here.
+            d.RequestConfiguration(c => c.ForceNode(node.Uri));
 
             if (workItem.ReindexRequestsPerSecond.HasValue)
                 d.RequestsPerSecond(workItem.ReindexRequestsPerSecond.Value);
@@ -296,13 +389,11 @@ public class ElasticReindexer
         }, cancellationToken).AnyContext();
 
         if (response.Task is null)
-        {
             _logger.LogErrorRequest(response, "Reindex failed to start");
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("Elasticsearch did not start the reindex"), response.OriginalException());
-        }
+        else
+            _logger.LogRequest(response);
 
-        _logger.LogRequest(response);
-        return response.Task;
+        return response;
     }
 
     private async Task<TaskWithReindexResponse> WaitForReindexTaskAsync(ReindexWorkItem workItem, TaskId taskId, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress)
@@ -402,7 +493,7 @@ public class ElasticReindexer
     private async Task RecordFailuresAsync(ReindexWorkItem workItem, IReadOnlyCollection<BulkIndexByScrollFailure> failures)
     {
         foreach (var failure in failures)
-            _logger.LogError("Error reindexing document {Index}/{Id}: [{Status}] {Message}", workItem.OldIndex, failure.Id, failure.Status, failure.Cause?.Reason);
+            _logger.LogError("Error reindexing document {Index}/{Id}: [{Status}] {Message}", workItem.OldIndex, failure.Id, failure.Status, failure.Message);
 
         if (!await CreateFailureIndexAsync(workItem).AnyContext())
             return;
@@ -553,26 +644,35 @@ public class ElasticReindexer
         }
 
         if (aliases.Except(newIndexAliases).Any())
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not update aliases"), response.OriginalException());
+        {
+            // Without a clear refusal, the update may still be applied later.
+            bool isRefused = response.ElasticsearchServerError is { Status: >= 400 and < 500 };
+            string reason = isRefused ? "could not update aliases" : "the aliases may have moved, check which index they point to";
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage(reason), response.OriginalException());
+        }
 
         return aliases;
     }
 
     /// <summary>
-    /// Returns true if the new index already has the alias, or if the old index lost its aliases to another index.
+    /// Returns true if the new index already has the alias, or if the old index is gone and another index has it.
     /// </summary>
-    private async Task<bool> WasAlreadyReindexedAsync(ReindexWorkItem workItem)
+    private async Task<bool> HasAliasMovedAsync(ReindexWorkItem workItem)
     {
         if (String.IsNullOrEmpty(workItem.Alias))
             return false;
 
         var indexes = await GetAliasesAsync(workItem, new GetAliasRequest(Names.Parse(workItem.Alias))).AnyContext();
-
-        // With a start time the caller asks for the changes since then, which can also be copied after the alias has moved.
         if (indexes.ContainsKey(workItem.NewIndex))
-            return !workItem.StartUtc.HasValue;
+            return true;
 
-        return indexes.Count > 0 && (await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext()).Count == 0;
+        if (indexes.Count is 0 || (await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext()).Count > 0)
+            return false;
+
+        if (await IndexExistsAsync(workItem, workItem.OldIndex).AnyContext())
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"alias {workItem.Alias} points to {String.Join(", ", indexes.Keys)}, which is neither the old nor the new index");
+
+        return true;
     }
 
     private async Task<List<string>> GetIndexAliasesAsync(ReindexWorkItem workItem, string index)
@@ -601,14 +701,29 @@ public class ElasticReindexer
         throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not read aliases"), response.OriginalException());
     }
 
-    private async Task<bool> OldIndexExistsAsync(ReindexWorkItem workItem)
+    private async Task EnsureAlreadyReindexedAsync(ReindexWorkItem workItem)
     {
-        var response = await _client.Indices.ExistsAsync(workItem.OldIndex).AnyContext();
+        if (!await IndexExistsAsync(workItem, workItem.OldIndex).AnyContext())
+        {
+            _logger.LogInformation("Reindex {OldIndex} -> {NewIndex} has already completed", workItem.OldIndex, workItem.NewIndex);
+            return;
+        }
+
+        if (workItem.DeleteOld)
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"alias {workItem.Alias} has already moved, so copying the old index again could overwrite newer documents. If an earlier reindex failed after moving the alias, copy the missing documents before deleting the old index");
+
+        _logger.LogWarning("Not reindexing {OldIndex} -> {NewIndex} because alias {Alias} has already moved. If an earlier reindex failed after moving the alias, copy the missing documents from the old index",
+            workItem.OldIndex, workItem.NewIndex, workItem.Alias);
+    }
+
+    private async Task<bool> IndexExistsAsync(ReindexWorkItem workItem, string index)
+    {
+        var response = await _client.Indices.ExistsAsync(index).AnyContext();
         _logger.LogRequest(response);
         if (response.ApiCallDetails.HasSuccessfulStatusCode || response.ApiCallDetails.HttpStatusCode is 404)
             return response.Exists;
 
-        throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not check if the old index exists"), response.OriginalException());
+        throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not check if {index} exists"), response.OriginalException());
     }
 
     private async Task RefreshAsync(ReindexWorkItem workItem, string index)
@@ -619,16 +734,9 @@ public class ElasticReindexer
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not refresh {index}"), response.OriginalException());
     }
 
-    private async Task<long?> CountAsync(string index, Query? query = null, string? preference = null)
+    private async Task<long?> CountAsync(string index)
     {
-        var response = await _client.CountAsync<object>(d =>
-        {
-            d.Indices(index);
-            if (query is not null)
-                d.Query(query);
-            if (preference is not null)
-                d.Preference(preference);
-        }).AnyContext();
+        var response = await _client.CountAsync<object>(d => d.Indices(index)).AnyContext();
         _logger.LogRequest(response);
         if (response.IsValidResponse && response.Shards.Failed == 0)
             return response.Count;
@@ -638,45 +746,27 @@ public class ElasticReindexer
     }
 
     /// <summary>
-    /// Returns true if the old index changed between the two states, unless <paramref name="catchUpQuery"/> matches every changed document.
+    /// Returns how far every shard of the old index has been written.
     /// </summary>
-    private async Task<bool> HasUncopiedChangesAsync(ReindexWorkItem workItem, List<(string Shard, long SequenceNumber)>? before, List<(string Shard, long SequenceNumber)>? after, Query? catchUpQuery)
+    private async Task<WriteState> GetWriteStateAsync(ReindexWorkItem workItem)
     {
-        if (before is null || after is null)
-            return true;
-
-        foreach (var (shard, sequenceNumber) in before.Except(after))
+        return await _resiliencePolicy.ExecuteAsync(async ct =>
         {
-            if (catchUpQuery is null)
-                return true;
+            var time = _timeProvider.GetUtcNow().UtcDateTime;
+            var response = await _client.Indices.StatsAsync(s => s.Indices(workItem.OldIndex).Level(Level.Shards), ct).AnyContext();
+            _logger.LogRequest(response);
 
-            var query = new BoolQuery
+            // A primary shard that isn't available is missing from the response. It makes the index red.
+            if (response.IsValidResponse && response.Shards.Failed == 0 && response.Indices is { Count: 1 } indices
+                && indices.Values.First() is { Health: not HealthStatus.Red, Shards.Count: > 0 } index)
             {
-                Filter = [new NumberRangeQuery("_seq_no") { Gt = sequenceNumber }],
-                MustNot = [catchUpQuery]
-            };
-            if (await CountAsync(workItem.OldIndex, query, $"_shards:{shard}").AnyContext() is not 0)
-                return true;
-        }
+                var sequenceNumbers = index.Shards.OrderBy(s => Int32.Parse(s.Key)).Select(s => s.Value.FirstOrDefault(c => c.Routing is { Primary: true })?.SeqNo).ToList();
+                if (!sequenceNumbers.Contains(null))
+                    return new WriteState(time, sequenceNumbers.Select(s => new ShardWriteState(s!.MaxSeqNo, s.GlobalCheckpoint)).ToList());
+            }
 
-        return false;
-    }
-
-    /// <summary>
-    /// Returns the highest sequence number of each shard, which increases with every write including deletes, or null if it can't be determined.
-    /// </summary>
-    private async Task<List<(string Shard, long SequenceNumber)>?> GetWriteStateAsync(string index)
-    {
-        var response = await _client.Indices.StatsAsync(s => s.Indices(index).Level(Level.Shards)).AnyContext();
-        _logger.LogRequest(response);
-
-        var shards = response.IsValidResponse && response.Indices is not null && response.Indices.TryGetValue(index, out var stats) ? stats.Shards : null;
-        var sequenceNumbers = shards?.Select(s => (Shard: s.Key, SequenceNumber: s.Value.FirstOrDefault(c => c.Routing is { Primary: true })?.SeqNo?.MaxSeqNo)).ToList();
-        if (sequenceNumbers is { Count: > 0 } && sequenceNumbers.All(s => s.SequenceNumber.HasValue))
-            return sequenceNumbers.Select(s => (s.Shard, s.SequenceNumber.GetValueOrDefault())).ToList();
-
-        _logger.LogWarning("Failed to get the sequence numbers of {Index}: {Error}", index, response.ElasticsearchServerError);
-        return null;
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not read the sequence numbers of the old index"), response.OriginalException());
+        }).AnyContext();
     }
 
     private Query CreateRangeQuery(string? timestampField, DateTime start)
@@ -686,21 +776,6 @@ public class ElasticReindexer
             return descriptor.Range(dr => dr.Date(drr => drr.Field(timestampField).Gte(start)));
 
         return descriptor.Range(dr => dr.Term(tr => tr.Field(ID_FIELD).Gte(ObjectId.GenerateNewId(start).ToString())));
-    }
-
-    private async Task<bool> HasObjectIdsAsync(ReindexWorkItem workItem)
-    {
-        var response = await _client.SearchAsync<IDictionary<string, object>>(d => d
-            .Indices(workItem.OldIndex)
-            .Source(new SourceConfig(false))
-            .Size(1)
-        ).AnyContext();
-
-        _logger.LogRequest(response);
-        if (!response.IsValidResponse)
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not check if the old index uses ObjectId ids"), response.OriginalException());
-
-        return response.Hits.Count == 0 || ObjectId.TryParse(response.Hits.First().Id, out _);
     }
 
     private int CalculateProgress(long total, long completed, int startProgress = 0, int endProgress = 100)
@@ -776,6 +851,19 @@ public class ElasticReindexer
         return throttledTimeout > DefaultNoProgressTimeout ? throttledTimeout : DefaultNoProgressTimeout;
     }
 
+    private record WriteState(DateTime Time, IReadOnlyList<ShardWriteState> Shards)
+    {
+        /// <summary>Returns the shards with writes that a copy made after <paramref name="earlier"/> may have missed.</summary>
+        public IEnumerable<int> GetShardsChangedSince(WriteState earlier)
+        {
+            return Enumerable.Range(0, Shards.Count).Where(shard => Shards[shard].MaxSequenceNumber > earlier.Shards[shard].GlobalCheckpoint);
+        }
+    }
+
+    /// <param name="MaxSequenceNumber">The sequence number of the latest write. Every write in a shard gets the next one.</param>
+    /// <param name="GlobalCheckpoint">Every write up to this sequence number has reached the replicas too, which a copy may read from.</param>
+    private record ShardWriteState(long MaxSequenceNumber, long GlobalCheckpoint);
+
     private record TaskWithReindexResponse
     {
         public bool Completed { get; init; }
@@ -823,7 +911,15 @@ public class ElasticReindexer
 
     private record BulkIndexByScrollFailure
     {
+        /// <summary>Why a document could not be written.</summary>
         public Error? Cause { get; init; }
+
+        /// <summary>Why a shard could not be read.</summary>
+        public Error? Reason { get; init; }
+
+        [JsonIgnore]
+        public string? Message => (Cause ?? Reason)?.Reason;
+
         public string? Id { get; init; }
         public string? Index { get; init; }
         public int Status { get; init; }
