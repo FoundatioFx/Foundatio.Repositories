@@ -1356,10 +1356,13 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(SearchAfterPagingMode.Live, false)]
-    [InlineData(SearchAfterPagingMode.Live, true)]
-    [InlineData(SearchAfterPagingMode.PointInTime, true)]
-    public async Task FindAsync_WithUnmappedIdAndCursorThatRequiresUniqueId_ThrowsDocumentException(SearchAfterPagingMode mode, bool searchBefore)
+    [InlineData("date", SearchAfterPagingMode.Live, false)]
+    [InlineData("date", SearchAfterPagingMode.Live, true)]
+    [InlineData("date", SearchAfterPagingMode.PointInTime, true)]
+    [InlineData("date id", SearchAfterPagingMode.Live, false)]
+    [InlineData("date id", SearchAfterPagingMode.Live, true)]
+    [InlineData("date id", SearchAfterPagingMode.PointInTime, true)]
+    public async Task FindAsync_WithUnmappedIdAndCursorThatRequiresUniqueId_ThrowsDocumentException(string sort, SearchAfterPagingMode mode, bool searchBefore)
     {
         // Arrange
         var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -1368,7 +1371,7 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         // Act & Assert
         // Every document has the same date, so paging without a unique id would silently skip rows.
         await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.FindAsync(
-            q => q.Index(utcDate, utcDate).SortAscending(e => e.Date),
+            q => q.Index(utcDate, utcDate).SortExpression(sort),
             o =>
             {
                 o.PageLimit(1).SearchAfterPaging(mode);

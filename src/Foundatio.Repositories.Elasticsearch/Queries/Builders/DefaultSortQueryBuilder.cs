@@ -33,22 +33,16 @@ public class DefaultSortQueryBuilder : IElasticQueryBuilder
     }
 
     /// <summary>
-    /// Appends an id sort unless <paramref name="sortFields"/> already contains one.
+    /// Appends an id sort unless <paramref name="sortFields"/> already contains one, and makes it reject an unmapped id if a cursor needs it.
     /// </summary>
     internal static void EnsureIdSort<T>(QueryBuilderContext<T> ctx, List<SortOptions> sortFields) where T : class, new()
     {
         var resolver = ctx.GetMappingResolver();
-        string idField = resolver.GetSortFieldName(resolver.GetResolvedField(Id)) ?? "_id";
+        string idField = resolver.GetNonAnalyzedFieldName(resolver.GetResolvedField(Id), ElasticMapping.KeywordFieldName) ?? "_id";
 
         // Elasticsearch rejects a sort on text, but a missing keyword sub-field is handled like an unmapped id below.
         if (resolver.GetMappingProperty(idField, followAlias: true) is TextProperty { Fielddata: not true })
             idField += ".keyword";
-
-        foreach (var sort in sortFields)
-        {
-            if (sort?.Field?.Field is { } field && String.Equals(resolver.GetSortFieldName(field), idField, StringComparison.Ordinal))
-                return;
-        }
 
         // Indexes created outside this library (e.g. by Logstash) may not map id. The code mapping can't reveal that, so
         // let Elasticsearch treat id as missing on those shards instead of failing them. Live and backward cursors skip or
@@ -56,6 +50,10 @@ public class DefaultSortQueryBuilder : IElasticQueryBuilder
         bool requiresUniqueId = ctx.Options.ShouldUseSearchAfterPaging()
             && (ctx.Options.GetSearchAfterPagingMode() is SearchAfterPagingMode.Live || ctx.Options.HasSearchBefore());
 
-        sortFields.Add(new FieldSort { Field = idField, UnmappedType = requiresUniqueId ? null : FieldType.Keyword });
+        var idSort = sortFields.Find(s => s?.Field?.Field is { } field && String.Equals(resolver.GetSortFieldName(field), idField, StringComparison.Ordinal))?.Field;
+        if (idSort is null)
+            sortFields.Add(new FieldSort { Field = idField, UnmappedType = requiresUniqueId ? null : FieldType.Keyword });
+        else if (requiresUniqueId)
+            idSort.UnmappedType = null;
     }
 }
