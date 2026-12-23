@@ -3167,7 +3167,8 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     [Theory]
     [InlineData(0, 7, 3)]
     [InlineData(1, 10, 0)]
-    public async Task RemoveAllAsync_DeleteByQuery_RetriesVersionConflictsWithinBudget(int retries, long expectedDeleted, long expectedRemaining)
+    [InlineData(null, 10, 0)]
+    public async Task RemoveAllAsync_DeleteByQuery_RetriesVersionConflictsWithinBudget(int? retries, long expectedDeleted, long expectedRemaining)
     {
         Log.Reset();
         Log.SetLogLevel<IdentityWithNoCachingRepository>(LogLevel.Trace);
@@ -3185,7 +3186,7 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         _messageBus.ResetMessagesSent();
 
         // Act: each pass refreshes when it finishes, so a second pass sees the patched versions and deletes them.
-        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency().Retry(retries));
+        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => retries is null ? o.ImmediateConsistency() : o.ImmediateConsistency().Retry(retries.Value));
 
         // Assert
         Assert.Equal(expectedDeleted, deleted);
