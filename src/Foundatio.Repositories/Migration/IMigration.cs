@@ -1,6 +1,12 @@
-﻿using System.Threading;
+﻿using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Lock;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 
 namespace Foundatio.Repositories.Migrations;
@@ -65,5 +71,25 @@ public static class MigrationExtensions
     public static string? GetId(this IMigration migration)
     {
         return migration.MigrationType != MigrationType.Repeatable ? migration.Version.ToString() : migration.GetType().FullName;
+    }
+
+    /// <summary>
+    /// Registers every public <see cref="IMigration"/> in the assembly as a singleton. A <see cref="MigrationManager"/>
+    /// that had no migrations added to it runs the registered ones.
+    /// </summary>
+    /// <exception cref="ReflectionTypeLoadException">
+    /// Some types in the assembly can't be loaded, so a migration could be missed. Register each migration as
+    /// <see cref="IMigration"/> instead.
+    /// </exception>
+    [RequiresUnreferencedCode("Migrations found by scanning an assembly might be trimmed. Register each migration as IMigration instead.")]
+    public static IServiceCollection AddMigrationsFromAssembly(this IServiceCollection services, Assembly assembly)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(assembly);
+
+        foreach (var migrationType in assembly.GetTypes().Where(t => t.IsVisible && MigrationManager.IsMigration(t)))
+            services.TryAddEnumerable(ServiceDescriptor.Singleton(typeof(IMigration), migrationType));
+
+        return services;
     }
 }
