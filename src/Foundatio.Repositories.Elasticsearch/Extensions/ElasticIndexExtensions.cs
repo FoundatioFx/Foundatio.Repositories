@@ -73,7 +73,8 @@ public static class ElasticIndexExtensions
 
         if (!response.IsValidResponse)
         {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+            // A missing index has no results, but a missing point in time expired before paging finished.
+            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404 && !options.ShouldUseSearchAfterPagingPointInTime())
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
@@ -311,12 +312,11 @@ public static class ElasticIndexExtensions
         ArgumentNullException.ThrowIfNull(serializer);
 
         if (!response.IsValidResponse)
-        {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
-                return new FindResults<T>();
-
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
-        }
+
+        // The scroll has already moved past the documents of a failed shard, so they can't be read by retrying.
+        if (response.Shards is { Failed: > 0 })
+            throw new DocumentException($"Error while searching: {response.Shards.Failed} of {response.Shards.Total} shards failed while scrolling");
 
         int limit = options.GetLimit();
         var docs = response.Hits.Take(limit).ToFindHits().ToList();

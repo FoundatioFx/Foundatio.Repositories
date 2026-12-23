@@ -1355,14 +1355,40 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal([0, 1, 2, 3, 4], (await GetAllValuesAsync(results)).Order());
     }
 
+    [Fact]
+    public async Task FindAsync_WithPointInTimeAndUnmappedId_PagesBackward()
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await using var index = await CreateIndexWithoutIdMappingAsync(utcDate, 3);
+        var first = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate), o => o.PageLimit(1).SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+        string? pointInTimeId = first.GetPointInTimeId();
+
+        try
+        {
+            var second = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate), o => o.PageLimit(1)
+                .SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(pointInTimeId).SearchAfterToken(first.GetSearchAfterToken(), _serializer));
+
+            // Act
+            var backToFirst = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate), o => o.PageLimit(1)
+                .SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(pointInTimeId).SearchBeforeToken(second.GetSearchBeforeToken(), _serializer));
+
+            // Assert
+            Assert.NotEqual(Assert.Single(first.Documents).Value, Assert.Single(second.Documents).Value);
+            Assert.Equal(Assert.Single(first.Documents).Value, Assert.Single(backToFirst.Documents).Value);
+        }
+        finally
+        {
+            await ((ISupportPointInTime)_dailyRepository).ClosePointInTimeAsync(pointInTimeId);
+        }
+    }
+
     [Theory]
-    [InlineData("date", SearchAfterPagingMode.Live, false)]
-    [InlineData("date", SearchAfterPagingMode.Live, true)]
-    [InlineData("date", SearchAfterPagingMode.PointInTime, true)]
-    [InlineData("date id", SearchAfterPagingMode.Live, false)]
-    [InlineData("date id", SearchAfterPagingMode.Live, true)]
-    [InlineData("date id", SearchAfterPagingMode.PointInTime, true)]
-    public async Task FindAsync_WithUnmappedIdAndCursorThatRequiresUniqueId_ThrowsDocumentException(string sort, SearchAfterPagingMode mode, bool searchBefore)
+    [InlineData("date", false)]
+    [InlineData("date", true)]
+    [InlineData("date id", false)]
+    [InlineData("date id", true)]
+    public async Task FindAsync_WithLivePagingAndUnmappedId_ThrowsDocumentException(string sort, bool searchBefore)
     {
         // Arrange
         var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -1374,7 +1400,7 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
             q => q.Index(utcDate, utcDate).SortExpression(sort),
             o =>
             {
-                o.PageLimit(1).SearchAfterPaging(mode);
+                o.PageLimit(1).SearchAfterPaging();
                 return searchBefore ? o.SearchBefore(utcDate.AddDays(1).ToString("O"), "id") : o;
             }));
     }

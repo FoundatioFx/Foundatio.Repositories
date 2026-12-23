@@ -42,6 +42,7 @@ namespace Foundatio.Repositories
 
         public static T PointInTimeId<T>(this T options, string? pointInTimeId) where T : ICommandOptions
         {
+            options.Values.Remove(RepoOwnedPointInTimeKey);
             if (!String.IsNullOrEmpty(pointInTimeId))
                 options.Values.Set(PointInTimeIdKey, pointInTimeId);
             else
@@ -61,6 +62,7 @@ namespace Foundatio.Repositories
             if (values != null && values.Count(v => v != null) > 0)
             {
                 options.Values.Set(SearchAfterKey, values);
+                options.Values.Remove(SearchBeforeKey);
             }
             else
             {
@@ -77,7 +79,10 @@ namespace Foundatio.Repositories
             {
                 object[]? values = FindHitExtensions.DecodeSortToken(searchAfterToken, serializer);
                 if (values is not null)
+                {
                     options.Values.Set(SearchAfterKey, values);
+                    options.Values.Remove(SearchBeforeKey);
+                }
             }
             else
             {
@@ -93,6 +98,7 @@ namespace Foundatio.Repositories
             if (values != null && values.Count(v => v != null) > 0)
             {
                 options.Values.Set(SearchBeforeKey, values);
+                options.Values.Remove(SearchAfterKey);
             }
             else
             {
@@ -109,7 +115,10 @@ namespace Foundatio.Repositories
             {
                 object[]? values = FindHitExtensions.DecodeSortToken(searchBeforeToken, serializer);
                 if (values is not null)
+                {
                     options.Values.Set(SearchBeforeKey, values);
+                    options.Values.Remove(SearchAfterKey);
+                }
             }
             else
             {

@@ -107,13 +107,27 @@ public static class FindHitExtensions
             return null;
 
         // SortOptions is a discriminated union - we need to reverse the order on the underlying variant
-        if (sort.Field != null)
+        if (sort.Field is { } field)
         {
-            sort.Field.Order = !sort.Field.Order.HasValue || sort.Field.Order == SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
+            var order = field.Order ?? (field.Field.Name is "_score" ? SortOrder.Desc : SortOrder.Asc);
+            if (field.Field.Name is not ("_score" or "_doc" or "_shard_doc"))
+            {
+                // The order decides which value of an array is compared, and missing values are last in either order.
+                // Pin both so the reversed sort is the exact opposite.
+                field.Mode ??= order is SortOrder.Asc ? SortMode.Min : SortMode.Max;
+                field.Missing = field.Missing switch
+                {
+                    null or "_last" => "_first",
+                    "_first" => "_last",
+                    _ => field.Missing
+                };
+            }
+
+            field.Order = order is SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
         }
         else if (sort.Score != null)
         {
-            sort.Score.Order = !sort.Score.Order.HasValue || sort.Score.Order == SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
+            sort.Score.Order = sort.Score.Order is SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
         }
         else if (sort.Doc != null)
         {

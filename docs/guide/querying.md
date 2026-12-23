@@ -391,7 +391,7 @@ var nextResults = await repository.FindAsync(
 ```
 
 If any shard fails or the query reaches its `Timeout()`, the search throws a `DocumentException` instead of returning
-a partial page, because the next page would start after the missing documents.
+a partial page, because the next page would start after the missing documents. The same applies to snapshot paging.
 
 > [!WARNING]
 > **Avoid unstable sort keys (`_doc`, `_score`) with search after paging.** These keys are only
@@ -413,6 +413,16 @@ a partial page, because the next page would start after the missing documents.
 > Note: the repository always appends the document id as a tiebreaker, so a query with no explicit
 > sort is safe. The danger is an explicit unstable sort key in `Live` mode.
 
+#### Point-in-time and snapshot lifetime
+
+The repository closes a point-in-time or snapshot that it opened when you read the last page, when `BatchProcessAsync` stops
+early, or when the query that opened it fails. If you stop paging early yourself, it stays open until its keep-alive ends,
+one minute after the last page by default. You can close a point-in-time sooner with
+`ISupportPointInTime.ClosePointInTimeAsync`. The repository never closes one that you pass to `PointInTimeId()`.
+
+If a point-in-time or snapshot expires before paging finishes, `NextPageAsync` throws a `DocumentException`. Increase the
+keep-alive with `SnapshotPagingLifetime()` if processing a page takes longer.
+
 #### Indexes without an `id` mapping
 
 An index created outside the library, for example by Logstash, may not map `id`. The repository can still query it:
@@ -420,10 +430,10 @@ Elasticsearch treats the missing `id` as empty, and documents with equal sort va
 
 Reading more than one page by page number can therefore repeat or miss documents. A point-in-time or a snapshot avoids that.
 
-Cursors need a unique tiebreaker, so `Live` search-after paging and `SearchBefore` throw a `DocumentException` rather than
+Cursors need a unique tiebreaker, so `Live` search-after paging in either direction throws a `DocumentException` rather than
 skip or repeat documents, even if only some of the queried indexes don't map `id`. `BatchProcessAsync` uses `Live` paging by
 default, and so do `RemoveAllAsync` and `PatchAllAsync` when they read documents first. Page these indexes with a
-point-in-time or a snapshot instead:
+point-in-time, which has its own tiebreaker, or a snapshot instead:
 
 ```csharp
 var results = await repository.FindAsync(

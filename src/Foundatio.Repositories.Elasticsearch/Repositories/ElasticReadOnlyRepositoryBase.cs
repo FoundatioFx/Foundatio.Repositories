@@ -407,8 +407,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     {
         options = ConfigureOptions(options?.As<T>());
         var pagingStrategy = GetPagingStrategy(options);
-        // don't use caching with paged modes.
-        bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal;
+        // don't use caching with paged modes or cursors, which aren't part of the cache key.
+        bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal && !options.HasSearchAfter() && !options.HasSearchBefore();
 
         await OnBeforeQueryAsync(query, options, typeof(TResult)).AnyContext();
 
@@ -427,88 +427,89 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             }
         }
 
-        if (options.HasAsyncQueryId())
+        string? openedPointInTimeId = null;
+        string? openedScrollId = null;
+        try
         {
-            var queryId = options.GetAsyncQueryId();
-            ArgumentException.ThrowIfNullOrEmpty(queryId);
-
-            var response = await _client.AsyncSearch.GetAsync<TResult>(queryId, s =>
+            if (options.HasAsyncQueryId())
             {
-                if (options.HasAsyncQueryWaitTime())
-                    s.WaitForCompletionTimeout(options.GetAsyncQueryWaitTime());
-            }).AnyContext();
+                var queryId = options.GetAsyncQueryId();
+                ArgumentException.ThrowIfNullOrEmpty(queryId);
 
-            if (options.ShouldAutoDeleteAsyncQuery() && !response.IsRunning)
-                await RemoveQueryAsync(queryId).AnyContext();
+                var response = await _client.AsyncSearch.GetAsync<TResult>(queryId, s =>
+                {
+                    if (options.HasAsyncQueryWaitTime())
+                        s.WaitForCompletionTimeout(options.GetAsyncQueryWaitTime());
+                }).AnyContext();
 
-            _logger.LogRequest(response, options.GetQueryLogLevel());
-            if (!response.IsValidResponse && response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
-                throw new AsyncQueryNotFoundException(queryId);
+                if (options.ShouldAutoDeleteAsyncQuery() && !response.IsRunning)
+                    await RemoveQueryAsync(queryId).AnyContext();
 
-            result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
-        }
-        else if (options.HasSnapshotScrollId())
-        {
-            var scrollRequest = new ScrollRequest(options.GetSnapshotScrollId()!) { Scroll = options.GetSnapshotLifetime() };
-            var response = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
-            _logger.LogRequest(response, options.GetQueryLogLevel());
-            result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
-        }
-        else
-        {
-            var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
-            switch (pagingStrategy)
-            {
-                case PagingStrategy.Snapshot:
-                    searchDescriptor.Scroll(options.GetSnapshotLifetime());
-                    break;
-                case PagingStrategy.SearchAfterPointInTime:
-                    await ConfigurePointInTimeAsync(searchDescriptor, query, options).AnyContext();
-                    break;
+                _logger.LogRequest(response, options.GetQueryLogLevel());
+                if (!response.IsValidResponse && response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+                    throw new AsyncQueryNotFoundException(queryId);
+
+                result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
             }
-
-            if (query.ShouldOnlyHaveIds())
-                searchDescriptor.Source(false);
-
-            if (options.ShouldUseAsyncQuery())
+            else if (options.HasSnapshotScrollId())
             {
-                SearchRequest searchRequest = searchDescriptor;
-                var asyncSearchRequest = searchRequest.ToAsyncSearchSubmitRequest<TResult>();
-
-                if (options.HasAsyncQueryWaitTime())
-                    asyncSearchRequest.WaitForCompletionTimeout = options.GetAsyncQueryWaitTime();
-
-                var response = await _client.AsyncSearch.SubmitAsync<TResult>(asyncSearchRequest).AnyContext();
+                var scrollRequest = new ScrollRequest(options.GetSnapshotScrollId()!) { Scroll = options.GetSnapshotLifetime() };
+                var response = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
                 _logger.LogRequest(response, options.GetQueryLogLevel());
                 result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
             }
             else
             {
-                var response = await _client.SearchAsync<TResult>(searchDescriptor).AnyContext();
-                _logger.LogRequest(response, options.GetQueryLogLevel());
-                result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
-            }
-        }
+                var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
+                switch (pagingStrategy)
+                {
+                    case PagingStrategy.Snapshot:
+                        searchDescriptor.Scroll(options.GetSnapshotLifetime()).AllowPartialSearchResults(false);
+                        break;
+                    case PagingStrategy.SearchAfterPointInTime:
+                        openedPointInTimeId = await ConfigurePointInTimeAsync(searchDescriptor, options).AnyContext();
+                        break;
+                }
 
-        await OnAfterQueryAsync(query, options, result).AnyContext();
+                if (query.ShouldOnlyHaveIds())
+                    searchDescriptor.Source(false);
+
+                if (options.ShouldUseAsyncQuery())
+                {
+                    SearchRequest searchRequest = searchDescriptor;
+                    var asyncSearchRequest = searchRequest.ToAsyncSearchSubmitRequest<TResult>();
+
+                    if (options.HasAsyncQueryWaitTime())
+                        asyncSearchRequest.WaitForCompletionTimeout = options.GetAsyncQueryWaitTime();
+
+                    var response = await _client.AsyncSearch.SubmitAsync<TResult>(asyncSearchRequest).AnyContext();
+                    _logger.LogRequest(response, options.GetQueryLogLevel());
+                    result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+                }
+                else
+                {
+                    var response = await _client.SearchAsync<TResult>(searchDescriptor).AnyContext();
+                    openedScrollId = response.ScrollId?.ToString();
+                    _logger.LogRequest(response, options.GetQueryLogLevel());
+                    result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+                }
+            }
+
+            await OnAfterQueryAsync(query, options, result).AnyContext();
+        }
+        catch when (openedPointInTimeId is not null || openedScrollId is not null)
+        {
+            // The caller never received the point in time or scroll, so nothing else can close it.
+            await CloseRepoOwnedPointInTimeAsync(openedPointInTimeId).AnyContext();
+            await ClearScrollAsync(openedScrollId).AnyContext();
+            throw;
+        }
 
         if (pagingStrategy is PagingStrategy.Snapshot && !result.HasMore)
-        {
-            // clear the scroll
-            string? scrollId = result.GetScrollId();
-            if (!String.IsNullOrEmpty(scrollId))
-            {
-                var response = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
-                _logger.LogRequest(response, options.GetQueryLogLevel());
-            }
-        }
+            await ClearScrollAsync(result.GetScrollId()).AnyContext();
 
         if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && options.IsRepoOwnedPointInTime())
-        {
-            bool closed = await ClosePointInTimeAsync(result).AnyContext();
-            if (!closed)
-                _logger.LogWarning("Failed to close repository-owned point in time after paging completed; it will expire after its keep-alive window");
-        }
+            await CloseRepoOwnedPointInTimeAsync(result.GetPointInTimeId()).AnyContext();
 
         if (allowCaching && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
             await SetCachedQueryResultAsync(options, result, cacheSuffix: cacheSuffix).AnyContext();
@@ -538,12 +539,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             var results = scrollResponse.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
             ((IFindResults<TResult>)results).Page = previousResults.Page + 1;
 
-            // clear the scroll
             if (!results.HasMore)
-            {
-                var clearScrollResponse = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
-                _logger.LogRequest(clearScrollResponse, options.GetQueryLogLevel());
-            }
+                await ClearScrollAsync(scrollId).AnyContext();
 
             return results;
         }
@@ -552,7 +549,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             options.SearchAfterToken(previousResults.GetSearchAfterToken(), ElasticIndex.Configuration.Serializer);
 
         if (options.ShouldUseSearchAfterPagingPointInTime())
-            options.PointInTimeId(previousResults.GetPointInTimeId());
+        {
+            bool isRepoOwned = options.IsRepoOwnedPointInTime();
+            options.PointInTimeId(previousResults.GetPointInTimeId()).RepoOwnedPointInTime(isRepoOwned);
+        }
 
         options.PageNumber(!options.HasPageNumber() ? 2 : options.GetPage() + 1);
         return await FindAsAsync<TResult>(query, options).AnyContext();
@@ -828,25 +828,36 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         return ConfigureSearchDescriptorAsync(new SearchRequestDescriptor<T>(), query, options);
     }
 
-    private async Task ConfigurePointInTimeAsync(SearchRequestDescriptor<T> search, IRepositoryQuery query, ICommandOptions options)
+    /// <summary>
+    /// Attaches the point in time to the search, opening one if the options don't have one.
+    /// </summary>
+    /// <returns>The id of the point in time if this call opened it; otherwise, <c>null</c>.</returns>
+    private async Task<string?> ConfigurePointInTimeAsync(SearchRequestDescriptor<T> search, ICommandOptions options)
     {
-        string? pointInTimeId = options.GetPointInTimeId();
-        if (String.IsNullOrEmpty(pointInTimeId))
+        SearchRequest request = search;
+        string? openedPointInTimeId = null;
+        if (!options.HasPointInTimeId())
         {
             // The repository opened this point-in-time, so it owns its lifecycle and must auto-close it once paging completes.
             // A caller-supplied point-in-time id is owned by the caller and is never auto-closed.
-            pointInTimeId = await OpenPointInTimeAsync(query, options).AnyContext();
+            openedPointInTimeId = await OpenPointInTimeAsync(request.Indices ?? Indices.All, options).AnyContext();
             options.RepoOwnedPointInTime();
         }
 
-        search.Pit(new PointInTimeReference(pointInTimeId) { KeepAlive = options.GetSnapshotLifetime().ToElasticDuration() });
+        // Elasticsearch appends an ascending _shard_doc tiebreaker, which has to be reversed along with the other sorts.
+        if (options.HasSearchBefore() && request.Sort?.Any(s => s.Field?.Field.Name is "_shard_doc") is not true)
+            search.Sort([.. request.Sort ?? [], new FieldSort { Field = "_shard_doc", Order = SortOrder.Desc }]);
+
+        // A point-in-time pins the target index set at the moment it was opened, so the request must not also set
+        // Indices(...) or IgnoreUnavailable() - doing so conflicts with the pinned context.
+        search.Indices(null).IgnoreUnavailable(null)
+            .Pit(new PointInTimeReference(openedPointInTimeId ?? options.GetPointInTimeId()!) { KeepAlive = options.GetSnapshotLifetime().ToElasticDuration() });
+
+        return openedPointInTimeId;
     }
 
-    private async Task<string> OpenPointInTimeAsync(IRepositoryQuery query, ICommandOptions options)
+    private async Task<string> OpenPointInTimeAsync(Indices index, ICommandOptions options)
     {
-        string[] indices = ElasticIndex.GetIndexesByQuery(query);
-        Indices index = indices?.Length > 0 ? Indices.Parse(String.Join(",", indices)) : Indices.All;
-
         var response = await _client.OpenPointInTimeAsync(index, p => p
             .IgnoreUnavailable(true)
             .KeepAlive(options.GetSnapshotLifetime().ToElasticDuration())).AnyContext();
@@ -877,14 +888,51 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         return response.IsValidResponse && response.Succeeded;
     }
 
+    /// <summary>
+    /// Closes a point in time that the repository opened. Logs failures instead of throwing, and ignores a missing id.
+    /// </summary>
+    private protected async Task CloseRepoOwnedPointInTimeAsync(string? pointInTimeId)
+    {
+        if (String.IsNullOrEmpty(pointInTimeId))
+            return;
+
+        try
+        {
+            if (!await ClosePointInTimeAsync(pointInTimeId).AnyContext())
+                _logger.LogWarning("Failed to close repository-owned point in time; it will expire after its keep-alive window");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to close repository-owned point in time; it will expire after its keep-alive window");
+        }
+    }
+
+    /// <summary>
+    /// Clears a scroll. Logs failures instead of throwing, and ignores a missing id.
+    /// </summary>
+    private protected async Task ClearScrollAsync(string? scrollId)
+    {
+        if (String.IsNullOrEmpty(scrollId))
+            return;
+
+        try
+        {
+            var response = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
+            _logger.LogRequest(response);
+            if (!response.IsValidResponse)
+                _logger.LogWarning("Failed to clear scroll; it will expire after its keep-alive window");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to clear scroll; it will expire after its keep-alive window");
+        }
+    }
+
     protected virtual async Task<SearchRequestDescriptor<T>> ConfigureSearchDescriptorAsync(SearchRequestDescriptor<T> search, IRepositoryQuery query, ICommandOptions options)
     {
         query = ConfigureQuery(query.As<T>()).Unwrap();
         string[] indices = ElasticIndex.GetIndexesByQuery(query);
-        // A point-in-time pins the target index set at the moment it was opened, so the request must not also set
-        // Indices(...) or IgnoreUnavailable() - doing so conflicts with the pinned context.
-        bool usePit = options.ShouldUseSearchAfterPagingPointInTime();
-        if (indices?.Length > 0 && !usePit)
+        if (indices?.Length > 0)
             search.Indices(String.Join(",", indices));
         if (HasVersion)
             search.SeqNoPrimaryTerm(HasVersion);
@@ -895,8 +943,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             search.Timeout(timeout.ToElasticDuration());
         }
 
-        if (!usePit)
-            search.IgnoreUnavailable();
+        search.IgnoreUnavailable();
         search.TrackTotalHits(new TrackHits(options.ShouldTrackTotalHits()));
 
         await ElasticIndex.QueryBuilder.ConfigureSearchAsync(query, options, search).AnyContext();
