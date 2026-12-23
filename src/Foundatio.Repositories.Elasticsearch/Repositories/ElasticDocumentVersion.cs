@@ -36,6 +36,9 @@ public struct ElasticDocumentVersion : IEquatable<ElasticDocumentVersion>, IComp
 
     public override int GetHashCode()
     {
+        if (IsEmpty)
+            return 0;
+
         unchecked
         {
             return (PrimaryTerm.GetHashCode() * 397) ^ SequenceNumber.GetHashCode();
@@ -45,7 +48,7 @@ public struct ElasticDocumentVersion : IEquatable<ElasticDocumentVersion>, IComp
     public bool Equals(ElasticDocumentVersion v)
     {
         if (IsEmpty || v.IsEmpty)
-            return false;
+            return IsEmpty && v.IsEmpty;
 
         return PrimaryTerm == v.PrimaryTerm && SequenceNumber == v.SequenceNumber;
     }

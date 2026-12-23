@@ -139,6 +139,43 @@ public sealed class VersionedTests : ElasticRepositoryTestBase
         Assert.Equal("1:3", employee.Version);
     }
 
+    [Theory]
+    [InlineData("id")]
+    [InlineData("ids")]
+    [InlineData("find-one")]
+    [InlineData("find")]
+    public async Task SaveAsync_WithCachedDocumentMissingVersion_UsesCachedHitVersion(string read)
+    {
+        // Arrange
+        var added = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        string version = added.Version;
+        var cached = await ReadAsync();
+        Assert.NotNull(cached);
+
+        // The in-memory cache returns the stored instance, so this is what a serialized cache returns when the model leaves Version out of its JSON.
+        cached.Version = null!;
+        long hits = _cache.Hits;
+
+        // Act
+        var employee = await ReadAsync();
+
+        // Assert
+        Assert.Equal(hits + 1, _cache.Hits);
+        Assert.NotNull(employee);
+        Assert.Equal(version, employee.Version);
+        employee.Name = "Updated";
+        employee = await _employeeRepository.SaveAsync(employee);
+        Assert.NotEqual(version, employee.Version);
+
+        async Task<Employee?> ReadAsync() => read switch
+        {
+            "id" => await _employeeRepository.GetByIdAsync(added.Id, o => o.Cache()),
+            "ids" => (await _employeeRepository.GetByIdsAsync([added.Id], o => o.Cache())).Single(),
+            "find-one" => (await _employeeRepository.FindOneAsync(q => q.Id(added.Id), o => o.Cache("version"))).Document,
+            _ => (await _employeeRepository.FindAsync(q => q.Id(added.Id), o => o.Cache("version"))).Documents.Single()
+        };
+    }
+
     [Fact]
     public async Task SaveWithHigherVersionAsync()
     {
