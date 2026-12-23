@@ -337,17 +337,12 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 
 | Cache layer | Lifetime | How to invalidate |
 |---|---|---|
-| `ElasticMappingResolver` field cache | Snapshot lifetime; unresolved fields trigger reloads with a five-second cooldown | `index.MappingResolver.RefreshMapping()` |
+| `ElasticMappingResolver` field cache | Auto-refreshes ~60 seconds | `index.MappingResolver.RefreshMapping()` |
 | `_isEnsured` flag (Index/VersionedIndex) | Process lifetime | App restart or index deletion |
 | `_ensuredDates` (DailyIndex) | Process lifetime per-date | `DeleteAsync(name)` or `Dispose()` |
 | `ConfigureIndexesAsync` cache marker | 5 minutes (distributed) | Expires automatically; or `ConfigureIndexesAsync(force: true)` |
 
-Daily/monthly resolvers asynchronously discover the newest partition using names and aliases only, then load
-that partition's mapping. Concurrent lookups share one load per resolver. Index disposal cancels active mapping
-I/O without initializing an unused resolver. Keep indexes long-lived and do not invalidate after every write.
-The cooldown is not a freshness guarantee, and successful lookups do not trigger periodic refreshes. Use
-`RefreshMapping()` after known mapping changes, including changes to an already-resolved alias. Mappings from
-historical partitions are not merged into the newest partition's mapping.
+Daily/monthly resolvers load the newest partition's mapping asynchronously. Concurrent lookups share one load, a cancelled caller does not cancel it, and disposing the index does. Synchronous resolver calls, including include/exclude resolution in `GetByIdAsync`/`GetByIdsAsync`, block while a mapping loads.
 
 ## Index Operations
 
@@ -487,5 +482,3 @@ public class EmployeeIndex : VersionedIndex<Employee>
 | Error | `Failed to get the status {N} times in a row for reindex task ... reindexing {OldIndex} -> {NewIndex}` | Status polling gave up after `MAX_STATUS_FAILS` (10) consecutive failures; reindex progress can no longer be tracked, but the server-side `_reindex` task keeps running |
 
 DailyIndex never emits mapping errors from the built-in configuration path (since `ConfigureAsync` is a no-op).
-
-Structured sort, field-condition, include/exclude, date-range, and paging query builders await mapping resolution. Async custom builders should use `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, and `ResolveFieldSortAsync` to preserve boosts and sort settings. Protected GET/multi-GET request configuration hooks remain synchronous for compatibility.

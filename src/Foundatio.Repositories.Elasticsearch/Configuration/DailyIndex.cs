@@ -451,6 +451,8 @@ public class DailyIndex : VersionedIndex
         return ElasticMappingResolver.CreateWithAsyncLoader(GetLatestIndexMappingAsync, Configuration.Client.Infer, logger: _logger);
     }
 
+    /// <summary>Loads the mapping of the newest partition, blocking the calling thread while the requests complete.</summary>
+    /// <remarks>Retained for derived indexes that create their own synchronous resolver. Prefer <see cref="GetLatestIndexMappingAsync"/>.</remarks>
     protected TypeMapping? GetLatestIndexMapping()
     {
         string filter = $"{Name}-v{Version}-*";
@@ -460,22 +462,26 @@ public class DailyIndex : VersionedIndex
             return null;
 
         var mappingResponse = Configuration.Client.Indices.GetMapping(new GetMappingRequest(latestIndex));
-        return GetLatestIndexMapping(mappingResponse, latestIndex);
+        return GetMappingFromResponse(mappingResponse, latestIndex);
     }
 
-    /// <summary>Loads the mapping of the newest partition using asynchronous metadata requests.</summary>
-    /// <remarks>Index discovery retrieves names and aliases only. The full mapping is requested for one partition.</remarks>
+    /// <summary>Loads the mapping of the newest partition.</summary>
     protected async Task<TypeMapping?> GetLatestIndexMappingAsync(CancellationToken cancellationToken = default)
     {
         string filter = $"{Name}-v{Version}-*";
         var indicesResponse = await Configuration.Client.Indices.GetAsync((Indices)(IndexName)filter,
             d => d.LimitToNamesAndAliases(), cancellationToken).AnyContext();
+
+        // The client reports cancellation as an invalid response, which would be logged as a failure when the index is disposed.
+        cancellationToken.ThrowIfCancellationRequested();
+
         string? latestIndex = GetLatestIndexName(indicesResponse, filter);
         if (latestIndex is null)
             return null;
 
         var mappingResponse = await Configuration.Client.Indices.GetMappingAsync(new GetMappingRequest(latestIndex), cancellationToken).AnyContext();
-        return GetLatestIndexMapping(mappingResponse, latestIndex);
+        cancellationToken.ThrowIfCancellationRequested();
+        return GetMappingFromResponse(mappingResponse, latestIndex);
     }
 
     private string? GetLatestIndexName(GetIndexResponse indicesResponse, string filter)
@@ -488,39 +494,32 @@ public class DailyIndex : VersionedIndex
             throw new RepositoryException(indicesResponse.GetErrorMessage($"Error getting latest index mapping {filter}"), indicesResponse.OriginalException());
         }
 
-        string? latestIndex = null;
-        var latestDate = DateTime.MinValue;
-        foreach (var index in indicesResponse.Indices.Keys)
-        {
-            string name = index.ToString();
-            if (GetIndexVersion(name) != Version)
-                continue;
-
-            var date = GetIndexDate(name);
-            if (latestIndex is null || date > latestDate)
+        var latestIndex = indicesResponse.Indices.Keys
+            .Where(i => GetIndexVersion(i.ToString()) == Version)
+            .Select(i =>
             {
-                latestIndex = name;
-                latestDate = date;
-            }
-        }
+                string indexName = i.ToString();
+                return new IndexInfo { DateUtc = GetIndexDate(indexName), Index = indexName, Version = GetIndexVersion(indexName) };
+            })
+            .OrderByDescending(i => i.DateUtc)
+            .FirstOrDefault();
 
-        return latestIndex;
+        return latestIndex?.Index;
     }
 
-    private TypeMapping? GetLatestIndexMapping(GetMappingResponse mappingResponse, string latestIndex)
+    private TypeMapping? GetMappingFromResponse(GetMappingResponse mappingResponse, string index)
     {
-        if (_logger.IsEnabled(LogLevel.Trace))
-            _logger.LogTrace("GetMapping: {Request}", mappingResponse.GetRequest(false, true));
+        _logger.LogTrace("GetMapping: {Request}", mappingResponse.GetRequest(false, true));
 
         if (!mappingResponse.IsValidResponse)
         {
             if (mappingResponse.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
             {
-                _logger.LogWarning("Index {Index} not found when getting mapping", latestIndex);
+                _logger.LogWarning("Index {Index} not found when getting mapping", index);
                 return null;
             }
 
-            _logger.LogError("Error getting mapping for {Index}: {Error}", latestIndex, mappingResponse.ElasticsearchServerError);
+            _logger.LogError("Error getting mapping for {Index}: {Error}", index, mappingResponse.ElasticsearchServerError);
             return null;
         }
 

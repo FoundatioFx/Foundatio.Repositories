@@ -94,8 +94,11 @@ public class Index : IIndex, IHaveLogger
     {
         var resolver = CreateMappingResolver();
         Interlocked.Exchange(ref _ownedMappingResolver, resolver);
-        if (Volatile.Read(ref _disposed) != 0)
-            Interlocked.Exchange(ref _ownedMappingResolver, null)?.Dispose();
+
+        // Dispose only sees a published resolver, so one created while the index was being disposed is disposed here.
+        if (Volatile.Read(ref _disposed) is not 0)
+            resolver.Dispose();
+
         return resolver;
     }
 
@@ -425,7 +428,7 @@ public class Index : IIndex, IHaveLogger
 
         _disposedCancellationTokenSource.Cancel();
         _disposedCancellationTokenSource.Dispose();
-        Interlocked.Exchange(ref _ownedMappingResolver, null)?.Dispose();
+        Volatile.Read(ref _ownedMappingResolver)?.Dispose();
     }
 }
 
