@@ -53,6 +53,8 @@ public class PartialPatch : IPatchOperation
 /// always modify the document.
 /// <para><b>Cache invalidation:</b> Uses document-based invalidation. The modified <typeparamref name="T"/>
 /// is passed to <c>InvalidateCacheAsync</c>, so custom cache key overrides work correctly.</para>
+/// <para><b>Validation:</b> Each modified document is validated before it is written, unless the caller skips
+/// validation. This is the only patch type that is validated.</para>
 /// </remarks>
 public class ActionPatch<T> : IPatchOperation where T : class
 {

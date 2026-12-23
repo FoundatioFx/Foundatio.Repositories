@@ -512,7 +512,7 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 | `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists | No — remove the existing document or use `SaveAsync` |
 | `VersionConflictDocumentException` | `SaveAsync` / `PatchAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
 | `DocumentNotFoundException` | `PatchAsync` when the target document doesn't exist (HTTP 404) | No — verify the document ID |
-| `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
+| `DocumentValidationException` | `AddAsync`, `SaveAsync` or an `ActionPatch` when document validation fails | No — fix the document data |
 | `DocumentException` | Other Elasticsearch errors not covered above | Depends on the underlying cause |
 
 ### Partial Failures on Bulk Operations
@@ -522,6 +522,8 @@ When `AddAsync` or `SaveAsync` is called with multiple documents, some may succe
 1. **Processes all successes first** — fires events, populates cache, sends notifications.
 2. **Leaves failed documents' cache unchanged** — failed writes don't mutate Elasticsearch, so existing cache entries remain valid. The writer that caused a conflict handles its own cache update via message bus notifications.
 3. **Throws a typed exception** — `DuplicateDocumentException` for add, `VersionConflictDocumentException` for save.
+
+`PatchAllAsync` and `PatchAsync(Ids, ...)` with an `ActionPatch` or `JsonPatch` also process successes first. If one throws part way, the documents it already wrote, including earlier batches, still get their cache invalidation, notifications and `DocumentsChanged` event.
 
 ```csharp
 try

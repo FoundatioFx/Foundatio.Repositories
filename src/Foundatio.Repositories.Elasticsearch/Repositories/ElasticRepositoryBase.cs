@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Linq.Expressions;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -115,6 +116,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             ThrowForBulkErrors(result, isCreateOperation: true);
     }
 
+    /// <summary>
+    /// Validates a document before it is written. Override to throw <see cref="DocumentValidationException"/>
+    /// for an invalid document. The default implementation accepts every document.
+    /// </summary>
+    /// <remarks>
+    /// Called by <c>AddAsync</c>, <c>SaveAsync</c> and <see cref="ActionPatch{T}"/> operations unless the caller
+    /// skips validation. A patch that is retried after a version conflict validates the re-read document again,
+    /// so implementations must not have side effects.
+    /// </remarks>
     protected virtual Task ValidateAndThrowAsync(T document) { return Task.CompletedTask; }
 
     public Task<T> SaveAsync(T document, CommandOptionsDescriptor<T>? options)
@@ -477,6 +487,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             }
 
             T? modifiedDocument = null;
+            ExceptionDispatchInfo? validationFailure = null;
             await policy.ExecuteAsync(async ct =>
             {
                 modifiedDocument = null;
@@ -517,9 +528,25 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (HasDateTracking)
                     SetDocumentDates(source, ElasticIndex.Configuration.TimeProvider);
 
+                if (options.ShouldValidate())
+                {
+                    try
+                    {
+                        await ValidateAndThrowAsync(source).AnyContext();
+                    }
+                    catch (Exception ex)
+                    {
+                        // Rethrown outside the policy: an application-supplied policy would retry it.
+                        validationFailure = ExceptionDispatchInfo.Capture(ex);
+                        return;
+                    }
+                }
+
                 modifiedDocument = source;
                 await IndexDocumentsAsync([source], false, options).AnyContext();
             }).AnyContext();
+
+            validationFailure?.Throw();
 
             if (modified && modifiedDocument is not null)
             {
@@ -866,16 +893,40 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         else if (operation is PartialPatch partialPatchOp)
             operation = ApplyDateTracking(partialPatchOp);
 
-        long affectedRecords = 0;
-        bool notifiedPerBatch = false;
+        var progress = new PatchAllProgress();
+        try
+        {
+            await PatchMatchingDocumentsAsync(query, operation, options, progress).AnyContext();
+        }
+        catch when (progress.ModifiedCount > 0)
+        {
+            try
+            {
+                await OnQueryPatchedAsync(query, options, progress.NotifiedPerBatch).AnyContext();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error completing partially applied patch: {Message}", ex.Message);
+            }
+
+            throw;
+        }
+
+        if (progress.ModifiedCount > 0)
+            await OnQueryPatchedAsync(query, options, progress.NotifiedPerBatch).AnyContext();
+
+        return progress.ModifiedCount;
+    }
+
+    private async Task PatchMatchingDocumentsAsync(IRepositoryQuery query, IPatchOperation operation, ICommandOptions options, PatchAllProgress progress)
+    {
         if (operation is JsonPatch jsonOperation)
         {
             var patcher = new JsonPatcher();
-            long modifiedRecords = 0;
 
             await BatchProcessAsync(query, async results =>
             {
-                var processedDocs = new Dictionary<string, T>(results.Hits.Count);
+                var patchedDocuments = new List<T>(results.Hits.Count);
                 var bulkResult = await _client.BulkAsync(b =>
                 {
                     b.Refresh(Refresh.False);
@@ -900,7 +951,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                         if (h.Id is null || doc is null)
                             throw new DocumentException("Bulk JSON patch requires hit Id and deserialized document.");
 
-                        processedDocs[h.Id] = doc;
+                        patchedDocuments.Add(doc);
                         var elasticVersion = h.GetElasticVersion();
 
                         b.Index(doc, i =>
@@ -921,53 +972,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     }
                 }).AnyContext();
 
-                var retriedIds = new List<string>();
-                if (bulkResult.IsValidResponse)
-                {
-                    _logger.LogRequest(bulkResult, options.GetQueryLogLevel());
-                }
-                else
-                {
-                    var retryResult = await HandleBulkPatchErrorsAsync(bulkResult, results, "JsonPatch", operation, options).AnyContext();
-                    modifiedRecords += retryResult.Count;
-                    retriedIds = retryResult.Ids;
-                }
-
-                var successfulIds = new HashSet<string>(bulkResult.Items?.Where(i => i.IsValid).Select(i => i.Id!) ?? []);
-                var modifiedDocuments = successfulIds.Select(id => processedDocs.GetValueOrDefault(id)).Where(d => d is not null).Select(d => d!).ToList();
-                modifiedRecords += modifiedDocuments.Count;
-
-                if (modifiedDocuments.Count > 0 || retriedIds.Count > 0)
-                {
-                    var batchIds = successfulIds.Concat(retriedIds).ToList();
-                    notifiedPerBatch = true;
-
-                    if (IsCacheEnabled)
-                        await InvalidateCacheAsync(modifiedDocuments).AnyContext();
-
-                    // Notify only for bulk-successful IDs; retriedIds already notified by PatchAsync in HandleBulkPatchErrorsAsync.
-                    if (successfulIds.Count > 0)
-                        await SendNotificationsAsync(ChangeType.Saved, successfulIds.ToList(), options).AnyContext();
-
-                    try
-                    {
-                        options.GetUpdatedIdsCallback()?.Invoke(batchIds);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
-                    }
-                }
+                await CompletePatchBatchAsync(bulkResult, results, patchedDocuments, operation, options, progress).AnyContext();
 
                 return true;
             }, options.Clone()).AnyContext();
-
-            affectedRecords += modifiedRecords;
         }
         else if (operation is ActionPatch<T> actionOperation)
         {
-            long modifiedRecords = 0;
             await BatchProcessAsync(query, async results =>
             {
                 var modifiedHits = new List<FindHit<T>>(results.Hits.Count);
@@ -991,6 +1002,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                 if (modifiedHits.Count is 0)
                     return true;
+
+                // Validate the whole batch before writing any of it.
+                if (options.ShouldValidate())
+                    foreach (var h in modifiedHits)
+                        await ValidateAndThrowAsync(h.Document!).AnyContext();
 
                 var bulkResult = await _client.BulkAsync(b =>
                 {
@@ -1017,50 +1033,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     }
                 }).AnyContext();
 
-                var retriedIds = new List<string>();
-                if (bulkResult.IsValidResponse)
-                {
-                    _logger.LogRequest(bulkResult, options.GetQueryLogLevel());
-                }
-                else
-                {
-                    var retryResult = await HandleBulkPatchErrorsAsync(bulkResult, results, "ActionPatch", operation, options).AnyContext();
-                    modifiedRecords += retryResult.Count;
-                    retriedIds = retryResult.Ids;
-                }
-
-                var successfulIds = new HashSet<string>(bulkResult.Items?.Where(i => i.IsValid).Select(i => i.Id!) ?? []);
-                var modifiedDocuments = modifiedHits.Where(h => successfulIds.Contains(h.Id!)).ToList();
-                modifiedRecords += modifiedDocuments.Count;
-
-                if (modifiedDocuments.Count > 0 || retriedIds.Count > 0)
-                {
-                    var batchIds = modifiedDocuments.Select(h => h.Id!).Concat(retriedIds).ToList();
-                    var bulkSuccessIds = modifiedDocuments.Select(h => h.Id!).ToList();
-                    notifiedPerBatch = true;
-
-                    if (IsCacheEnabled)
-                        await InvalidateCacheAsync(modifiedDocuments.Select(h => h.Document!)).AnyContext();
-
-                    // Notify only for bulk-successful IDs; retriedIds already notified by PatchAsync in HandleBulkPatchErrorsAsync.
-                    if (bulkSuccessIds.Count > 0)
-                        await SendNotificationsAsync(ChangeType.Saved, bulkSuccessIds, options).AnyContext();
-
-                    try
-                    {
-                        options.GetUpdatedIdsCallback()?.Invoke(batchIds);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
-                    }
-                }
+                await CompletePatchBatchAsync(bulkResult, results, modifiedHits.Select(h => h.Document!), operation, options, progress).AnyContext();
 
                 return true;
             }, options.Clone()).AnyContext();
-
-            affectedRecords += modifiedRecords;
         }
         else
         {
@@ -1139,6 +1115,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                     if (taskStatus.Completed)
                     {
+                        progress.ModifiedCount += (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
+
                         if (taskStatus.Error is not null)
                             throw new DocumentException($"Script operation task ({taskId}) failed: {taskStatus.Error.Type} - {taskStatus.Error.Reason}", taskStatus.OriginalException());
 
@@ -1147,7 +1125,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                         else
                             _logger.LogInformation("Script operation task ({TaskId}) completed: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
 
-                        affectedRecords += (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
                         break;
                     }
 
@@ -1160,8 +1137,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             {
                 if (HasIdentity && !query.GetIncludes().Contains(_idField!.Value))
                     query.Include(_idField!.Value);
-
-                long modifiedInBatch = 0;
 
                 await BatchProcessAsync(query, async results =>
                 {
@@ -1248,11 +1223,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     var updatedIds = results.Hits
                         .Where(h => result.SuccessfulIds.Contains(h.Id!) && !result.NoopIds.Contains(h.Id!))
                         .Select(h => h.Id!).ToList();
-                    modifiedInBatch += updatedIds.Count;
+                    progress.ModifiedCount += updatedIds.Count;
 
                     if (updatedIds.Count > 0)
                     {
-                        notifiedPerBatch = true;
+                        progress.NotifiedPerBatch = true;
 
                         if (IsCacheEnabled)
                         {
@@ -1263,38 +1238,80 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                         await SendNotificationsAsync(ChangeType.Saved, updatedIds, options).AnyContext();
                     }
 
-                    try
-                    {
-                        if (updatedIds.Count > 0)
-                            options.GetUpdatedIdsCallback()?.Invoke(updatedIds);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
-                    }
+                    InvokeUpdatedIdsCallback(updatedIds, options);
 
                     return true;
                 }, options.Clone()).AnyContext();
-
-                affectedRecords += modifiedInBatch;
             }
         }
+    }
 
-        if (affectedRecords > 0)
+    /// <summary>
+    /// Tracks what a patch by query has written, so an exception does not lose it.
+    /// </summary>
+    private sealed class PatchAllProgress
+    {
+        public long ModifiedCount { get; set; }
+        public bool NotifiedPerBatch { get; set; }
+    }
+
+    private async Task OnQueryPatchedAsync(IRepositoryQuery query, ICommandOptions options, bool notifiedPerBatch)
+    {
+        if (IsCacheEnabled)
+            await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+
+        // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
+        // This fires the DocumentsChanged event so subscribers know documents were modified.
+        await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
+
+        if (!notifiedPerBatch)
+            await SendQueryNotificationsAsync(ChangeType.Saved, query, options).AnyContext();
+    }
+
+    private async Task CompletePatchBatchAsync(BulkResponse bulkResponse, FindResults<T> results, IEnumerable<T> patchedDocuments, IPatchOperation operation, ICommandOptions options, PatchAllProgress progress)
+    {
+        // Bulk items are returned in the order the documents were sent.
+        var written = patchedDocuments.Zip(bulkResponse.Items ?? []).Where(p => p.Second.IsValid).ToList();
+        var modifiedIds = written.Select(p => p.Second.Id!).ToList();
+
+        try
         {
-            if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+            // Runs before conflicts are retried because a failed retry throws.
+            if (written.Count > 0)
+            {
+                if (IsCacheEnabled)
+                    await InvalidateCacheAsync(written.Select(p => p.First)).AnyContext();
 
-            // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
-            // This fires the DocumentsChanged event so subscribers know documents were modified.
-            await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
+                await SendNotificationsAsync(ChangeType.Saved, modifiedIds, options).AnyContext();
+            }
 
-            if (!notifiedPerBatch)
-                await SendQueryNotificationsAsync(ChangeType.Saved, query, options).AnyContext();
+            if (bulkResponse.IsValidResponse)
+                _logger.LogRequest(bulkResponse, options.GetQueryLogLevel());
+            else
+                await HandleBulkPatchErrorsAsync(bulkResponse, results, operation, options, modifiedIds).AnyContext();
         }
+        finally
+        {
+            progress.ModifiedCount += modifiedIds.Count;
+            progress.NotifiedPerBatch = true;
+            InvokeUpdatedIdsCallback(modifiedIds, options);
+        }
+    }
 
-        return affectedRecords;
+    private void InvokeUpdatedIdsCallback(IReadOnlyCollection<string> updatedIds, ICommandOptions options)
+    {
+        if (updatedIds.Count is 0)
+            return;
+
+        try
+        {
+            options.GetUpdatedIdsCallback()?.Invoke(updatedIds);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
+        }
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -2037,7 +2054,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         };
     }
 
-    private async Task<(long Count, List<string> Ids)> HandleBulkPatchErrorsAsync(BulkResponse bulkResponse, FindResults<T> results, string patchType, IPatchOperation operation, ICommandOptions options)
+    private async Task HandleBulkPatchErrorsAsync(BulkResponse bulkResponse, FindResults<T> results, IPatchOperation operation, ICommandOptions options, List<string> modifiedIds)
     {
         var result = BulkResult.From(bulkResponse);
         if (result.HasTransportError || result.FatalIds.Count > 0 || result.RetryableIds.Count > 0)
@@ -2046,10 +2063,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             ThrowForBulkErrors(result, operationLabel: "patching");
         }
 
-        var retriedIds = new List<string>();
         if (result.HasConflicts)
         {
             _logger.LogRequest(bulkResponse, options.GetQueryLogLevel());
+            string patchType = operation is JsonPatch ? nameof(JsonPatch) : nameof(ActionPatch<T>);
             _logger.LogInformation("Bulk {PatchType} had {ConflictCount} version conflicts, re-fetching and retrying", patchType, result.ConflictIds.Count);
 
             foreach (var hit in results.Hits)
@@ -2058,11 +2075,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     continue;
 
                 if (await PatchAsync(new Id(hit.Id, hit.Routing), operation, options).AnyContext())
-                    retriedIds.Add(hit.Id);
+                    modifiedIds.Add(hit.Id);
             }
         }
-
-        return (retriedIds.Count, retriedIds);
     }
 
     private static void ThrowForBulkErrors(BulkResult result, bool isCreateOperation = false, string? operationLabel = null)

@@ -42,10 +42,29 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 Validation is called automatically during:
 - `AddAsync` - Before adding new documents
 - `SaveAsync` - Before saving/updating documents
+- `PatchAsync` / `PatchAllAsync` with an `ActionPatch` - Before writing each document the patch modified
 
 Validation is **not** called during:
-- `PatchAsync` / `PatchAllAsync` - Partial updates bypass validation
+- `PatchAsync` / `PatchAllAsync` with a `JsonPatch`, `PartialPatch` or `ScriptPatch` - These can still write a document that `ValidateAndThrowAsync` would reject
 - `RemoveAsync` / `RemoveAllAsync` - Deletions don't require validation
+
+#### ActionPatch Validation
+
+`ValidateAndThrowAsync` receives the document after every action has run and `UpdatedUtc` is set. `PatchAllAsync` and `PatchAsync(Ids, ...)` load documents with a search, so any fields the repository or query excludes are missing.
+
+- **Unmodified documents are skipped.** When every action returns `false`, the document is neither validated nor written.
+- **Validation runs once per modified document per write attempt.** After a version conflict the repository reads the document again, re-runs the actions and validates the new result, so one patch can validate the same document more than once. Keep `ValidateAndThrowAsync` free of side effects.
+- **A validation failure isn't retried.** Any exception from `ValidateAndThrowAsync` goes straight to the caller, even if the application configures its own resilience policy.
+- **Each batch is validated before it's written.** In `PatchAllAsync` and `PatchAsync(Ids, ...)`, one invalid document stops its whole batch. Batches written earlier stay written. If a document only becomes invalid when it's read again after a version conflict, the rest of its batch has already been written.
+
+The whole document is validated, so a patch to one field throws if the document was already invalid for another reason, just as `SaveAsync` would. Skip validation for patches that repair or backfill those documents:
+
+```csharp
+await repository.PatchAllAsync(
+    q => q.FieldEmpty(e => e.Department),
+    new ActionPatch<Employee>(e => e.Department = "Unassigned"),
+    o => o.SkipValidation());
+```
 
 ### Async Validation
 
