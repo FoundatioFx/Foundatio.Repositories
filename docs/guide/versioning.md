@@ -102,12 +102,10 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | --- | --- | --- | --- |
 | `AddAsync` | `op_type=create` | No (a duplicate id raises `DuplicateDocumentException`) | 429/503: `Retry(n)` times (default 10) |
 | `SaveAsync` | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | 429/503: `Retry(n)` times (default 10). 409 is never retried |
-| `PatchAsync(id)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | Server-side, `Retry(n)` times (default 10) |
-| `PatchAsync(id)` JsonPatch / ActionPatch, or Partial with a default pipeline | GET, apply, index. `if_seq_no` **from that GET** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh GET (versioned only). **Non-versioned entities:** no check, so a change between the GET and the write is silently overwritten | Resilience policy: `Retry(n)` times, otherwise the policy default |
-| `PatchAsync(id)` ScriptPatch with a default pipeline | update-by-query on the id | No | None. Throws on conflict |
-| `PatchAsync(ids)` / `PatchAllAsync` JsonPatch / ActionPatch | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | Conflicting ids are re-run one at a time through `PatchAsync(id)`. **Known gap:** ignores `SkipVersionCheck()` |
-| `PatchAsync(ids)` ScriptPatch / PartialPatch with a default pipeline | runs `PatchAsync(id)` for each id | As for `PatchAsync(id)` | As for `PatchAsync(id)` |
-| `PatchAsync(ids)` ScriptPatch / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. Throws after processing the successes if any item still fails |
+| `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | 409: server-side, `Retry(n)` times (default 10). 429/503: `Retry(n)` times (default 10) |
+| `PatchAsync(id)` / `PatchAsync(ids)` JsonPatch / ActionPatch, or Partial with a default pipeline | Read by ID, apply, index in the same place. `if_seq_no` **from that read** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh read (versioned only). **Non-versioned entities:** no check, so a change between the read and the write is silently overwritten | One ID: resilience policy, `Retry(n)` times, otherwise the policy default. Several IDs: `Retry(n)` times (default 10), only the documents that conflicted or were rejected |
+| `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch with a default pipeline | update-by-query, one request per ID | No | `Retry(n)` times (default 10), with an index refresh before each retry of a conflict |
+| `PatchAllAsync` JsonPatch / ActionPatch | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | Conflicting ids are re-run one at a time through `PatchAsync(id)`. **Known gap:** ignores `SkipVersionCheck()` |
 | `PatchAllAsync` PartialPatch with a default pipeline | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | None. **Known gap:** a conflict aborts processing, as in the next row |
 | `PatchAllAsync` ScriptPatch (caching enabled) / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. **Known gap:** if any item in a batch still fails, the error is logged and processing stops: no exception, the batch's successes aren't counted or notified, and later batches aren't processed |
 | `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | **Known gap:** conflicting documents are skipped and only logged |
@@ -125,12 +123,12 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503. Default **10**. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID that don't use the resilience policy**: documents rejected with 429 or 503. Default **10**. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
-- **Resilience policy** (JsonPatch, ActionPatch, pipeline Partial): the whole fetch, change and write. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
+- **Several IDs with JsonPatch, ActionPatch or pipeline Partial**: version conflicts. The documents that conflicted are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds.
+- **ScriptPatch with a default pipeline**: version conflicts, with the same default and delay. The index is refreshed first, because update-by-query finds the document by searching.
+- **Resilience policy** (one ID with JsonPatch, ActionPatch or pipeline Partial): the whole fetch, change and write, after a conflict, a rejection or another error. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
 - **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
-
-A `ScriptPatch` with a default pipeline ignores `Retry(n)`, tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 
 ## Handling Version Conflicts
 
@@ -193,15 +191,15 @@ await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 Earlier versions had `VersionCheck(bool)` inverted: `VersionCheck(true)` skipped the check. If you passed `true` to skip it, use `SkipVersionCheck()` instead.
 :::
 
-`SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to the single-document JsonPatch, ActionPatch and pipeline Partial patches. The bulk patch paths ignore it today.
+`SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to JsonPatch, ActionPatch and pipeline Partial patches by ID. `PatchAllAsync` ignores it today.
 
 Skip the check only when lost updates are acceptable: trusted imports, migrations, or genuine last-write-wins data.
 
 ## Bulk Operations and Partial Failures
 
-When saving or removing several versioned documents in one call, some may succeed while others conflict:
+When saving, patching or removing several versioned documents in one call, some may succeed while others conflict:
 
-1. **Successful documents** are fully processed: versions updated, events fired, cache populated, notifications sent.
+1. **Successful documents** are fully processed: versions updated, events fired, cache populated (patches invalidate it), notifications sent.
 2. **Conflicting documents** are left untouched in Elasticsearch and in the cache.
 3. A `VersionConflictDocumentException` is thrown after the successes are processed.
 
@@ -226,7 +224,7 @@ Elasticsearch 9.4 disables sequence numbers by default (`index.disable_sequence_
 - The Update API fails with HTTP 400 (`update_not_supported_exception`).
 - Update-by-query and delete-by-query run with no conflict detection.
 
-Saving a document with those sentinel values throws `DocumentVersioningNotSupportedException`, because Elasticsearch would accept them as an overwrite without any check.
+Saving a document with those sentinel values, or patching it in memory (JsonPatch, ActionPatch, pipeline Partial), throws `DocumentVersioningNotSupportedException`, because Elasticsearch would accept them as an overwrite without any check.
 
 **`IVersioned` repositories aren't supported on such indexes.** Either don't implement `IVersioned` for time-series data, or set `index.disable_sequence_numbers: false` in the index template. Standard and logsdb indexes keep sequence numbers. They may use `index.seq_no.index_options=doc_values_only` (9.1+), where OCC still works.
 

@@ -337,8 +337,8 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     {
         // Arrange
         var employee = await _repository.AddAsync(NewEmployee("one"));
-        int putsBefore = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
-        _invoker.Respond(HttpMethod.PUT, "/_doc/", 429, $$"""{"error":{{RejectedError}},"status":429}""", count: 10);
+        int writesBefore = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 429, $$"""{"error":{{RejectedError}},"status":429}""", count: 10);
         IPatchOperation patch = useActionPatch
             ? new ActionPatch<Employee>(e => e.Name = "patched")
             : new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "name", Value = "patched" }));
@@ -347,7 +347,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         await Assert.ThrowsAnyAsync<Exception>(() => _repository.PatchAsync(employee.Id, patch, o => o.Retry(1)));
 
         // Assert
-        Assert.Equal(2, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - writesBefore);
     }
 
     [Fact]

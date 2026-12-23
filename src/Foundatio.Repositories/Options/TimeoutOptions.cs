@@ -18,8 +18,8 @@ namespace Foundatio.Repositories
         /// <param name="options">The options to change.</param>
         /// <param name="retryCount">The number of retries: <c>Retry(3)</c> makes up to four attempts, <c>Retry(0)</c> makes one.</param>
         /// <remarks>
-        /// Adds, saves and removes retry documents that Elasticsearch rejected because of load (429 or 503). They never retry a
-        /// version conflict, because the document has to be read again first. Patches also retry version conflicts.
+        /// Adds, saves, removes and patches by ID retry documents that Elasticsearch rejected because of load (429 or 503). Only patches
+        /// retry a version conflict, because the document has to be read again first.
         /// </remarks>
         public static T Retry<T>(this T options, int retryCount) where T : ICommandOptions
         {

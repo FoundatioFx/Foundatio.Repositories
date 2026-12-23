@@ -462,7 +462,7 @@ Results are tracked per document, so if the same ID appears twice in one call, o
 |-----------|---------------|-----------|
 | `AddAsync` | Document ID already exists | `DuplicateDocumentException` |
 | `SaveAsync`, `RemoveAsync` | Version conflict | `VersionConflictDocumentException` |
-| `SaveAsync`, `RemoveAsync` | The index has sequence numbers disabled, so the version can't be checked | `DocumentVersioningNotSupportedException` |
+| `SaveAsync`, `RemoveAsync`, `PatchAsync` | The index has sequence numbers disabled, so the version can't be checked | `DocumentVersioningNotSupportedException` |
 | `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
 | Any | Other Elasticsearch error | `DocumentException` |
