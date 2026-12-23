@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.AsyncSearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
@@ -26,6 +27,37 @@ public static class ElasticIndexExtensions
     internal static GetIndexRequestDescriptor LimitToNamesAndAliases(this GetIndexRequestDescriptor descriptor)
     {
         return descriptor.Features(Feature.Aliases).IncludeDefaults(false);
+    }
+
+    /// <summary>
+    /// Returns the index behind a name, with its aliases, or the name itself if it is not an alias. An index that was replaced by a
+    /// renamed copy, for example by Elastic's Upgrade Assistant, keeps its original name as an alias. Elasticsearch accepts an alias
+    /// for documents, settings and mappings, but not for deleting an index or changing its aliases.
+    /// </summary>
+    /// <exception cref="RepositoryException">The name is an alias of several indexes, or the aliases could not be read.</exception>
+    internal static async Task<(string Index, IReadOnlyCollection<string> Aliases)> ResolveIndexAsync(this ElasticsearchClient client, string name, ILogger logger)
+    {
+        var response = await client.Indices.GetAliasAsync(Indices.Index(name)).AnyContext();
+        logger.LogRequest(response);
+
+        if (response.ApiCallDetails.HttpStatusCode is 404)
+            return (name, []);
+
+        if (!response.IsValidResponse)
+            throw new RepositoryException(response.GetErrorMessage($"Error getting the index behind {name}"), response.OriginalException());
+
+#if ELASTICSEARCH9
+        var indexes = response.Aliases;
+#else
+        var indexes = response.Values;
+#endif
+        var matches = indexes?.Where(i => i.Value.Aliases.ContainsKey(name)).ToList() ?? [];
+        return matches.Count switch
+        {
+            0 => (name, []),
+            1 => (matches[0].Key, matches[0].Value.Aliases.Keys.ToList()),
+            _ => throw new RepositoryException($"{name} is an alias of several indexes ({String.Join(", ", matches.Select(i => i.Key))}). Leave the alias on one of them and try again.")
+        };
     }
 
     public static SubmitAsyncSearchRequest ToAsyncSearchSubmitRequest<T>(this SearchRequest searchRequest) where T : class, new()

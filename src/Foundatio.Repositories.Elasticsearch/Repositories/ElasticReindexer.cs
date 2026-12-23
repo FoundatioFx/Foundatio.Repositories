@@ -82,6 +82,14 @@ public class ElasticReindexer
         if (workItem.ReindexRequestsPerSecond is float requestsPerSecond && (requestsPerSecond <= 0 || float.IsNaN(requestsPerSecond) || float.IsInfinity(requestsPerSecond)))
             throw new ArgumentOutOfRangeException(nameof(workItem.ReindexRequestsPerSecond), workItem.ReindexRequestsPerSecond, "Must be a positive, finite number when specified.");
 
+        // The name of an index that was replaced by a renamed copy is an alias, which can't be used to move aliases or delete the index.
+        string originalName = workItem.OldIndex;
+        workItem = workItem with
+        {
+            OldIndex = (await _client.ResolveIndexAsync(workItem.OldIndex, _logger).AnyContext()).Index,
+            NewIndex = (await _client.ResolveIndexAsync(workItem.NewIndex, _logger).AnyContext()).Index
+        };
+
         if (progressCallbackAsync == null)
         {
             progressCallbackAsync = (progress, message) =>
@@ -112,6 +120,7 @@ public class ElasticReindexer
         if (workItem.OldIndex != workItem.NewIndex)
         {
             var aliases = await GetIndexAliasesAsync(workItem.OldIndex).AnyContext();
+            aliases.Remove(originalName); // Names the version of the old index, so it stays there.
             if (!String.IsNullOrEmpty(workItem.Alias) && !aliases.Contains(workItem.Alias))
                 aliases.Add(workItem.Alias);
 

@@ -182,6 +182,7 @@ public class VersionedIndex : Index, IVersionedIndex
         if (await AliasExistsAsync(name).AnyContext())
             return;
 
+        index = (await Configuration.Client.ResolveIndexAsync(index, _logger).AnyContext()).Index;
         var response = await Configuration.Client.Indices.UpdateAliasesAsync(a => a.Actions(actions => actions.Add(s => s.Index(index).Alias(name)))).AnyContext();
         if (response.IsValidResponse)
         {
@@ -317,8 +318,6 @@ public class VersionedIndex : Index, IVersionedIndex
         if (version >= 0)
             return version;
 
-        var indexes = await GetIndexesAsync().AnyContext();
-
         // Any other version is outdated, so reindexing it would add old documents to the alias.
         if (await AliasExistsAsync(Name).AnyContext())
         {
@@ -326,6 +325,7 @@ public class VersionedIndex : Index, IVersionedIndex
             return -1;
         }
 
+        var indexes = await GetIndexesAsync().AnyContext();
         if (indexes.Count == 0)
             return Version;
 
@@ -334,7 +334,7 @@ public class VersionedIndex : Index, IVersionedIndex
 
     protected virtual async Task<int> GetVersionFromAliasAsync(string alias)
     {
-        var response = await Configuration.Client.Indices.GetAliasAsync(a => a.Name(Names.Parse(alias))).AnyContext();
+        var response = await Configuration.Client.Indices.GetAliasAsync((Indices)alias).AnyContext();
         if (!response.IsValidResponse && response.ElasticsearchServerError?.Status == 404)
             return -1;
 
@@ -346,7 +346,7 @@ public class VersionedIndex : Index, IVersionedIndex
         if (response.IsValidResponse && indices != null)
         {
             _logger.LogRequest(response);
-            return indices.Keys.Select(i => GetIndexVersion(i.ToString())).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
+            return indices.Select(i => GetIndexVersion(GetOriginalName(i.Key, i.Value.Aliases.Keys))).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
         }
 
         _logger.LogErrorRequest(response, "Error getting index version from alias");
@@ -412,40 +412,8 @@ public class VersionedIndex : Index, IVersionedIndex
             throw new RepositoryException(response.GetErrorMessage($"Error getting indices {filter}"), response.OriginalException());
         }
 
-        if (response.Indices.Count == 0)
-            return new List<IndexInfo>();
-
-        LogSkippedIndexes(filter, response.Indices);
-
-        var aliasResponse = await Configuration.Client.Indices.GetAliasAsync(a => a.Name($"{Name}-*")).AnyContext();
-        _logger.LogRequest(aliasResponse);
-
-        if (!aliasResponse.IsValidResponse && aliasResponse.ElasticsearchServerError?.Status != 404)
-            throw new RepositoryException(aliasResponse.GetErrorMessage($"Error getting index aliases for {filter}"), aliasResponse.OriginalException());
-
-#if ELASTICSEARCH9
-        var aliasIndices = aliasResponse.Aliases;
-#else
-        var aliasIndices = aliasResponse.Values;
-#endif
-        var indices = response.Indices.Keys
-            .Where(i => OwnsIndex(i) && (version < 0 || GetIndexVersion(i) == version))
-            .Select(i =>
-            {
-                string indexName = i.ToString();
-                var indexDate = GetIndexDate(indexName);
-                string indexAliasName = GetIndexByDate(GetIndexDate(indexName));
-
-                int currentVersion = -1;
-                if (aliasResponse.IsValidResponse && aliasIndices != null && aliasIndices.TryGetValue(i, out var indexAliases))
-                {
-                    // Find if any of our aliases point to this index
-                    if (indexAliases.Aliases.ContainsKey(indexAliasName))
-                        currentVersion = GetIndexVersion(indexName);
-                }
-
-                return new IndexInfo { DateUtc = indexDate, Index = indexName, Version = GetIndexVersion(indexName), CurrentVersion = currentVersion };
-            })
+        var indices = GetOwnedIndexes(response)
+            .Where(i => version < 0 || i.Version == version)
             .OrderBy(i => i.DateUtc)
             .ToList();
 
@@ -453,17 +421,32 @@ public class VersionedIndex : Index, IVersionedIndex
         return indices;
     }
 
-    private void LogSkippedIndexes(string filter, IReadOnlyDictionary<string, IndexState> indexes)
+    private protected IEnumerable<IndexInfo> GetOwnedIndexes(GetIndexResponse response)
     {
-        var skippedIndexes = indexes
-            .Where(i => !OwnsIndex(i.Key))
-            .ToLookup(i => OwnsIndex(i.Key, i.Value.Aliases?.Keys), i => i.Key);
+        foreach (var (index, state) in response.Indices)
+        {
+            IEnumerable<string> aliases = state.Aliases?.Keys ?? [];
+            if (!OwnsIndex(index, aliases))
+                continue;
 
-        if (skippedIndexes[true].Any())
-            _logger.LogWarning("Skipping renamed indexes that have an index name of {Name} as an alias. They are not maintained or reindexed: {Indexes}", Name, String.Join(", ", skippedIndexes[true]));
+            string originalName = GetOriginalName(index, aliases);
+            var date = GetIndexDate(originalName);
+            int version = GetIndexVersion(originalName);
+            bool isCurrent = aliases.Contains(GetIndexByDate(date));
+            yield return new IndexInfo { Index = index, OriginalName = originalName, DateUtc = date, Version = version, CurrentVersion = isCurrent ? version : -1 };
+        }
+    }
 
-        if (skippedIndexes[false].Any())
-            _logger.LogDebug("Skipping indexes that match {Filter} but do not belong to {Name}: {Indexes}", filter, Name, String.Join(", ", skippedIndexes[false]));
+    /// <summary>
+    /// Returns the name that tells the version and date of an index: its own or, if it is a renamed copy, the alias with the original name.
+    /// </summary>
+    private string GetOriginalName(string index, IEnumerable<string> aliases)
+    {
+        if (IsPhysicalIndexName(index))
+            return index;
+
+        // The latest date wins, so that retention never deletes an index too early.
+        return aliases.Where(IsPhysicalIndexName).OrderBy(n => GetIndexDate(n) == DateTime.MaxValue).ThenByDescending(GetIndexDate).FirstOrDefault() ?? index;
     }
 
     protected virtual DateTime GetIndexDate(string name)
@@ -480,6 +463,10 @@ public class VersionedIndex : Index, IVersionedIndex
     protected record IndexInfo
     {
         public required string Index { get; init; }
+
+        /// <summary>The name that the library gave the index. It is an alias if the index was replaced by a renamed copy.</summary>
+        internal string OriginalName { get => field ?? Index; init; }
+
         public int Version { get; init; }
         public int CurrentVersion { get; set; } = -1;
         public DateTime DateUtc { get; init; }

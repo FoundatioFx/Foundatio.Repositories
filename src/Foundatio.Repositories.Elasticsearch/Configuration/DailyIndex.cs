@@ -272,8 +272,8 @@ public class DailyIndex : VersionedIndex
 
             var reindexWorkItem = new ReindexWorkItem
             {
-                OldIndex = index.Index,
-                NewIndex = GetVersionedIndex(GetIndexDate(index.Index), Version),
+                OldIndex = index.OriginalName,
+                NewIndex = GetVersionedIndex(index.DateUtc, Version),
                 Alias = Name,
                 Script = GetReindexScripts(index.CurrentVersion),
                 TimestampField = GetTimeStampField(),
@@ -283,8 +283,9 @@ public class DailyIndex : VersionedIndex
 
             reindexWorkItem.DeleteOld = DiscardIndexesOnReindex && reindexWorkItem.OldIndex != reindexWorkItem.NewIndex;
 
-            // attempt to create the index. If it exists the index will not be created.
-            await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
+            // The name can be the alias of a renamed index, which can't be used to create an index.
+            if (!await IndexExistsAsync(reindexWorkItem.NewIndex).AnyContext())
+                await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
 
             await reindexLock.RenewAsync().AnyContext();
             await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
@@ -336,7 +337,7 @@ public class DailyIndex : VersionedIndex
                 {
                     try
                     {
-                        await CreateAliasAsync(oldestIndex.Index, GetIndexByDate(indexGroup.Key)).AnyContext();
+                        await CreateAliasAsync(oldestIndex.OriginalName, GetIndexByDate(indexGroup.Key)).AnyContext();
                     }
                     catch (Exception ex)
                     {
@@ -399,7 +400,7 @@ public class DailyIndex : VersionedIndex
             sw.Restart();
             try
             {
-                await DeleteIndexAsync(index.Index).AnyContext();
+                await DeleteIndexAsync(index.OriginalName).AnyContext();
                 _logger.LogInformation("Deleted index {Index} of age {Age:g} in {Duration:g}", index.Index,
                     Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed);
             }
@@ -472,14 +473,8 @@ public class DailyIndex : VersionedIndex
             throw new RepositoryException(indicesResponse.GetErrorMessage($"Error getting latest index mapping {filter}"), indicesResponse.OriginalException());
         }
 
-        var latestIndex = indicesResponse.Indices.Keys
-            .Where(i => OwnsIndex(i) && GetIndexVersion(i) == Version)
-            .Select(i =>
-            {
-                string indexName = i.ToString();
-                return new IndexInfo { DateUtc = GetIndexDate(indexName), Index = indexName, Version = GetIndexVersion(indexName) };
-            })
-            .Where(i => i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".
+        var latestIndex = GetOwnedIndexes(indicesResponse)
+            .Where(i => i.Version == Version && i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".
             .OrderByDescending(i => i.DateUtc)
             .FirstOrDefault();
 
