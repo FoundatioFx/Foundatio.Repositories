@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -73,8 +74,11 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
 
         var migrationStatus = await _migrationManager.GetMigrationStatus();
         Assert.Empty(migrationStatus.PendingMigrations);
-        Assert.False(migrationStatus.NeedsMigration);
+        Assert.True(migrationStatus.NeedsMigration);
         Assert.Equal(3, migrationStatus.CurrentVersion);
+
+        Assert.Equal(MigrationResult.Success, await _migrationManager.RunMigrationsAsync(TestCancellationToken));
+        Assert.False((await _migrationManager.GetMigrationStatus()).NeedsMigration);
 
         await _client.Indices.RefreshAsync(cancellationToken: TestCancellationToken);
 
@@ -271,6 +275,163 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.NotEqual(DateTime.MinValue, migrationState.StartedUtc);
         Assert.NotNull(migrationState.CompletedUtc);
         Assert.Null(migrationState.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task GetMigrationStatus_WithRegisteredMigrationsOnNewStore_LeavesTheWriteToTheLockedRun()
+    {
+        // Arrange
+        var manager = CreateManager(services => services.AddSingleton<IMigration, Version3Migration>());
+        var lockedWrites = new List<bool>();
+        using var subscription = _migrationStateRepository.DocumentsChanging.AddHandler(async (_, _) => lockedWrites.Add(await _lockProvider.IsLockedAsync(MigrationLockName)));
+
+        // Act
+        var status = await manager.GetMigrationStatus();
+        int writesByStatus = lockedWrites.Count;
+        var result = await manager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(3, status.CurrentVersion);
+        Assert.True(status.NeedsMigration);
+        Assert.Equal(0, writesByStatus);
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal([true], lockedWrites);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("3"))?.CompletedUtc);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_OnNewStoreAfterGettingStatus_RunsRepeatableMigrations()
+    {
+        // Arrange
+        var repeatable = new RepeatableMigration();
+        var manager = CreateManager(services => services
+            .AddSingleton<IMigration, Version3Migration>()
+            .AddSingleton<IMigration>(repeatable));
+        await manager.GetMigrationStatus();
+
+        // Act
+        var result = await manager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(1, repeatable.Runs);
+        Assert.False((await manager.GetMigrationStatus()).NeedsMigration);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithAddedMigrationAndBrokenRegistration_RunsTheAddedMigration()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        var manager = CreateManager(services => services.AddSingleton<IMigration>(_ => throw new ApplicationException("Boom")));
+        var migration = new CallbackMigration(MigrationType.Versioned, 2, () => Task.CompletedTask);
+        manager.Migrations.Add(migration);
+
+        // Act
+        var result = await manager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(1, migration.Runs);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithRegisteredMigrations_RunsEachOnce()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        var second = new CallbackMigration(MigrationType.Versioned, 2, () => Task.CompletedTask);
+        var third = new CallbackMigration(MigrationType.Versioned, 3, () => Task.CompletedTask);
+        var repeatable = new CallbackMigration(MigrationType.Repeatable, 3, () => Task.CompletedTask);
+        var manager = CreateManager(services => services
+            .AddSingleton<IMigration>(third)
+            .AddSingleton<IMigration>(second)
+            .AddSingleton<IMigration>(second)
+            .AddSingleton<IMigration>(repeatable)
+            .AddSingleton<IMigration>(repeatable));
+
+        // Act
+        var status = await manager.GetMigrationStatus();
+        var result = await manager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal([second, third, repeatable], status.PendingMigrations.Select(m => m.Migration));
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal((1, 1, 1), (second.Runs, third.Runs, repeatable.Runs));
+        Assert.False((await manager.GetMigrationStatus()).NeedsMigration);
+        Assert.Single(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains(nameof(Version1Migration)));
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithMigrationsRegisteredByTheirOwnType_FindsAndRunsThem()
+    {
+        // Arrange: a scan needs every migration in this assembly to be registered with a different version
+        var repeatable = new RepeatableMigration();
+        var manager = CreateManager(services => services
+            .AddSingleton<VersionedWithoutVersionMigration>()
+            .AddSingleton<Version1Migration>()
+            .AddSingleton<Version2Migration>()
+            .AddSingleton<Version3Migration>()
+            .AddSingleton(new FailingMigration(4))
+            .AddSingleton(new FailingResumableMigration(5))
+            .AddSingleton(new CallbackMigration(MigrationType.Repeatable, null, () => Task.CompletedTask))
+            .AddSingleton(repeatable));
+
+        // Act
+        var result = await manager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(8, manager.Migrations.Count);
+        Assert.Equal(5, (await manager.GetMigrationStatus()).CurrentVersion);
+        Assert.Equal(1, repeatable.Runs);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenMigrationIsAddedAfterGettingStatus_OnlyRunsTheAddedMigration()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        var manager = CreateManager(services => services
+            .AddSingleton<Version2Migration>()
+            .AddSingleton<IMigration, Version2Migration>()
+            .AddSingleton<IMigration, Version3Migration>());
+        Assert.Equal(2, (await manager.GetMigrationStatus()).PendingMigrations.Count);
+
+        // Act
+        manager.AddMigration<Version2Migration>();
+        var result = await manager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("3"));
+
+        Assert.False((await manager.GetMigrationStatus()).NeedsMigration);
+        var warning = Assert.Single(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains(nameof(Version3Migration)));
+        Assert.DoesNotContain(nameof(Version2Migration), warning.Message);
+    }
+
+    [Fact]
+    public async Task GetMigrationStatus_WithDisabledMigrationRegisteredByItsOwnType_ChecksItOnce()
+    {
+        // Arrange
+        int created = 0;
+        var manager = CreateManager(services => services
+            .AddSingleton<IMigration, Version3Migration>()
+            .AddTransient(_ =>
+            {
+                created++;
+                return new VersionedWithoutVersionMigration();
+            }));
+
+        // Act
+        var status = await manager.GetMigrationStatus();
+        await manager.GetMigrationStatus();
+
+        // Assert
+        Assert.Equal(3, status.CurrentVersion);
+        Assert.Equal(1, created);
     }
 
     [Fact]
@@ -532,6 +693,13 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
 
     private const string MigrationLockName = "migration-manager";
 
+    private MigrationManager CreateManager(Action<IServiceCollection> configure)
+    {
+        var services = new ServiceCollection();
+        configure(services);
+        return new MigrationManager(services.BuildServiceProvider(), _migrationStateRepository, _lockProvider, Log);
+    }
+
     private Task AddCompletedStateAsync(string id, MigrationType type)
     {
         return _migrationStateRepository.AddAsync(new MigrationState
@@ -644,10 +812,10 @@ public class Version3Migration : MigrationBase
 
 public class FailingMigration : MigrationBase
 {
-    public FailingMigration()
+    public FailingMigration(int version = 3)
     {
         MigrationType = MigrationType.Versioned;
-        Version = 3;
+        Version = version;
     }
 
     public int Attempts { get; set; }
@@ -661,10 +829,10 @@ public class FailingMigration : MigrationBase
 
 public class FailingResumableMigration : MigrationBase
 {
-    public FailingResumableMigration()
+    public FailingResumableMigration(int version = 3)
     {
         MigrationType = MigrationType.VersionedAndResumable;
-        Version = 3;
+        Version = version;
     }
 
     public int Attempts { get; set; }
