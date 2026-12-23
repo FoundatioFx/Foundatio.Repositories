@@ -109,6 +109,14 @@ var employee = await repository.GetByIdAsync(id,
     o => o.Cache().CacheExpiresIn(TimeSpan.FromMinutes(30)));
 ```
 
+### What Is Cached by ID
+
+Entries stored by document ID answer later unfiltered reads and supply the originals that `SaveAsync` and `RemoveAsync` load, so only complete, current documents are stored there:
+
+- **Projected reads** (`Include`, `Exclude`, `IncludeMask`, `ExcludeMask`) are never cached by ID. Give them an explicit cache key to cache them. A projected read can still be answered by a complete document that is already cached.
+- **Search results** can lag behind writes. `FindOneAsync`, and `GetByIdsAsync` when it has to search for a document, only cache by ID with `ImmediateConsistency()`.
+- **Routed IDs** passed to `GetByIdsAsync` only match a cached document with the same routing. An ID without routing matches any cached document with that ID.
+
 ### Cache Options
 
 ```csharp

@@ -1,6 +1,8 @@
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Models;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -79,6 +81,44 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         var resultsWithRouting = await _childRepository.GetByIdsAsync(idsWithRouting);
         Assert.NotNull(resultsWithRouting);
         Assert.Equal(2, resultsWithRouting.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithCachedChild_ReturnsItOnceFromCache(bool withRouting)
+    {
+        // Arrange
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        var ids = new Ids(withRouting ? new Id(child.Id, parent.Id) : new Id(child.Id));
+        await _childRepository.GetByIdsAsync(ids, o => o.Cache());
+        _cache.ResetStats();
+
+        // Act
+        var results = await _childRepository.GetByIdsAsync(ids, o => o.Cache());
+
+        // Assert
+        Assert.Equal(child.Id, Assert.Single(results).Id);
+        Assert.Equal(1, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithChildCachedFromAnotherRoute_ReadsTheRequestedRoute()
+    {
+        // Arrange
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        await _childRepository.GetByIdsAsync(new Ids(new Id(child.Id, parent.Id)), o => o.Cache());
+        string cacheKey = Assert.Single(_cache.Keys);
+        var otherChild = ChildGenerator.Generate(child.Id, "other-parent");
+        await _cache.SetAsync<ICollection<FindHit<Child>>>(cacheKey, [new FindHit<Child>(child.Id, otherChild, 0, routing: "other-parent")]);
+
+        // Act
+        var results = await _childRepository.GetByIdsAsync(new Ids(new Id(child.Id, parent.Id)), o => o.Cache());
+
+        // Assert
+        Assert.Equal(parent.Id, Assert.Single(results).ParentId);
     }
 
     [Fact]

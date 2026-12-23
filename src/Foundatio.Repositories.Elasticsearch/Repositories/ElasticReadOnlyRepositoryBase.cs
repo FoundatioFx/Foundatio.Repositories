@@ -165,7 +165,16 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (IsCacheEnabled && options.ShouldReadCache())
             hits.AddRange(await GetCachedFindHit(idList, options.GetCacheKey()).AnyContext());
 
-        var itemsToFind = idList.Except(hits.Select(i => (Id)i.Id!)).ToList();
+        // An ID without routing accepts a hit from any route.
+        var cachedIds = new HashSet<Id>(hits.Count);
+        foreach (var hit in hits)
+        {
+            cachedIds.Add(new Id(hit.Id!));
+            if (hit.Routing is not null)
+                cachedIds.Add(new Id(hit.Id!, hit.Routing));
+        }
+
+        var itemsToFind = idList.Where(id => !cachedIds.Contains(id)).ToList();
         if (itemsToFind.Count == 0)
             return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
 
@@ -200,11 +209,14 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         // fallback to doing a find
+        bool isDirtyRead = false;
         if (itemsToFind.Count > 0 && (HasParent || ElasticIndex.HasMultipleIndexes))
         {
-            var findOptions = options.Clone();
-            findOptions.PageLimit(1000);
-            var response = await FindAsync(NewQuery().Id(itemsToFind.Select(id => id.Value)!), findOptions).AnyContext();
+            // The combined hits are cached below, so this search must not use the query cache itself.
+            var findOptions = options.Clone().Cache(false).ReadCache(false).PageLimit(1000);
+            var query = NewQuery().Id(itemsToFind.Select(id => id.Value)!);
+            int realtimeHits = hits.Count;
+            var response = await FindAsync(query, findOptions).AnyContext();
             do
             {
                 if (response.Hits.Count > 0)
@@ -216,6 +228,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                     }
                 }
             } while (await response.NextPageAsync().AnyContext());
+
+            isDirtyRead = hits.Count > realtimeHits && IsDirtySearch(query, options);
         }
 
         if (IsCacheEnabled && options.ShouldUseCache())
@@ -224,7 +238,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             foreach (var id in itemsToFind)
                 hits.Add(new FindHit<T>(id, null, 0));
 
-            await AddDocumentsToCacheAsync(hits, options, false).AnyContext();
+            await AddDocumentsToCacheAsync(hits, options, isDirtyRead).AnyContext();
         }
 
         return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
@@ -593,7 +607,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         result = response.Hits.Select(h => h.ToFindHit()).ToList();
 
         if (IsCacheEnabled && options.ShouldUseCache())
-            await AddDocumentsToCacheAsync(result, options, options.GetConsistency(DefaultConsistency) == Consistency.Eventual).AnyContext();
+            await AddDocumentsToCacheAsync(result, options, IsDirtySearch(query, options)).AnyContext();
 
         return result.FirstOrDefault() ?? FindHit<T>.Empty;
     }
@@ -1138,6 +1152,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     protected async Task<ICollection<FindHit<T>>> GetCachedFindHit(ICollection<Id> ids, string? cacheKey = null)
     {
         var idList = ids.Select(id => id.Value).ToList();
+        var requestedIds = ids.ToHashSet();
         IEnumerable<FindHit<T>> result;
 
         try
@@ -1148,20 +1163,21 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 result = cacheHitsById
                     .Where(kvp => kvp.Value.HasValue && !kvp.Value.IsNull)
                     .SelectMany(kvp => kvp.Value.Value)
-                    .Where(v => v is not null && v.Document is not null && v.Id is not null && idList.Contains(v.Id));
+                    .Where(v => v is not null && v.Document is not null && MatchesRequestedId(v, requestedIds));
             }
             else
             {
                 var cacheKeyHits = await Cache.GetAsync<ICollection<FindHit<T>>>(cacheKey).AnyContext();
                 result = cacheKeyHits.HasValue && !cacheKeyHits.IsNull
-                    ? cacheKeyHits.Value.Where(v => v is not null && v.Document is not null && v.Id is not null && idList.Contains(v.Id))
+                    ? cacheKeyHits.Value.Where(v => v is not null && v.Document is not null && MatchesRequestedId(v, requestedIds))
                     : Enumerable.Empty<FindHit<T>>();
             }
 
             // Note: the distinct by is an extra safety check just in case we ever get into a weird state.
             var distinctResults = result.DistinctBy(v => v.Id).ToList();
 
-            _logger.LogTrace("Cache {HitOrMiss}: type={EntityType} key={CacheKey}", (distinctResults.Count > 0 ? "hit" : "miss"), EntityTypeName, cacheKey ?? String.Join(", ", idList));
+            if (_logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Trace))
+                _logger.LogTrace("Cache {HitOrMiss}: type={EntityType} key={CacheKey}", (distinctResults.Count > 0 ? "hit" : "miss"), EntityTypeName, cacheKey ?? String.Join(", ", idList));
 
             return distinctResults;
         }
@@ -1171,6 +1187,24 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             return Enumerable.Empty<FindHit<T>>().ToList();
         }
+    }
+
+    /// <summary>
+    /// The ID cache key does not include routing, so a routed ID only matches a hit that was stored under that route.
+    /// </summary>
+    private static bool MatchesRequestedId(FindHit<T> hit, HashSet<Id> requestedIds)
+    {
+        return hit.Id is not null && (requestedIds.Contains(new Id(hit.Id)) || (hit.Routing is not null && requestedIds.Contains(new Id(hit.Id, hit.Routing))));
+    }
+
+    /// <summary>
+    /// Search hits can lag behind writes and can be limited to part of <c>_source</c>. Either makes them unsafe to cache by document ID.
+    /// </summary>
+    private bool IsDirtySearch(IRepositoryQuery query, ICommandOptions options)
+    {
+        return options.GetConsistency(DefaultConsistency) is Consistency.Eventual
+            || query.GetIncludes().Count > 0 || query.GetExcludes().Count > 0
+            || !String.IsNullOrEmpty(query.GetIncludeMask()) || !String.IsNullOrEmpty(query.GetExcludeMask());
     }
 
     protected FindHit<T> ToFindHit(T document)
@@ -1199,17 +1233,14 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     protected virtual async Task AddDocumentsToCacheAsync(ICollection<FindHit<T>> findHits, ICommandOptions options, bool isDirtyRead)
     {
         if (options.HasCacheKey())
-        {
             await Cache.SetAsync(options.GetCacheKey()!, findHits, options.GetExpiresIn()).AnyContext();
 
-            // NOTE: Custom cache keys store the complete filtered result, but ID-based caching is skipped when includes/excludes are present to avoid incomplete data.
-            // This method also doesn't take into account any query includes or excludes but GetById(s) requests don't specify a query.
-            if (options.GetIncludes().Count > 0 || options.GetExcludes().Count > 0)
-                return;
-        }
+        // Reads that ask for the full document are served by ID, so never store a partial document there.
+        bool isPartialDocument = options.GetIncludes().Count > 0 || options.GetExcludes().Count > 0
+            || !String.IsNullOrEmpty(options.GetIncludeMask()) || !String.IsNullOrEmpty(options.GetExcludeMask());
 
         // don't add dirty read documents by id as they may be out of sync due to eventual consistency
-        if (isDirtyRead)
+        if (isDirtyRead || isPartialDocument)
             return;
 
         var findHitsById = findHits
