@@ -368,6 +368,10 @@ Updates aliases for time-series indexes, deletes expired indexes:
 await configuration.MaintainIndexesAsync();
 ```
 
+### Index Ownership
+
+Wildcard deletion (`DailyIndex.DeleteAsync`), maintenance, reindexing, and mapping lookup only act on indexes that `Index.OwnsIndex` accepts: the name parses as `{Name}-v{number}` and no other configured index with a longer name owns it. A delete logs a warning with the indexes it kept. Unconfigured names such as `logs-v2-backup` still count as owned by `logs`. Use `OwnsIndex` for any new code that lists indexes by wildcard.
+
 ### ReindexAsync
 
 ```csharp

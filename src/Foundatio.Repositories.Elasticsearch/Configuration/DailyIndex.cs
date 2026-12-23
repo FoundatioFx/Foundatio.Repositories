@@ -237,7 +237,7 @@ public class DailyIndex : VersionedIndex
 
     public override Task DeleteAsync()
     {
-        return DeleteIndexAsync($"{Name}-v*");
+        return DeleteIndexAsync(PhysicalIndexPattern);
     }
 
     public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
@@ -463,12 +463,13 @@ public class DailyIndex : VersionedIndex
         }
 
         var latestIndex = indicesResponse.Indices.Keys
-            .Where(i => GetIndexVersion(i.ToString()) == Version)
+            .Where(i => OwnsIndex(i) && GetIndexVersion(i) == Version)
             .Select(i =>
             {
                 string indexName = i.ToString();
                 return new IndexInfo { DateUtc = GetIndexDate(indexName), Index = indexName, Version = GetIndexVersion(indexName) };
             })
+            .Where(i => i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".
             .OrderByDescending(i => i.DateUtc)
             .FirstOrDefault();
 
