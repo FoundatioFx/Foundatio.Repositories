@@ -9,7 +9,8 @@ namespace Foundatio.Repositories
 
         /// <summary>
         /// Sets whether saving or removing an <see cref="Models.IVersioned"/> document fails when the stored document has a
-        /// different version. The check is on by default.
+        /// different version, and whether a patch by ID that reads the document first notices that it changed before the write.
+        /// The check is on by default.
         /// </summary>
         /// <param name="options">The options to change.</param>
         /// <param name="shouldCheckVersion"><c>true</c> to check the version, <c>false</c> to write regardless of it.</param>

@@ -302,6 +302,16 @@ await repository.PatchAsync(ids, new PartialPatch(new { Department = "Engineerin
 await repository.PatchAsync(ids, new ScriptPatch("ctx._source.reviewCount++"));
 ```
 
+Each document is patched once, even if its ID is listed twice. A document that fails doesn't stop the others: they are patched, invalidated in the cache and notified, and then the call throws an exception that names the failed IDs. See [Error Handling](#error-handling). If the patch itself throws, for example in an `ActionPatch` callback, nothing in that batch is written and the call stops.
+
+::: warning
+Patches by ID read the documents by ID, like `GetByIdsAsync`. `BeforeQuery` handlers don't filter them, even with several IDs. If you use such a handler to limit access, for example to one tenant, check the IDs before you patch.
+:::
+
+A child document can be patched without its routing, and a document in a time-based index can have an ID with another date. The repository then searches for the document, so it isn't found until it is searchable.
+
+`JsonPatch`, `ActionPatch` and pipeline `PartialPatch` read and write 500 documents at a time. Change that with `o.PageLimit(n)`.
+
 ### Patch by Query (PatchAllAsync)
 
 For `ISearchableRepository<T>`:
@@ -337,7 +347,7 @@ await repository.PatchAllAsync(
 // Immediate consistency
 await repository.PatchAsync(id, patch, o => o.ImmediateConsistency());
 
-// Skip the version check on the write (JsonPatch, ActionPatch and pipeline PartialPatch on a single id)
+// Skip the version check on the write (JsonPatch, ActionPatch and pipeline PartialPatch by id)
 await repository.PatchAsync(id, patch, o => o.SkipVersionCheck());
 
 // Change the conflict retry budget (default 10)
@@ -499,7 +509,7 @@ await repository.InvalidateCacheAsync($"employee:email:{oldEmail}");
 
 ## Soft Delete Behavior
 
-Patch operations work on documents regardless of soft delete status:
+Patch operations work on documents regardless of soft delete status, except `PatchAsync(ids)` with several IDs and a `JsonPatch` or `ActionPatch`. That skips soft-deleted documents without an error, unless you pass `IncludeSoftDeletes()`:
 
 ```csharp
 // This will patch even if document is soft-deleted
@@ -540,6 +550,8 @@ catch (VersionConflictDocumentException ex)
 
 All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConflictDocumentException` (HTTP 409). Other Elasticsearch errors produce a `DocumentException`.
 
+`PatchAsync(ids)` throws one exception after it has patched the documents it can. It is a `DocumentNotFoundException` only when every failed ID is missing. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs.
+
 | Patch Type | 404 (Not Found) | 409 (Version Conflict) | Notes |
 |------------|-----------------|------------------------|-------|
 | `PartialPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict` (with a default pipeline: get, merge, index) |
@@ -548,7 +560,7 @@ All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConf
 | `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, then indexes |
 
 ::: tip
-`ScriptPatch` and `PartialPatch` execute on the Elasticsearch node via the Update API. On a conflict, Elasticsearch re-applies them to the latest document up to `o.Retry(n)` times (default 10) without a round trip. `JsonPatch` and `ActionPatch` perform a client-side fetch-mutate-index cycle. On a conflict the resilience policy re-runs the whole cycle with a fresh fetch (see [Automatic Retry Behavior](#automatic-retry-behavior)).
+`ScriptPatch` and `PartialPatch` execute on the Elasticsearch node via the Update API. On a conflict, Elasticsearch re-applies them to the latest document up to `o.Retry(n)` times (default 10) without a round trip. `JsonPatch` and `ActionPatch` perform a client-side fetch-mutate-index cycle. On a conflict the whole cycle runs again with a fresh fetch (see [Automatic Retry Behavior](#automatic-retry-behavior)).
 :::
 
 ### Concurrency semantics
@@ -556,13 +568,13 @@ All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConf
 Patches never compare against a version **you** read. They're applied to the latest document, so they're last-write-wins for your copy:
 
 - **Update API (Script/Partial):** no version check at all; conflicts are retried server-side.
-- **JsonPatch/ActionPatch/pipeline PartialPatch (single id):** for `IVersioned` entities without `SkipVersionCheck()`, the write is checked against the version from the fetch inside the same attempt, so a concurrent change between that fetch and the write is detected and the attempt is retried. For entities that don't implement `IVersioned` there is no check, and a change made between the fetch and the write (including to unrelated fields) is silently overwritten.
-- **Batch JsonPatch/ActionPatch (`PatchAsync(ids)`, `PatchAllAsync`):** for `IVersioned` entities, each document is written with the version from the search hit, and conflicting documents are re-run one at a time through `PatchAsync(id)`. Non-versioned entities get no check.
-- **`PatchAsync(ids)` with a default pipeline (Script/Partial):** runs `PatchAsync(id)` for each id.
+- **JsonPatch/ActionPatch/pipeline PartialPatch (`PatchAsync`):** for `IVersioned` entities without `SkipVersionCheck()`, the write is checked against the version from the fetch inside the same attempt, so a concurrent change between that fetch and the write is detected and the attempt is retried. With several IDs, only the documents that conflicted are fetched and written again. For entities that don't implement `IVersioned` there is no check, and a change made between the fetch and the write (including to unrelated fields) is silently overwritten.
+- **`PatchAllAsync` JsonPatch/ActionPatch:** for `IVersioned` entities, each document is written with the version from the search hit, and conflicting documents are re-run one at a time through `PatchAsync(id)`. Non-versioned entities get no check.
+- **ScriptPatch with a default pipeline (`PatchAsync`):** update-by-query, one request per ID. A conflict is detected and retried after an index refresh.
 - **`PatchAllAsync` PartialPatch / ScriptPatch with caching enabled:** sent as one bulk request per batch (pipeline PartialPatch as a bulk index with the hit's version for `IVersioned` entities). Conflicts aren't re-run; see the known gap below.
 
 Known gaps tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344):
-- the batch paths ignore `SkipVersionCheck()`;
+- `PatchAllAsync` ignores `SkipVersionCheck()`;
 - `PatchAllAsync` with a `ScriptPatch` and caching disabled uses update-by-query with `conflicts=proceed`, which **skips** conflicting documents and only logs a warning;
 - in the `PatchAllAsync` PartialPatch / ScriptPatch-with-cache branch, any failed item (including a version conflict) makes the batch log an error and stop: no exception, no retry, the batch's successful documents aren't counted or notified, and the remaining batches aren't processed.
 
@@ -570,9 +582,10 @@ See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full
 
 ### Automatic Retry Behavior
 
-- `o.Retry(n)` means n server-side retries on the Update API paths (default 10). On the resilience policy paths (JsonPatch, ActionPatch, pipeline PartialPatch) it means n retries after the first attempt. When `Retry` isn't set, those paths use the repository's resilience policy as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second.
+- `o.Retry(n)` means n retries after the first attempt. The Update API paths retry conflicts on the server. `PatchAsync(ids)` and a `ScriptPatch` with a default pipeline retry them from the client. The default for these is 10.
+- One ID with a JsonPatch, ActionPatch or pipeline PartialPatch goes through the repository's resilience policy. When `Retry` isn't set, the policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second.
 - The resilience policy retries version conflicts and transient errors. It doesn't retry `DocumentNotFoundException`.
-- Single-document writes inside the patch paths don't have a separate 429/503 retry loop.
+- Patches that Elasticsearch rejects because of load (429 or 503) are retried the same way.
 
 ## Performance Considerations
 
@@ -610,12 +623,12 @@ Patch operations handle cache invalidation differently depending on whether the 
 
 **Document-based invalidation** (supports custom `InvalidateCacheAsync` overrides):
 - `ActionPatch` — single-doc and bulk: the modified `T` is passed to `InvalidateCacheAsync(IEnumerable<T>)` and `OnDocumentsChangedAsync`, enabling custom cache key strategies based on document properties.
-- `JsonPatch` — bulk (`PatchAllAsync`): deserialized documents are tracked and used for document-based invalidation after successful indexing.
+- `JsonPatch` — bulk (`PatchAsync(Ids)` and `PatchAllAsync`): deserialized documents are tracked and used for document-based invalidation after successful indexing.
 
 **ID-based invalidation** (removes cache entries by document ID only):
 - `ScriptPatch` — all paths: executes server-side on Elasticsearch; the modified document is never returned to the client.
-- `PartialPatch` — all paths: same as `ScriptPatch`; the Update API does not return the full document.
-- `JsonPatch` — single-doc (`PatchAsync(Id)`): uses the low-level client with raw `JToken`, so a typed `T` is not available.
+- `PartialPatch` — without a default pipeline: same as `ScriptPatch`; the Update API does not return the full document.
+- `JsonPatch` — single-doc (`PatchAsync(Id)`).
 
 ::: warning ID-Based Invalidation Limitation
 If your repository overrides `InvalidateCacheAsync(IReadOnlyCollection<ModifiedDocument<T>>)` to compute custom cache keys from document properties (e.g., composite keys, secondary lookups), those overrides will **not** fire for `ScriptPatch`, `PartialPatch`, or single-doc `JsonPatch`. Only the standard ID-based cache key is removed. Consider using `ActionPatch` with `Func<T, bool>` if you need full document-based cache invalidation for conditional updates.
@@ -637,14 +650,12 @@ await repository.PatchAsync(id, new ScriptPatch("ctx._source.name = 'Changed';")
 No-op patches (e.g., `ScriptPatch` with `ctx.op = 'none'`, `ActionPatch` returning `false`, or empty operations) do **not** send notifications.
 
 ::: warning DocumentsChanged fires with an empty document list
-For `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch`, the `DocumentsChanged` event fires but `args.Documents` is **empty** because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) provides the full document in `DocumentsChanged`. Bulk operations — including `PatchAllAsync` and `PatchAsync(Ids)` for `ActionPatch`/`JsonPatch` (which delegates to `PatchAllAsync`) — also fire `DocumentsChanged` with an **empty** documents list. If your `DocumentsChanged` handler iterates over `args.Documents`, it will see zero items for all patch types except single-document `ActionPatch`.
+For `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch`, the `DocumentsChanged` event fires but `args.Documents` is **empty** because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) provides the full document in `DocumentsChanged`. Bulk operations (`PatchAllAsync` and `PatchAsync(Ids)`) also fire `DocumentsChanged` with an **empty** documents list. If your `DocumentsChanged` handler iterates over `args.Documents`, it will see zero items for all patch types except single-document `ActionPatch`.
 :::
 
 ### PatchAsync (Multi-ID)
 
-`PatchAsync(Ids, ...)` behavior depends on the patch type:
-
-- **`ScriptPatch` / `PartialPatch`**: Sends one `EntityChanged` message **per modified ID**. IDs that result in a noop (e.g., `ScriptPatch` with `ctx.op = 'none'`) are excluded from notifications:
+`PatchAsync(Ids, ...)` sends one `EntityChanged` message **per modified ID**. IDs that result in a noop (e.g., `ScriptPatch` with `ctx.op = 'none'`) or that failed are excluded:
 
 ```csharp
 await repository.PatchAsync(new Ids(id1, id2, id3), new ScriptPatch("ctx._source.name = 'Changed';"));
@@ -652,8 +663,6 @@ await repository.PatchAsync(new Ids(id1, id2, id3), new ScriptPatch("ctx._source
 // EntityChanged { Type = "Employee", Id = "<id2>", ChangeType = Saved }
 // EntityChanged { Type = "Employee", Id = "<id3>", ChangeType = Saved }
 ```
-
-- **`JsonPatch` / `ActionPatch<T>`**: The multi-ID overload delegates to `PatchAllAsync` internally with the IDs set in the query. This means query-based notification rules apply — one `EntityChanged` per ID in the query when at least one document is modified, regardless of whether a particular ID was a noop.
 
 ### PatchAllAsync (Query-Based)
 

@@ -17,8 +17,6 @@ internal sealed record BulkResult
     public IReadOnlySet<string> RetryableIds { get; init; } = _emptySet;
     public IReadOnlySet<string> FatalIds { get; init; } = _emptySet;
 
-    public long ModifiedCount => SuccessfulIds.Count - NoopIds.Count;
-
     public string? TransportError { get; init; }
     public Exception? TransportException { get; init; }
 
@@ -29,7 +27,6 @@ internal sealed record BulkResult
         && RetryableIds.Count is 0
         && FatalIds.Count is 0;
 
-    public bool HasErrors => !IsSuccess;
     public bool HasConflicts => ConflictIds.Count > 0;
 
     internal static BulkResult From(BulkResponse response)
