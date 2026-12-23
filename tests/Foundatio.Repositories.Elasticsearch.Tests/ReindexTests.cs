@@ -56,7 +56,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         // ES does not support reindexing into the same index -- verify data is preserved after the failed reindex attempt
         var newIndex = new EmployeeIndexWithYearsEmployed(_configuration);
-        await newIndex.ReindexAsync();
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => newIndex.ReindexAsync());
 
         countResponse = await _client.CountAsync<Employee>(d => d.Indices(index.Name), cancellationToken: TestCancellationToken);
         _logger.LogRequest(countResponse);
@@ -169,7 +169,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.True((await _client.Indices.ExistsAsync(version2Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
         Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
 
-        await version2Index.ReindexAsync();
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => version2Index.ReindexAsync());
         await version2Index.Configuration.Client.Indices.RefreshAsync(Indices.All, cancellationToken: TestCancellationToken);
 
         var aliasResponse = await _client.Indices.GetAliasAsync((Indices)version2Index.Name, cancellationToken: TestCancellationToken);
@@ -450,7 +450,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         await using AsyncDisposableAction version22Scope = new(() => version22Index.DeleteAsync());
         await version22Index.ConfigureAsync();
-        await version22Index.ReindexAsync();
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => version22Index.ReindexAsync());
 
         var aliasResponse = await _client.Indices.GetAliasAsync((Indices)version1Index.Name, cancellationToken: TestCancellationToken);
         Assert.True(aliasResponse.IsValidResponse);
@@ -548,7 +548,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.True(countResponse.IsValidResponse);
         Assert.Equal(2, countResponse.Count);
 
-        Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
+        // The old index is kept because the new one holds a document that was not copied from it.
+        Assert.True((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
     }
 
     [Fact]
@@ -713,7 +714,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         var countResponse = await _client.CountAsync<Employee>(d => d.Indices(version1Index.VersionedName), cancellationToken: TestCancellationToken);
         _logger.LogRequest(countResponse);
-        Assert.Equal(404, countResponse.ApiCallDetails.HttpStatusCode);
+        // The deleted document is still in the new index, so the old index is kept to show what was deleted.
+        Assert.True(countResponse.IsValidResponse, countResponse.GetErrorMessage());
         Assert.Equal(0, countResponse.Count);
 
         countResponse = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
@@ -725,7 +727,6 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.NotNull(reindexedEmployee);
         employee.Version = reindexedEmployee.Version; // SeqNo/PrimaryTerm is not preserved across reindex
         Assert.Equal(employee, reindexedEmployee);
-        Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
     }
 
     [Fact]
