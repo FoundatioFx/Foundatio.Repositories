@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
@@ -1882,5 +1884,183 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Act & Assert — VersionedEmployeeIndex uses the same "employees" alias
         var ex = Assert.Throws<ArgumentException>(() => config.AddIndex(new VersionedEmployeeIndex(config, 1)));
         Assert.Contains("employees", ex.Message);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_WithDailyIndex_KeepsIndexesItDoesNotOwn()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, name, 2);
+        configuration.AddIndex(index);
+        configuration.AddIndex(new DailyIndex(configuration, $"{name}-v2"));
+        configuration.AddIndex(new Configuration.Index(configuration, $"{name}-v3"));
+
+        string[] owned = [$"{name}-v1-2024.01.15", $"{name}-v2-2024.01.15", $"{name}-v2-2024.01.15-error", $"{name}-copy1"];
+        string[] registered = [$"{name}-copy2", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
+        string[] unregistered = [$"{name}-other", $"{name}-vault", $"{name}-video-v1-2024.01.15"];
+        await using var _ = await CreateIndexesAsync([.. owned, .. registered, .. unregistered]);
+        await AddAliasesAsync($"{name}-copy1", $"{name}-v1-2024.01.14");
+        await AddAliasesAsync($"{name}-copy2", $"{name}-v2", $"{name}-v2-v1-2024.01.14");
+        await AddAliasesAsync($"{name}-other", $"{name}-viewers");
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        string[] kept = [.. registered, .. unregistered];
+        Assert.Equal(kept.Order(StringComparer.Ordinal), await GetIndexNamesAsync(name));
+        var warning = Assert.Single(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains($"{name}-v*"));
+        Assert.All(kept, i => Assert.Contains(i, warning.Message));
+    }
+
+    [Fact]
+    public async Task DeleteAsync_WithVersionedIndexAndNoAlias_KeepsRegisteredIndexNamedLikeAVersion()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new VersionedIndex(configuration, name, 3);
+        configuration.AddIndex(index);
+        configuration.AddIndex(new Configuration.Index(configuration, $"{name}-v2"));
+        await using var _ = await CreateIndexesAsync($"{name}-v2", $"{name}-v3");
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        Assert.Equal([$"{name}-v2"], await GetIndexNamesAsync(name));
+    }
+
+    [Fact]
+    public async Task GetCurrentVersionAsync_WhenAliasIsMissing_IgnoresIndexesItDoesNotOwn()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var index = new VersionedIndex(_configuration, name, 2);
+        await using var _ = await CreateIndexesAsync($"{name}-v1", $"{name}-viewers");
+
+        // Act & Assert
+        Assert.Equal(1, await index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task MaintainAsync_WithDailyIndex_AddsNoAliasesToIndexesItDoesNotOwn()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var index = new DailyIndex(_configuration, name);
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-video-v1-2024.01.15");
+
+        // Act
+        await index.MaintainAsync();
+
+        // Assert
+        var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
+        Assert.Equal([name, $"{name}-2024.01.15"], response.Indices[$"{name}-v1-2024.01.15"].Aliases!.Keys.Order(StringComparer.Ordinal));
+        Assert.Empty(response.Indices[$"{name}-video-v1-2024.01.15"].Aliases!);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WithDailyIndex_KeepsPartitionsOfRegisteredIndexNamedLikeAVersion()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, name, 2);
+        configuration.AddIndex(index);
+        configuration.AddIndex(new DailyIndex(configuration, $"{name}-v1"));
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-v1-v1-2024.01.15");
+        await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        Assert.Equal([$"{name}-v1-v1-2024.01.15", $"{name}-v2-2024.01.15"], await GetIndexNamesAsync(name));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeleteAsync_WithCustomPartitionNames_DeletesOnlyOwnPartitions(bool expired)
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new SuffixedDailyIndex(configuration, name) { MaxIndexAge = TimeSpan.FromDays(1) };
+        configuration.AddIndex(index);
+        configuration.AddIndex(new SuffixedDailyIndex(configuration, $"{name}-video"));
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15-archive", $"{name}-video-v1-2024.01.15-archive");
+
+        // Act
+        await (expired ? index.MaintainAsync() : index.DeleteAsync());
+
+        // Assert
+        Assert.Equal([$"{name}-video-v1-2024.01.15-archive"], await GetIndexNamesAsync(name));
+    }
+
+    [Fact]
+    public async Task GetLatestIndexMapping_WithOtherMatchingIndexes_ReturnsMappingOfNewestPartition()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new SuffixedDailyIndex(configuration, name);
+        configuration.AddIndex(index);
+        configuration.AddIndex(new DailyIndex(configuration, $"{name}-v1"));
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.14", $"{name}-v1-2024.01.15", $"{name}-v1-backup", $"{name}-v1-v1-2024.01.16");
+        var mappingResponse = await _client.Indices.PutMappingAsync<object>(m => m.Indices($"{name}-v1-2024.01.15").Properties(p => p.Keyword("message")), TestCancellationToken);
+        Assert.True(mappingResponse.IsValidResponse, mappingResponse.DebugInformation);
+
+        // Act
+        var mapping = index.GetLatestMapping();
+
+        // Assert
+        Assert.IsType<KeywordProperty>(mapping?.Properties?["message"]);
+    }
+
+    private async Task<AsyncDisposableAction> CreateIndexesAsync(params string[] names)
+    {
+        foreach (string name in names)
+        {
+            var response = await _client.Indices.CreateAsync(name, cancellationToken: TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.DebugInformation);
+        }
+
+        return new AsyncDisposableAction(async () => await _client.Indices.DeleteAsync(Indices.Parse(String.Join(",", names)), d => d.IgnoreUnavailable()));
+    }
+
+    private async Task AddAliasesAsync(string index, params string[] aliases)
+    {
+        foreach (string alias in aliases)
+        {
+            var response = await _client.Indices.PutAliasAsync(index, alias, TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.DebugInformation);
+        }
+    }
+
+    private async Task<IEnumerable<string>> GetIndexNamesAsync(string name)
+    {
+        var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        return response.Indices.Keys.Order(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Accepts any text around the date, so a partition can be named "logs-v1-2024.01.15-archive".
+    /// </summary>
+    private sealed class SuffixedDailyIndex(IElasticConfiguration configuration, string name) : DailyIndex(configuration, name)
+    {
+        public TypeMapping? GetLatestMapping() => GetLatestIndexMapping();
+
+        protected override DateTime GetIndexDate(string index)
+        {
+            var match = Regex.Match(index, @"\d{4}\.\d{2}\.\d{2}");
+            return match.Success
+                ? DateTime.ParseExact(match.Value, "yyyy.MM.dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal)
+                : DateTime.MaxValue;
+        }
     }
 }

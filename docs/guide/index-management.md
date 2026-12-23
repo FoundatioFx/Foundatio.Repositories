@@ -1149,6 +1149,15 @@ await configuration.DeleteIndexesAsync();
 await index.DeleteAsync();
 ```
 
+Deleting a `DailyIndex` or `MonthlyIndex` removes the open partitions of every schema version, including `-error` indexes. The pattern it uses, such as `logs-v*`, can match indexes that belong to something else. Those are kept, and a warning lists them:
+
+- Indexes without a version number after `logs-v`, such as `logs-video-v1-2024.01.15`.
+- Indexes of another configured index with a longer name. If `logs-v2` is configured too, `logs-v2-v1-2024.01.15` belongs to it and is not version 2 of `logs`.
+
+Maintenance, reindexing, and mapping lookup leave the same indexes alone.
+
+An index that is not configured but reads as a version, such as `logs-v2-backup`, still counts as part of `logs` and is deleted with it. Don't use the `{name}-v{number}` prefix for anything else.
+
 ### Reindex
 
 ```csharp

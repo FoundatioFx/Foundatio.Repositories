@@ -415,7 +415,7 @@ public class VersionedIndex : Index, IVersionedIndex
         var aliasIndices = aliasResponse.Values;
 #endif
         var indices = response.Indices.Keys
-            .Where(i => version < 0 || GetIndexVersion(i.ToString()) == version)
+            .Where(i => OwnsIndex(i) && (version < 0 || GetIndexVersion(i) == version))
             .Select(i =>
             {
                 string indexName = i.ToString();
