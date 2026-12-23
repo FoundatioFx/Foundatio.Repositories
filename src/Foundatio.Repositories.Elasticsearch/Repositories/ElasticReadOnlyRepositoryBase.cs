@@ -188,6 +188,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         // Build MultiGetOperation objects for each ID
         var itemsForMultiGet = itemsToFind.Where(i => i.Routing != null || !HasParent).ToList();
+        List<MultiGetError>? itemErrors = null;
         if (itemsForMultiGet.Count > 0)
         {
             var docOperations = itemsForMultiGet
@@ -212,6 +213,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             // An ID with and without its routing can both find the same document.
             foreach (var findHit in multiGetResults.ToFindHits(_logger).DistinctBy(h => (h.Id, h.Routing)))
                 AddFoundHit(findHit, hits, itemsToFind);
+
+            if (itemsToFind.Count > 0)
+                itemErrors = multiGetResults.GetItemErrors();
         }
 
         // fallback to doing a find
@@ -219,27 +223,23 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         ICommandOptions? searchOptions = null;
         if (itemsToFind.Count > 0 && (HasParent || ElasticIndex.HasMultipleIndexes))
         {
-            // The combined hits are cached below, so this search must not use the query cache itself.
-            var findOptions = options.Clone().Cache(false).ReadCache(false).PageLimit(1000);
-            var query = NewQuery().Id(itemsToFind.Select(id => id.Value)!);
-            var requestedIds = itemsToFind.ToHashSet();
-            int hitsBeforeSearch = hits.Count;
-            var response = await FindAsync(query, findOptions).AnyContext();
-            do
-            {
-                if (response.Hits.Count > 0)
-                {
-                    // The search ignores routing, so it can also find documents from other routes.
-                    foreach (var hit in response.Hits.Where(h => h.Document != null && MatchesRequestedId(h, requestedIds)))
-                        AddFoundHit(hit, hits, itemsToFind);
-                }
-            } while (await response.NextPageAsync().AnyContext());
+            (searchQuery, searchOptions) = await FindRemainingItemsAsync(itemsToFind, hits, options).AnyContext();
 
-            if (hits.Count > hitsBeforeSearch)
-            {
-                searchQuery = query;
-                searchOptions = findOptions;
-            }
+            // The search was complete, so a document that it didn't find isn't in another index and doesn't exist.
+            if (options.ShouldThrowOnMultiGetErrors())
+                itemErrors?.RemoveAll(e => e.Error?.Type is "index_not_found_exception");
+        }
+
+        if (itemErrors is { Count: > 0 })
+        {
+            var missingIds = itemsToFind.Select(id => id.Value).ToHashSet();
+            itemErrors.RemoveAll(e => !missingIds.Contains(e.Id));
+            if (itemErrors.Count > 0 && options.ShouldThrowOnMultiGetErrors())
+                throw new DocumentException(GetMultiGetErrorMessage(itemErrors));
+
+            // A document that could not be read may still exist, so it must not be cached as not found.
+            missingIds.ExceptWith(itemErrors.Select(e => e.Id));
+            itemsToFind.RemoveWhere(id => !missingIds.Contains(id.Value));
         }
 
         if (IsCacheEnabled && options.ShouldUseCache())
@@ -256,6 +256,40 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
     }
 
+    /// <summary>
+    /// Searches for the IDs that are still missing and moves the ones it finds from <paramref name="itemsToFind"/> to <paramref name="hits"/>.
+    /// </summary>
+    /// <returns>The last search that found documents, or nulls if none did. The searches differ only in their IDs.</returns>
+    private async Task<(IRepositoryQuery? Query, ICommandOptions? Options)> FindRemainingItemsAsync(HashSet<Id> itemsToFind, List<FindHit<T>> hits, ICommandOptions options)
+    {
+        // Searching for a limited number of IDs at a time stays inside the result window (10,000 by default).
+        const int batchSize = 1000;
+        (IRepositoryQuery?, ICommandOptions?) lastSearch = default;
+        var requestedIds = itemsToFind.ToHashSet();
+        string[] ids = requestedIds.Select(id => id.Value).Distinct().ToArray();
+        foreach (string[] batch in ids.Chunk(batchSize))
+        {
+            // The caller caches the combined hits, so the searches must not use the query cache themselves.
+            var query = NewQuery().Id(batch);
+            var findOptions = options.Clone().Cache(false).ReadCache(false).PlainPaging().PageLimit(batchSize)
+                .RequireCompleteResults(options.ShouldThrowOnMultiGetErrors());
+
+            int hitsBeforeSearch = hits.Count;
+            var response = await FindAsync(query, findOptions).AnyContext();
+            do
+            {
+                // The search ignores routing, so it can also find documents from other routes.
+                foreach (var hit in response.Hits.Where(h => h.Document is not null && MatchesRequestedId(h, requestedIds)))
+                    AddFoundHit(hit, hits, itemsToFind);
+            } while (await response.NextPageAsync().AnyContext());
+
+            if (hits.Count > hitsBeforeSearch)
+                lastSearch = (query, findOptions);
+        }
+
+        return lastSearch;
+    }
+
     private static void AddFoundHit(FindHit<T> hit, List<FindHit<T>> hits, HashSet<Id> itemsToFind)
     {
         hits.Add(hit);
@@ -263,6 +297,15 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         // A document with routing can also be requested by its ID alone.
         itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
         itemsToFind.Remove(new Id(hit.Id!));
+    }
+
+    private static string GetMultiGetErrorMessage(IReadOnlyCollection<MultiGetError> errors)
+    {
+        // Every error has already been logged, so keep the message bounded when a whole batch fails.
+        const int maxErrors = 10;
+        string details = String.Join("; ", errors.Take(maxErrors).Select(e => $"id={e.Id}, index={e.Index}, type={e.Error?.Type}, reason={e.Error?.Reason}"));
+        string omitted = errors.Count > maxErrors ? $"; and {errors.Count - maxErrors} more" : String.Empty;
+        return $"Error getting {errors.Count} document(s): {details}{omitted}";
     }
 
     public Task<FindResults<T>> GetAllAsync(CommandOptionsDescriptor<T>? options)
@@ -937,7 +980,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             search.Timeout(timeout.ToElasticDuration());
         }
 
-        if (!usePit)
+        if (options.ShouldRequireCompleteResults())
+            search.AllowPartialSearchResults(false);
+        else if (!usePit)
             search.IgnoreUnavailable();
         search.TrackTotalHits(new TrackHits(options.ShouldTrackTotalHits()));
 

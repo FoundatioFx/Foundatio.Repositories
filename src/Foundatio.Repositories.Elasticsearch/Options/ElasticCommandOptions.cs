@@ -21,6 +21,48 @@ namespace Foundatio.Repositories
             return options.BuildOption(TrackTotalHitsKey, enabled);
         }
 
+        internal const string ThrowOnMultiGetErrorsKey = "@ThrowOnMultiGetErrors";
+
+        /// <summary>
+        /// Makes <c>GetByIdsAsync</c> throw a <see cref="DocumentException"/> when Elasticsearch could not read a requested
+        /// document, for example because its index is closed or its shard is unavailable. By default the error is logged and
+        /// the document is omitted, which looks the same as a document that does not exist.
+        /// </summary>
+        /// <remarks>
+        /// Documents that do not exist are still omitted. For time-series and parent/child repositories the error is thrown
+        /// only when the fallback search does not find the document. The fallback search must also be complete: an unavailable
+        /// index, a failed shard or a timeout throws. If it is, a daily or monthly index that does not exist counts as a
+        /// missing document, not as an error. Documents already in the cache are returned without a read.
+        /// </remarks>
+        public static T ThrowOnMultiGetErrors<T>(this T options, bool enabled = true) where T : ICommandOptions
+        {
+            return options.BuildOption(ThrowOnMultiGetErrorsKey, enabled);
+        }
+
+        internal const string RequireCompleteResultsKey = "@RequireCompleteResults";
+
+        /// <summary>
+        /// Makes a search fail instead of skipping unavailable indexes, failed shards or timed out shards. Elasticsearch can't
+        /// reject incomplete scroll pages or running async searches, so use this with <see cref="PlainPaging"/>.
+        /// </summary>
+        internal static T RequireCompleteResults<T>(this T options, bool enabled = true) where T : ICommandOptions
+        {
+            return options.BuildOption(RequireCompleteResultsKey, enabled);
+        }
+
+        /// <summary>
+        /// Starts at the first page and pages by offset, so the search leaves nothing open on the server. Clears the paging mode
+        /// and position that the caller set or that a previous search left in the options, and turns off async search.
+        /// </summary>
+        internal static T PlainPaging<T>(this T options) where T : ICommandOptions
+        {
+            options.Values.Remove(SnapshotPagingKey);
+            options.Values.Remove(SnapshotPagingScrollIdKey);
+            options.Values.Remove(SearchAfterQueryExtensions.SearchAfterKey);
+            options.Values.Remove(SearchAfterQueryExtensions.SearchBeforeKey);
+            return options.SearchAfterPaging(false).AsyncQueryEnabled(false).PageNumber(1);
+        }
+
         public static T SnapshotPaging<T>(this T options) where T : ICommandOptions
         {
             return options.BuildOption(SnapshotPagingKey, true);
@@ -146,6 +188,16 @@ namespace Foundatio.Repositories.Options
         public static IncludeResolver? GetIncludeResolver(this ICommandOptions options)
         {
             return options.SafeGetOption<IncludeResolver>(IncludeResolverKey);
+        }
+
+        public static bool ShouldThrowOnMultiGetErrors(this ICommandOptions options)
+        {
+            return options.SafeGetOption<bool>(SetElasticOptionsExtensions.ThrowOnMultiGetErrorsKey, false);
+        }
+
+        internal static bool ShouldRequireCompleteResults(this ICommandOptions options)
+        {
+            return options.SafeGetOption<bool>(SetElasticOptionsExtensions.RequireCompleteResultsKey, false);
         }
 
         public static bool ShouldUseSnapshotPaging(this ICommandOptions options)
