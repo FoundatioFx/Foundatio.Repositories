@@ -4,12 +4,23 @@ namespace Foundatio.Repositories.Elasticsearch.Jobs;
 
 public record ReindexWorkItem
 {
+    /// <summary>The name of the index to copy from. It must be a single index, not an alias.</summary>
     public required string OldIndex { get; init; }
+
+    /// <summary>The name of the index to copy to. It must be a single index that exists, not an alias.</summary>
     public required string NewIndex { get; init; }
+
     public required string Alias { get; init; }
     public string? Script { get; init; }
     public bool DeleteOld { get; set; }
     public string? TimestampField { get; init; }
+
+    /// <summary>
+    /// Only copies documents that changed since this time, according to <see cref="TimestampField"/>. Defaults to null, which copies all of them.
+    /// </summary>
+    /// <remarks>
+    /// If the alias has already moved, this still copies, replaces newer documents in the new index and never deletes the old index.
+    /// </remarks>
     public DateTime? StartUtc { get; init; }
 
     /// <summary>

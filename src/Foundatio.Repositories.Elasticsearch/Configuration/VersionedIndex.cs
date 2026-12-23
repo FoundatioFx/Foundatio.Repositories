@@ -277,6 +277,9 @@ public class VersionedIndex : Index, IVersionedIndex
 
         var reindexWorkItem = CreateReindexWorkItem(currentVersion);
 
+        // attempt to create the index. If it exists the index will not be created.
+        await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
+
         Func<int, string?, Task> wrappedCallback = async (progress, message) =>
         {
             await reindexLock.RenewAsync().AnyContext();
