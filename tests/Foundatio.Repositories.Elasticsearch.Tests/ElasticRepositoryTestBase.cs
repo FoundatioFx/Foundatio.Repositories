@@ -43,10 +43,32 @@ public abstract class ElasticRepositoryTestBase : TestWithLoggingBase
     public override async ValueTask InitializeAsync()
     {
         await base.InitializeAsync();
-        if (!_elasticsearchReady)
-            await _client.WaitForReadyAsync(new CancellationTokenSource(TimeSpan.FromMinutes(1)).Token);
+        if (_elasticsearchReady)
+            return;
 
+        await _client.WaitForReadyAsync(new CancellationTokenSource(TimeSpan.FromMinutes(1)).Token);
+        await EnsureTestClusterAsync(_client);
         _elasticsearchReady = true;
+    }
+
+    /// <summary>
+    /// The <c>cluster.name</c> set in docker-compose.yml. These tests delete indexes, so they only run against a cluster with this name.
+    /// </summary>
+    internal const string TestClusterName = "foundatio-repositories-tests";
+
+    internal static async Task EnsureTestClusterAsync(ElasticsearchClient client)
+    {
+        if (client.ElasticsearchClientSettings.NodePool.Nodes.Count > 1)
+            throw new InvalidOperationException("ELASTICSEARCH_URL must be a single URL, because only one of the clusters behind several URLs would be checked before the tests delete indexes.");
+
+        var response = await client.InfoAsync();
+        if (response.IsValidResponse && String.Equals(response.ClusterName, TestClusterName, StringComparison.Ordinal))
+            return;
+
+        string actual = response.IsValidResponse ? $"is named '{response.ClusterName}'" : $"could not be identified (HTTP {response.ApiCallDetails.HttpStatusCode})";
+        throw new InvalidOperationException(
+            $"These tests delete indexes and only run against an Elasticsearch cluster named '{TestClusterName}'. The cluster at {response.ApiCallDetails.Uri?.Authority} {actual}. " +
+            $"Start one with 'docker compose up -d elasticsearch', or set ELASTICSEARCH_URL to a disposable cluster started with 'cluster.name={TestClusterName}'.");
     }
 
     protected virtual async Task RemoveDataAsync(bool configureIndexes = true)
