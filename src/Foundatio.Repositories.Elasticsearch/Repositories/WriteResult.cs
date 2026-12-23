@@ -1,8 +1,10 @@
 using System;
+using System.Linq;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
 using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Repositories.Elasticsearch.Extensions;
+using ErrorCause = Elastic.Clients.Elasticsearch.ErrorCause;
 
 namespace Foundatio.Repositories.Elasticsearch;
 
@@ -10,6 +12,9 @@ namespace Foundatio.Repositories.Elasticsearch;
 internal enum WriteStatus
 {
     Succeeded,
+
+    /// <summary>There is no document with this ID in the index and routing it was looked for.</summary>
+    NotFound,
 
     /// <summary>Any failure not listed below. The write may have been applied, for example when the request timed out.</summary>
     Failed,
@@ -25,11 +30,14 @@ internal enum WriteStatus
 }
 
 /// <summary>
-/// What Elasticsearch did with one document of an add, save or remove. Results are matched to documents by position,
+/// What Elasticsearch did with one document of an add, save, patch or remove. Results are matched to documents by position,
 /// because the same ID can appear twice in one call, or in several indexes.
 /// </summary>
 internal readonly record struct WriteResult(WriteStatus Status, string? Error = null, Exception? Exception = null, ElasticDocumentVersion Version = default)
 {
+    /// <summary>The patch succeeded without changing the document, so nothing was written.</summary>
+    public bool IsNoop { get; init; }
+
     /// <summary>The stored document may not be the cached one: a failed write can still have been applied, and a conflict means that something else wrote it.</summary>
     public bool IsStoredDocumentUnknown => Status is WriteStatus.Failed or WriteStatus.Conflict;
 
@@ -51,43 +59,94 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
     public static WriteResult[] From(BulkResponse response, int operationCount)
     {
         var results = new WriteResult[operationCount];
-        if (response.Items is null || response.Items.Count != operationCount)
+        if (GetFailure(response, response.Items?.Count, operationCount) is { } failure)
         {
-            var failure = From(response);
-            if (failure.Status is WriteStatus.Succeeded)
-                failure = new WriteResult(WriteStatus.Failed, $"Elasticsearch returned {response.Items?.Count ?? 0} results for {operationCount} documents");
-
             Array.Fill(results, failure);
             return results;
         }
 
         int index = 0;
-        foreach (var item in response.Items)
+        foreach (var item in response.Items!)
             results[index++] = From(item);
 
         return results;
     }
 
+    /// <summary>Returns the failure of the whole request when the response doesn't have one item per operation, otherwise null.</summary>
+    public static WriteResult? GetFailure(ElasticsearchResponse response, int? itemCount, int operationCount)
+    {
+        if (itemCount == operationCount)
+            return null;
+
+        var failure = From(response);
+        return failure.Status is WriteStatus.Succeeded
+            ? new WriteResult(WriteStatus.Failed, $"Elasticsearch returned {itemCount ?? 0} results for {operationCount} documents")
+            : failure;
+    }
+
+    /// <summary>Returns the result of an update by query for a single ID.</summary>
+    public static WriteResult From(UpdateByQueryResponse response)
+    {
+        if (response.Failures?.FirstOrDefault() is { } failure)
+            return CreateFailure(failure.Status, failure.Cause?.Type, GetReason(failure.Cause), response.OriginalException());
+
+        var result = From((ElasticsearchResponse)response);
+        if (result.Status is not WriteStatus.Succeeded)
+            return result;
+
+        if (response.VersionConflicts > 0)
+            return new WriteResult(WriteStatus.Conflict, "The document changed after the update by query found it");
+
+        if (response.Total is null or 0)
+            return new WriteResult(WriteStatus.NotFound);
+
+        return result with { IsNoop = response.Updated is null or 0 && response.Deleted is null or 0 };
+    }
+
+    /// <summary>Returns why a multi get didn't return a document. It has no error when the document doesn't exist.</summary>
+    public static WriteResult FromReadError(ErrorCause? error)
+    {
+        return error is null ? new WriteResult(WriteStatus.NotFound) : CreateFailure(null, error.Type, GetReason(error), null);
+    }
+
     private static WriteResult From(ResponseItem item)
     {
         return item.IsValid
-            ? new WriteResult(WriteStatus.Succeeded, Version: item.GetElasticVersion())
-            : CreateFailure(item.Status, item.Error?.Type, item.Error?.Reason, null);
+            ? new WriteResult(WriteStatus.Succeeded, Version: item.GetElasticVersion()) { IsNoop = item.Result is "noop" }
+            : CreateFailure(item.Status, item.Error?.Type, GetReason(item.Error), null);
+    }
+
+    /// <summary>Adds the innermost cause, because a failed script or mapping only says so in the outer reason.</summary>
+    private static string? GetReason(ErrorCause? error)
+    {
+        var cause = error?.CausedBy;
+        while (cause?.CausedBy is not null)
+            cause = cause.CausedBy;
+
+        return cause is null ? error?.Reason : $"{error!.Reason}: {cause.Reason}";
     }
 
     private static WriteResult CreateFailure(int? httpStatus, string? errorType, string? reason, Exception? exception)
     {
         var status = httpStatus switch
         {
+            _ when errorType is "document_missing_exception" or "index_not_found_exception" => WriteStatus.NotFound,
             400 when errorType is "o_c_c_not_supported_exception" or "occ_not_supported_exception" => WriteStatus.VersioningNotSupported,
             409 => WriteStatus.Conflict,
             429 => WriteStatus.Rejected,
+            // The documents of a multi get have an error without a status.
+            null when errorType is "es_rejected_execution_exception" => WriteStatus.Rejected,
             // A gateway can also answer 503, after Elasticsearch may have applied the write.
             503 when errorType is not null => WriteStatus.Rejected,
             _ => WriteStatus.Failed
         };
 
-        string message = errorType is null ? reason ?? $"HTTP status {httpStatus}" : $"[{httpStatus}] {errorType}: {reason}";
+        string message = (httpStatus, errorType) switch
+        {
+            (_, null) => reason ?? $"HTTP status {httpStatus}",
+            (null, _) => $"{errorType}: {reason}",
+            _ => $"[{httpStatus}] {errorType}: {reason}"
+        };
         return new WriteResult(status, message, exception);
     }
 }

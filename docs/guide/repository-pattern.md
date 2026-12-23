@@ -465,6 +465,8 @@ BeforeQuery.AddHandler((sender, args) =>
 });
 ```
 
+Operations by ID, such as `GetByIdAsync` and `PatchAsync`, read the documents directly and don't apply this filter. Check the tenant yourself before you use an ID that came from a user.
+
 ## Next Steps
 
 - [Elasticsearch Setup](/guide/elasticsearch-setup) - Configure your Elasticsearch connection

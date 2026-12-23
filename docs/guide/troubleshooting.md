@@ -509,9 +509,9 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 |-----------|------------|------------|
 | `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists, and no document in the call failed for another reason | No — remove the existing document or use `SaveAsync` |
 | `VersionConflictDocumentException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
-| `DocumentNotFoundException` | `PatchAsync` when the target document doesn't exist (HTTP 404) | No — verify the document ID |
+| `DocumentNotFoundException` | `PatchAsync` when a target document doesn't exist (HTTP 404). With several IDs, the others are patched first | No — verify the document ID |
 | `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
-| `DocumentVersioningNotSupportedException` | `SaveAsync` / `RemoveAsync(document)` on an index with sequence numbers disabled | No — see [Indexes Without Sequence Numbers](/guide/versioning#indexes-without-sequence-numbers-elasticsearch-9-4) |
+| `DocumentVersioningNotSupportedException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` on an index with sequence numbers disabled | No — see [Indexes Without Sequence Numbers](/guide/versioning#indexes-without-sequence-numbers-elasticsearch-9-4) |
 | `DocumentException` | Other Elasticsearch errors not covered above | Depends on the underlying cause |
 
 ### Partial Failures on Bulk Operations
@@ -547,7 +547,7 @@ catch (VersionConflictDocumentException ex)
 - **HTTP 409** (Version Conflict) — **not** retried; the caller must handle conflict resolution
 - `DuplicateDocumentException` — **not** retried
 
-No retry starts more than 30 seconds after the first request, so a write can fail with retries left when the requests themselves are slow. Each retry logs a warning with the number of rejected documents, the attempt and Elasticsearch's reason. Patches go through the repository resilience policy, which also retries version conflicts on the fetch-and-index paths. See [Versioning: Retry options](/guide/versioning#retry-options).
+No retry starts more than 30 seconds after the first request, so a write can fail with retries left when the requests themselves are slow. Each retry logs a warning with the number of failed documents, the attempt and Elasticsearch's reason. Patches by ID are retried in the same cases and also retry version conflicts. See [Versioning: Retry options](/guide/versioning#retry-options).
 
 ::: info Reindex task-status polling uses its own backoff
 This resilience policy covers the initial reindex kickoff request. Once reindexing has started, progress is monitored by repeatedly polling the Elasticsearch task status API, which is a plain "did this succeed" response rather than a thrown exception — so it isn't covered by the policy above. That polling loop has its own dedicated exponential backoff (1 second, doubling up to a 30 second cap, with +/-25% jitter so concurrent reindex operations failing for the same reason don't retry in lockstep) on failure. See [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) for the scenario this protects against.

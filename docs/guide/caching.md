@@ -160,7 +160,7 @@ The repository automatically invalidates cache in most scenarios.
 | `SaveAsync` | Cache invalidated by ID, then documents re-added |
 | `RemoveAsync` | Cache invalidated by document ID |
 | `PatchAsync` (single ID) | Cache invalidated by ID |
-| `PatchAsync` (multiple IDs) | Cache invalidated for all IDs |
+| `PatchAsync` (multiple IDs) | Cache invalidated for each modified ID |
 
 ### Code Flow for Save
 
