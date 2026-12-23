@@ -240,4 +240,144 @@ public sealed class ElasticReindexerTests
         // Act & Assert
         return Assert.ThrowsAsync<ArgumentNullException>(() => reindexer.ReindexAsync(null!));
     }
+
+    [Theory]
+    [InlineData("GET /old/_alias", 500, "{}")]
+    [InlineData("GET /_tasks", 403, "{}")]
+    [InlineData("GET /_tasks", 200, """{ "nodes": {}, "node_failures": [{ "type": "failed_node_exception", "reason": "Failed node [a]" }] }""")]
+    [InlineData("POST /old/_refresh", 200, """{ "_shards": { "total": 2, "successful": 1, "failed": 1 } }""")]
+    [InlineData("POST /_reindex", 429, "{}")]
+    [InlineData("GET /_tasks/node:1", 200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 10, "created": 4, "failures": [], "canceled": "by user request" } }""")]
+    [InlineData("GET /_tasks/node:1", 200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 10, "created": 10, "failures": [], "timed_out": true } }""")]
+    [InlineData("GET /_tasks/node:1", 200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 0, "failures": [], "canceled": "by user request" } }""")]
+    [InlineData("GET /_tasks/node:1", 200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}} }""")]
+    [InlineData("GET /_tasks/node:1", 200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "error": { "type": "index_not_found_exception", "reason": "no such index [old]" } }""")]
+    public async Task ReindexAsync_WhenACompleteCopyIsNotConfirmed_DoesNotMoveTheAlias(string request, int statusCode, string body)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { [request] = (statusCode, body) };
+
+        // Act
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("new")]
+    [InlineData("old")]
+    [InlineData("other")]
+    public async Task ReindexAsync_WhenTheAliasResponseIsLost_OnlyContinuesIfTheNewIndexHasTheAlias(string aliasedIndex)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch["POST /_aliases"] = (502, "{}");
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_aliases" || aliasedIndex is "old")
+                return;
+
+            elasticsearch["GET /_alias/alias"] = (200, $$"""{ "{{aliasedIndex}}": { "aliases": { "alias": {} } } }""");
+            elasticsearch[$"GET /{aliasedIndex}/_alias"] = (200, $$"""{ "{{aliasedIndex}}": { "aliases": { "alias": {} } } }""");
+            elasticsearch["GET /old/_alias"] = (200, """{ "old": { "aliases": {} } }""");
+        };
+
+        // Act
+        var reindex = elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        if (aliasedIndex is "new")
+            await reindex;
+        else
+            await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindex);
+
+        Assert.Equal(aliasedIndex is "new", elasticsearch.Requests.Contains("DELETE /old"));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenItIsUnknownWhetherTheAliasMoved_SaysSo()
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /new/_count")
+                return;
+
+            elasticsearch["POST /_aliases"] = (503, "{}");
+            elasticsearch["GET /_alias/alias"] = (503, "{}");
+            elasticsearch["GET /new/_alias"] = (503, "{}");
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("the aliases may have moved", ex.Reason);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("GET /_tasks")]
+    [InlineData("POST /old/_refresh")]
+    [InlineData("POST /_reindex")]
+    public async Task ReindexAsync_WhenTheLastPassCannotStartAtFirst_TriesAgain(string request)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+        var response = elasticsearch[request];
+        elasticsearch.OnRequest = current =>
+        {
+            if (current is "POST /_aliases")
+                elasticsearch[request] = (429, "{}");
+            else if (current == request)
+                elasticsearch[request] = response;
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("POST /_reindex", 500, "{}")]
+    [InlineData("GET /_tasks/node:1", 200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 10, "created": 4, "failures": [] } }""")]
+    public async Task ReindexAsync_WhenTheLastPassFails_ThrowsAndKeepsTheOldIndex(string request, int statusCode, string body)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = current =>
+        {
+            if (current is "POST /_aliases")
+                elasticsearch[request] = (statusCode, body);
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("the aliases have moved", ex.Reason);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("GET /old/_stats", 403, "{}")]
+    [InlineData("POST /old/_count", 503, "{}")]
+    [InlineData("POST /new/_count", 200, """{ "count": 9, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""")]
+    public async Task ReindexAsync_WhenACompleteCopyIsNotConfirmedAfterTheAliasMoved_KeepsTheOldIndex(string request, int statusCode, string body)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { [request] = (statusCode, body) };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Contains("POST /_aliases", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
 }

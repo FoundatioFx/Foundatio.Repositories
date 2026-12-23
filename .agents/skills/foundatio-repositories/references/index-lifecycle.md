@@ -148,8 +148,8 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 1. New index created (`employees-v2`) with new mapping
 2. Elasticsearch reindex API copies data from v1 to v2
 3. Reindex scripts transform data during migration
-4. Alias atomically switched from v1 to v2
-5. Old index deleted (if `DiscardIndexesOnReindex = true`, no failures, and new count >= old count)
+4. Alias atomically switched from v1 to v2, only after every document was copied; otherwise `ReindexIncompleteException` and the alias stays on v1
+5. Old index deleted (if `DiscardIndexesOnReindex = true`, no change was missed, and copied count == old count; otherwise kept with a warning)
 
 **Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.
 
@@ -157,27 +157,30 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 
 `DailyIndex`/`MonthlyIndex` migrate **one dated partition at a time**, oldest → newest. Each partition's old index is deleted as the *final step of that partition's own reindex*, before the next partition starts — it never duplicates all partitions then bulk-deletes the originals. Peak extra disk = ~one partition, not the whole dataset.
 
-> **Trigger explicitly with `configuration.ReindexAsync()` or `index.ReindexAsync()`.** Unlike a single `VersionedIndex<T>`, time-series indexes are **not** migrated by `ConfigureIndexesAsync(beginReindexingOutdated: true)`: its queued work item targets the unversioned base name (`audit-v1`), which doesn't match dated partitions (`audit-v1-2024.01`). `DailyIndex`/`MonthlyIndex` don't override `CreateReindexWorkItem`/`VersionedName`, so the queue path is a safe no-op for them. All time-series reindex tests call `index.ReindexAsync()` directly.
+> **Trigger explicitly with `configuration.ReindexAsync()` or `index.ReindexAsync()`.** Unlike a single `VersionedIndex<T>`, time-series indexes are **not** migrated by `ConfigureIndexesAsync(beginReindexingOutdated: true)`: a work item describes one index, not dated partitions (`audit-v1-2024.01`), so it only logs a warning for them. All time-series reindex tests call `index.ReindexAsync()` directly.
 
 Per partition (`ReindexAsync`, under a distributed lock keyed on the alias):
 
 1. Create `audit-v2-2024.01` with the new mapping.
 2. Reindex v1 → v2 (first pass).
-3. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` (reads now hit v2).
-4. Second-pass catch-up for docs written during the first pass.
-5. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true), no failures, and new count >= old count.
+3. Catch up on docs written during the first pass.
+4. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` (reads now hit v2).
+5. Catch up again on docs written before the swap.
+6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true), no change was missed, and copied count == old count. Otherwise it is kept with a warning; later reindexes and maintenance leave it alone.
+
+A partition that fails keeps its aliases and doesn't stop the others. `ReindexAsync` throws an `AggregateException` at the end.
 
 Partitions past `MaxIndexAge` are skipped (left for maintenance). The umbrella alias spans both migrated (v2) and not-yet-migrated (v1) partitions during the upgrade, so reads/writes keep working. Ordering: `GetIndexesAsync` → `.OrderBy(i => i.DateUtc)`; per-partition delete: `ElasticReindexer.ReindexAsync`.
 
 **Concurrency:** *Within an index* a reindex is strictly sequential — one partition at a time (`await`ed `foreach` in `DailyIndex.ReindexAsync`), and each ES `_reindex` is a single **unsliced** task (library never sets `slices`). *Across indexes* it depends on the trigger: `configuration.ReindexAsync()` runs them sequentially (`foreach`), but `ElasticMigrationJob` runs them **in parallel** (`Task.WhenAll`, one task per outdated index). A distributed lock keyed on the alias (`reindex:<alias>`, held 20 min, auto-renewed on progress) still caps a given index to one reindex cluster-wide across pods. So a single-index upgrade needs ~one partition of disk headroom; parallel multi-index runs need ~one in-flight partition per concurrent index.
 
-**What triggers it:** Nothing runs a reindex automatically — no background timer, hosted service, or auto-discovered job. Three ways to trigger one: (1) **call `configuration.ReindexAsync()` / `index.ReindexAsync()` directly** — deterministic, what every reindex test uses, the recommended path. (2) **`ConfigureIndexesAsync(beginReindexingOutdated: true)`** (the default) only *enqueues* a `ReindexWorkItem`; it doesn't run it. Running it requires an `IQueue<WorkItemData>` on `ElasticConfiguration` AND a worker with `ReindexWorkItemHandler` registered to dequeue and process it — neither is wired up by the library. **If no queue is configured, `ConfigureIndexesAsync()` throws `InvalidOperationException` the moment an index is outdated** — this repo's own sample app (`samples/Foundatio.SampleApp/.../ElasticExtensions.cs`) avoids this by passing `beginReindexingOutdated: false`. Even fully wired up, this path is a no-op for time-series (see above). (3) **`ElasticMigrationJobBase`** is an abstract, opt-in helper to derive from and register in your own job runner (it correctly calls `ConfigureIndexesAsync(null, false)` then reindexes outdated indexes in parallel) — it is **not auto-registered, auto-discovered, or referenced anywhere** in this repo or its sample app; treat it as scaffolding, not a default mechanism. `MaintainIndexesJob` never reindexes (aliases/retention only).
+**What triggers it:** Nothing runs a reindex automatically — no background timer, hosted service, or auto-discovered job. Three ways to trigger one: (1) **call `configuration.ReindexAsync()` / `index.ReindexAsync()` directly** — deterministic, what every reindex test uses, the recommended path. (2) **`ConfigureIndexesAsync(beginReindexingOutdated: true)`** (the default) only *enqueues* a `ReindexWorkItem`; it doesn't run it. Running it requires an `IQueue<WorkItemData>` on `ElasticConfiguration` AND a worker with `ReindexWorkItemHandler` registered to dequeue and process it — neither is wired up by the library. **If no queue is configured, `ConfigureIndexesAsync()` throws `InvalidOperationException` the moment an index is outdated** — this repo's own sample app (`samples/Foundatio.SampleApp/.../ElasticExtensions.cs`) avoids this by passing `beginReindexingOutdated: false`. Even fully wired up, this path skips time-series indexes (see above). (3) **`ElasticMigrationJobBase`** is an abstract, opt-in helper to derive from and register in your own job runner (it correctly calls `ConfigureIndexesAsync(null, false)` then reindexes outdated indexes in parallel) — it is **not auto-registered, auto-discovered, or referenced anywhere** in this repo or its sample app; treat it as scaffolding, not a default mechanism. `MaintainIndexesJob` never reindexes (aliases/retention only).
 
-**Recovering from a rolling restart mid-upgrade:** the lock (`reindex:audit`, 20 min TTL, renewed on progress) expires on its own if the holder dies — no explicit release needed, a new instance's `AcquireAsync` just waits then proceeds. The ES-side `_reindex` task runs server-side (`wait_for_completion=false`) and is unaffected by the client dying. A retried first pass resumes from the newest doc already in the new partition (`GetResumeStartingPointAsync`, `>=` range query) instead of recopying the whole period. Partitions are discovered by physical index name, not alias membership, so a partition whose alias was swapped but not yet deleted before a crash is still found and finished (resume copy → swap → delete) on the next run. Two instances racing for the same index never double-migrate it: the lock serializes them, and the loser's post-lock version check finds the version already advanced and returns.
+**Recovering from a rolling restart mid-upgrade:** the lock (`reindex:audit`, 20 min TTL, renewed on progress) expires on its own if the holder dies — no explicit release needed, a new instance's `AcquireAsync` just waits then proceeds. The ES-side `_reindex` task runs server-side (`wait_for_completion=false`) and keeps going when the client dies; the next run cancels it before it copies the whole partition again. A partition whose alias was already swapped is not copied again, because that could overwrite newer docs; its old index is kept for you to compare and delete. Two instances racing for the same index never double-migrate it: the lock serializes them, and the loser's post-lock version check finds the version already advanced and returns.
 
-**Write flip / no gap:** writes target the unversioned dated alias (`audit-2024.01`). After the first pass, all aliases on the old partition (dated + umbrella + windowed) are repointed to v2 in a **single atomic `UpdateAliasesAsync`** → no aliasing gap. Docs written to v1 during the first pass are copied by the second-pass catch-up (timestamp/ObjectId `>= now-1s`, `Conflicts=proceed`), so no lost-write gap for append-only data.
+**Write flip / no gap:** writes target the unversioned dated alias (`audit-2024.01`). After the first pass and the first catch-up, all aliases on the old partition (dated + umbrella + windowed) are repointed to v2 in a **single atomic `UpdateAliasesAsync`** → no aliasing gap. A last catch-up copies what was written to v1 before the swap (timestamp/ObjectId; the first goes back 5 minutes before the start, the last 1 second before the first catch-up), so no lost-write gap for append-only data. An update made to v2 in that short window can be overwritten by an older one from v1.
 
-**Why oldest → newest:** time-series writes land in the current period, so old partitions are effectively immutable — migrating them first means near-empty second-pass catch-up and no write contention, while the one volatile (current) partition is done last with the smallest catch-up window. Also frees disk progressively from oldest data, and is deterministic/resumable (each run lists only still-old-version partitions via the min-version `GetCurrentVersionAsync`, so an interrupted run resumes with the remainder in the same order). Introduced as an index-management stability fix (2017).
+**Why oldest → newest:** time-series writes land in the current period, so old partitions are effectively immutable — migrating them first means near-empty catch-up and no write contention, while the one volatile (current) partition is done last with the smallest catch-up window. Also frees disk progressively from oldest data, and is deterministic/resumable (each run lists only still-old-version partitions via the min-version `GetCurrentVersionAsync`, so an interrupted run resumes with the remainder in the same order). Introduced as an index-management stability fix (2017).
 
 ### Reindex Scripts
 
@@ -392,15 +395,19 @@ A reindex reporting no progress for too long is treated as stalled and abandoned
 
 ### Crash Recovery
 
-If an instance crashes mid-reindex, the lock is never explicitly released — it expires 20 minutes after the last renewal, and another instance's `AcquireAsync` then proceeds. The Elasticsearch-side `_reindex` task runs server-side (`wait_for_completion=false`) and is unaffected by the client dying. A retried first pass resumes from the newest document already in the new index (`>=` range query) rather than recopying everything. `VersionedIndex.ReindexAsync()` — and the per-partition loop in `DailyIndex`/`MonthlyIndex` — are resume-safe for this reason. See "Recovering from a rolling restart mid-upgrade" above for the time-series specifics (orphaned already-swapped partitions, racing instances).
+If an instance crashes mid-reindex, the lock is never explicitly released — it expires 20 minutes after the last renewal, and another instance's `AcquireAsync` then proceeds. The Elasticsearch-side `_reindex` task runs server-side (`wait_for_completion=false`) and keeps going when the client dies. The next run cancels it and copies everything again, because documents are not copied in order. If the alias had already moved, nothing is copied and the old index is kept. See "Recovering from a rolling restart mid-upgrade" above for the time-series specifics.
 
-### Second-Pass Catch-Up
+### Failures
 
-After the first reindex pass completes, a second pass catches documents written during the first:
+`ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again, unless the message says that the aliases have moved or may have moved. In that case the old index is kept, running it again copies nothing, and the documents changed since the time in the message have to be copied by hand (`_reindex` with `op_type: create`, then compare the ones in both). Rejected documents are recorded in `{newIndex}-error`.
 
-1. **TimestampField available** (e.g., `IHaveDates` models): timestamp-based range query (preferred)
-2. **No TimestampField, ObjectId-format IDs**: ObjectId-based range queries
-3. **No TimestampField, non-ObjectId IDs**: Cannot perform second pass (logs a Warning)
+### Catch-Up
+
+Two more passes copy documents written during the first, one before and one after the alias moves:
+
+1. **TimestampField available** (e.g., `IHaveDates` models): timestamp-based range query (preferred). Updates that leave the timestamp alone are missed (all updates for `IHaveCreatedDate`-only models), so the old index is kept
+2. **No TimestampField, ObjectId-format IDs**: ObjectId-based range queries. Only finds new documents, so the old index is kept if an existing one was updated
+3. **No TimestampField, non-ObjectId IDs**: Changes can't be found. Throws before the alias moves if the old index changed; pause writes and run it again
 
 ### ConfigureIndexesAsync Concurrency
 
@@ -477,6 +484,7 @@ public class EmployeeIndex : VersionedIndex<Employee>
 | Error | `Error updating index ({name}) mappings. Changing existing fields requires a new index version.` | Tried to change existing field type on VersionedIndex |
 | Warning | `Adding new analyzer/tokenizer/filter to existing index (requires close/reopen)` | New analysis component needs index close/reopen |
 | Error | `Error getting task status while reindexing: {OldIndex} -> {NewIndex}` | Task status poll failed (e.g. `es_rejected_execution_exception` from indexing pressure); retried with exponential backoff (1s, doubling, capped at 30s) |
-| Error | `Failed to get the status {N} times in a row for reindex task ... reindexing {OldIndex} -> {NewIndex}` | Status polling gave up after `MAX_STATUS_FAILS` (10) consecutive failures; reindex progress can no longer be tracked, but the server-side `_reindex` task keeps running |
+| Warning | `Keeping old index {OldIndex} after reindexing to {NewIndex} because it may hold changes that were not copied.` | The new index is in use. Compare the two, then delete the old index yourself |
+| Warning | `Canceling reindex task {ReindexTaskId} because it still writes to {NewIndex}` | An earlier reindex stopped before its Elasticsearch task did |
 
 DailyIndex never emits mapping errors from the built-in configuration path (since `ConfigureAsync` is a no-op).

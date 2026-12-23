@@ -227,9 +227,9 @@ public class ReindexWorkItem
     public string NewIndex { get; set; }
     public string Alias { get; set; }
     public string Script { get; set; }        // Painless script for data transformation
-    public bool DeleteOld { get; set; }       // Delete old index after successful reindex
+    public bool DeleteOld { get; set; }       // Delete old index once everything it holds was copied
     public string TimestampField { get; set; } // Field for incremental reindex
-    public DateTime? StartUtc { get; set; }   // Start time for incremental reindex
+    public DateTime? StartUtc { get; set; }   // Only copy documents changed since then, also after the alias has moved (default: all)
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
     public float? ReindexRequestsPerSecond { get; set; } // Throttle in docs/sec (default: unlimited)
 }
@@ -238,8 +238,8 @@ public class ReindexWorkItem
 **Features:**
 - **Automatic Lock Renewal**: The handler sets `AutoRenewLockOnProgress = true`, which automatically renews the distributed lock whenever progress is reported
 - **Progress Reporting**: Reports progress percentage and status messages during reindex
-- **Two-Pass Reindex**: Performs a second pass to catch documents modified during the first pass. Uses `TimestampField` if available; falls back to ObjectId-based range queries if document IDs are ObjectId-format; logs a warning if neither strategy is available
-- **Error Handling**: Failed documents are stored in an error index (`{newIndex}-error`)
+- **Catch-Up**: Copies documents that were modified during the first pass, once before and once after the alias moves. Uses `TimestampField` if available; falls back to ObjectId-based range queries if document IDs are ObjectId-format; fails if neither is available and the old index changed. See [Catch-Up Strategy](/guide/index-management#catch-up-strategy)
+- **Error Handling**: The alias only moves after every document was copied. Otherwise the work item fails with a `ReindexIncompleteException`, and rejected documents are stored in an error index (`{newIndex}-error`). See [Error Handling During Reindex](/guide/index-management#error-handling-during-reindex)
 - **Resilient Status Polling**: Progress is tracked by repeatedly polling the Elasticsearch task status API; failures back off exponentially with jitter (1 second, doubling up to a 30 second cap, +/-25% jitter) instead of retrying immediately, so a struggling cluster isn't hammered with repeated requests, and multiple work items failing at once don't retry in lockstep
 - **Stall Detection Scales With Throttle**: A reindex making no progress for too long is treated as stalled and abandoned. The threshold defaults to 10 minutes, but when `ReindexRequestsPerSecond` is set low enough that Elasticsearch's own inter-batch pause (`ReindexBatchSize` ÷ `ReindexRequestsPerSecond`, with a 3x safety margin) would exceed 10 minutes, the threshold extends to cover it - so a healthy, intentionally throttled reindex isn't mistaken for a stalled one
 - **Validated Throttle Settings**: `ReindexBatchSize`/`ReindexRequestsPerSecond` must be positive, finite numbers when set - `ReindexAsync` throws `ArgumentOutOfRangeException` immediately for a zero, negative, `NaN`, or infinite value
@@ -259,7 +259,7 @@ await queue.EnqueueAsync(new ReindexWorkItem
     Alias = "employees",
     Script = "ctx._source.department = ctx._source.dept; ctx._source.remove('dept');",
     DeleteOld = true,
-    TimestampField = "updatedUtc",  // Enable two-pass reindex
+    TimestampField = "updatedUtc",  // Finds documents changed during the reindex
     ReindexBatchSize = 200,          // Lower this if large documents trip indexing pressure limits
     ReindexRequestsPerSecond = 500   // Optional: throttle to reduce load on a busy cluster
 });
@@ -293,11 +293,12 @@ The reindex process reports progress through several stages:
 | Progress | Stage |
 |----------|-------|
 | 0% | Starting reindex |
-| 0-90% | First pass: copying documents |
-| 91% | First pass complete, updating aliases |
+| 0-85% | First pass: copying documents |
+| 85-90% | Catching up on documents modified during the first pass |
+| 91% | Every document copied, updating aliases |
 | 92% | Aliases updated |
-| 92-96% | Second pass: catching modified documents |
-| 97% | Second pass complete |
+| 92-96% | Catching up on documents modified before the aliases moved |
+| 97% | Last pass complete |
 | 98% | Verifying document counts |
 | 99% | Deleting old index (if configured) |
 | 100% | Complete |
@@ -308,12 +309,13 @@ Example progress messages during reindex:
 
 ```
 0%: Starting reindex...
-45%: Total: 1,000,000 Completed: 450,000 VersionConflicts: 0
-90%: Total: 1,000,000 Completed: 900,000 VersionConflicts: 12
+38%: [employees-v2] Total: 1,000,000 Completed: 450,000 VersionConflicts: 0
+85%: [employees-v2] Total: 1,000,000 Completed: 1,000,000 VersionConflicts: 0
+90%: [employees-v2] Total: 150 Completed: 150 VersionConflicts: 0
 91%: Total: 1,000,000 Completed: 1,000,000
 92%: Updated aliases: employees Remove: employees-v1 Add: employees-v2
-97%: Total: 150 Completed: 150 (second pass)
-98%: Old Docs: 1,000,000 New Docs: 1,000,012
+97%: Total: 3 Completed: 3
+98%: Old Docs: 1,000,012 Copied Docs: 1,000,012
 99%: Deleted index: employees-v1
 100%: Complete
 ```
