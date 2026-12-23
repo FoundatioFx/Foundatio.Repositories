@@ -390,6 +390,9 @@ var nextResults = await repository.FindAsync(
     o => o.SearchAfterToken(results.GetSearchAfterToken()));
 ```
 
+If any shard fails, the search throws a `DocumentException`, because the next page would start after the documents that the
+failed shard didn't return.
+
 > [!WARNING]
 > **Avoid unstable sort keys (`_doc`, `_score`) with search after paging.** These keys are only
 > stable *within* a point-in-time. In the default `Live` mode the underlying `search_after` cursor
@@ -409,6 +412,25 @@ var nextResults = await repository.FindAsync(
 >
 > Note: the repository always appends the document id as a tiebreaker, so a query with no explicit
 > sort is safe. The danger is an explicit unstable sort key in `Live` mode.
+
+#### Indexes without an `id` mapping
+
+An index created outside the library, for example by Logstash, may not map `id`. The repository can still query it:
+Elasticsearch treats the missing `id` as empty, and documents with equal sort values come back in no particular order.
+
+Cursors need a unique tiebreaker, so `Live` search-after paging and `SearchBefore` throw a `DocumentException` rather than
+skip or repeat documents, even if only some of the queried indexes don't map `id`. `BatchProcessAsync` uses `Live` paging by
+default. Page these indexes with a point-in-time or a snapshot instead:
+
+```csharp
+var results = await repository.FindAsync(
+    q => q.SortDescending(e => e.Date),
+    o => o.SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+```
+
+The same rules apply if `id` is mapped as `text`. The repository sorts by its `keyword` sub-field, or treats `id` as unmapped
+if there isn't one. `DailyIndex` and `MonthlyIndex` only read the server mapping of indexes that the library created, so
+declare a `text` id in `ConfigureIndexMapping` when an external writer creates daily or monthly indexes.
 
 ## Aggregations
 

@@ -121,6 +121,7 @@ IReadOnlyRepository<T>
 ## Gotchas
 
 - **Unmapped fields silently return zero results**: `.Dynamic(false)` is standard. Adding a model property without a corresponding mapping in `ConfigureIndexMapping` means queries on it silently return empty results with no error.
+- **Externally created indexes may not map `id`**: Queries still work, but `Live` search-after paging (the `BatchProcessAsync` default) and `SearchBefore` throw because the cursor needs a unique tiebreaker. Use `SearchAfterPaging(SearchAfterPagingMode.PointInTime)` or `SnapshotPaging()`.
 - **`.Index(start, end)` is only for DailyIndex/MonthlyIndex**: It routes to physical daily/monthly shards. On `VersionedIndex` (single index) it is a no-op. Always pair with `.DateRange()`.
 - **Painless uses `==` not `===`**: The `===` operator does not exist in Painless. Always use `==` for equality in ScriptPatch scripts.
 - **`NextPageAsync()` mutates in-place**: It returns `Task<bool>` and replaces `.Documents`/`.Hits` on the same result object. Do not hold references to the previous page.

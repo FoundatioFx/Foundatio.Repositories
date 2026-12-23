@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Mapping;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Parsers;
+using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
@@ -12,6 +15,7 @@ using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
 using Foundatio.Repositories.Utility;
+using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using TimeZoneConverter;
 using Xunit;
@@ -1295,6 +1299,174 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         if (!String.IsNullOrEmpty(finalPitId))
             Assert.False(await ((ISupportPointInTime)_employeeRepository).ClosePointInTimeAsync(finalPitId));
     }
+
+    [Fact]
+    public async Task FindAsync_WithUnmappedId_ReturnsDocuments()
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await using var index = await CreateIndexWithoutIdMappingAsync(utcDate, 3);
+
+        // Act
+        var results = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate).SortDescending(e => e.Value));
+        var first = await _dailyRepository.FindOneAsync(q => q.Index(utcDate, utcDate));
+        var count = await _dailyRepository.CountAsync(q => q.Index(utcDate, utcDate));
+        bool exists = await _dailyRepository.ExistsAsync(q => q.Index(utcDate, utcDate));
+
+        // Assert
+        Assert.Equal([2, 1, 0], results.Documents.Select(d => d.Value));
+        Assert.NotNull(first.Document);
+        Assert.Equal(3, count.Total);
+        Assert.True(exists);
+    }
+
+    [Fact]
+    public async Task FindAsync_WithIdMappedOnSomeIndexes_ReturnsDocumentsFromEveryIndex()
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await using var index = await CreateIndexWithoutIdMappingAsync(utcDate, 3);
+        var logEvents = Enumerable.Range(0, 2).Select(_ => LogEventGenerator.Generate(createdUtc: utcDate.AddDays(1))).ToList();
+        logEvents[0].Value = 10;
+        logEvents[1].Value = 11;
+        await _dailyRepository.AddAsync(logEvents, o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate.AddDays(1)));
+        var paged = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate.AddDays(1)), o => o.PageLimit(1).SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+
+        // Assert
+        Assert.Equal([0, 1, 2, 10, 11], results.Documents.Select(d => d.Value).Order());
+        Assert.Equal([0, 1, 2, 10, 11], (await GetAllValuesAsync(paged)).Order());
+    }
+
+    [Fact]
+    public async Task FindAsync_WithPointInTimePagingAndUnmappedId_ReturnsEveryDocumentOnce()
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await using var index = await CreateIndexWithoutIdMappingAsync(utcDate, 5);
+
+        // Act
+        // Every document has the same date, so only the point in time's own tiebreaker separates them.
+        var results = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate).SortAscending(e => e.Date), o => o.PageLimit(2).SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+
+        // Assert
+        Assert.Equal([0, 1, 2, 3, 4], (await GetAllValuesAsync(results)).Order());
+    }
+
+    [Theory]
+    [InlineData(SearchAfterPagingMode.Live, false)]
+    [InlineData(SearchAfterPagingMode.Live, true)]
+    [InlineData(SearchAfterPagingMode.PointInTime, true)]
+    public async Task FindAsync_WithUnmappedIdAndCursorThatRequiresUniqueId_ThrowsDocumentException(SearchAfterPagingMode mode, bool searchBefore)
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await using var index = await CreateIndexWithoutIdMappingAsync(utcDate, 3);
+
+        // Act & Assert
+        // Every document has the same date, so paging without a unique id would silently skip rows.
+        await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.FindAsync(
+            q => q.Index(utcDate, utcDate).SortAscending(e => e.Date),
+            o =>
+            {
+                o.PageLimit(1).SearchAfterPaging(mode);
+                return searchBefore ? o.SearchBefore(utcDate.AddDays(1).ToString("O"), "id") : o;
+            }));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindAsync_WithLivePagingAndIdMappedOnSomeIndexes_ThrowsDocumentException(bool asyncQuery)
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await using var index = await CreateIndexWithoutIdMappingAsync(utcDate, 2);
+        await _dailyRepository.AddAsync(LogEventGenerator.Generate(createdUtc: utcDate.AddDays(1)), o => o.ImmediateConsistency());
+
+        // Act & Assert
+        // Only the shards that don't map id fail, which Elasticsearch reports as a successful search by default.
+        await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.FindAsync(
+            q => q.Index(utcDate, utcDate.AddDays(1)),
+            o => asyncQuery ? o.SearchAfterPaging().AsyncQuery(TimeSpan.FromSeconds(10)) : o.SearchAfterPaging()));
+    }
+
+    [Theory]
+    [InlineData(SearchAfterPagingMode.Live, true)]
+    [InlineData(SearchAfterPagingMode.PointInTime, true)]
+    [InlineData(SearchAfterPagingMode.PointInTime, false)]
+    public async Task FindAsync_WithTextMappedId_ReturnsEveryDocumentOnce(SearchAfterPagingMode mode, bool hasKeywordSubField)
+    {
+        // Arrange
+        using var index = new ExternalLogEventIndex(_configuration);
+        using var repository = new ExternalLogEventRepository(index);
+        await using var _ = await CreateTextMappedIndexAsync(index.Name, 5, hasKeywordSubField);
+
+        // Act
+        var results = await repository.FindAsync(q => q.SortAscending(e => e.Date));
+        var paged = await repository.FindAsync(q => q.SortAscending(e => e.Date), o => o.PageLimit(2).SearchAfterPaging(mode));
+
+        // Assert
+        Assert.Equal([0, 1, 2, 3, 4], results.Documents.Select(d => d.Value).Order());
+        Assert.Equal([0, 1, 2, 3, 4], (await GetAllValuesAsync(paged)).Order());
+    }
+
+    [Fact]
+    public async Task FindAsync_WithLivePagingAndTextMappedIdWithoutKeywordSubField_ThrowsDocumentException()
+    {
+        // Arrange
+        using var index = new ExternalLogEventIndex(_configuration);
+        using var repository = new ExternalLogEventRepository(index);
+        await using var _ = await CreateTextMappedIndexAsync(index.Name, 3, hasKeywordSubField: false);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.FindAsync(q => q.SortAscending(e => e.Date), o => o.PageLimit(1).SearchAfterPaging()));
+    }
+
+    private static async Task<List<int>> GetAllValuesAsync(FindResults<LogEvent> results)
+    {
+        var values = new List<int>();
+        do
+        {
+            values.AddRange(results.Documents.Select(d => d.Value));
+        } while (await results.NextPageAsync());
+
+        return values;
+    }
+
+    /// <summary>
+    /// Creates a daily index the way an external writer such as Logstash does: by indexing documents that have no id,
+    /// so the server mapping doesn't match the mapping declared in code.
+    /// </summary>
+    private Task<AsyncDisposableAction> CreateIndexWithoutIdMappingAsync(DateTime utcDate, int count)
+    {
+        return IndexDocumentsAsync($"{_configuration.DailyLogEvents.Name}-{utcDate:yyyy.MM.dd}", Enumerable.Range(0, count).Select(i => new { date = utcDate, value = i }));
+    }
+
+    private async Task<AsyncDisposableAction> CreateTextMappedIndexAsync(string index, int count, bool hasKeywordSubField)
+    {
+        var idProperty = new TextProperty { Fields = hasKeywordSubField ? new Properties { { "keyword", new KeywordProperty() } } : null };
+        var response = await _client.Indices.CreateAsync(index, i => i.Mappings(new TypeMapping { Properties = new Properties { { "id", idProperty } } }), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        return await IndexDocumentsAsync(index, Enumerable.Range(0, count).Select(i => new { id = ObjectId.GenerateNewId().ToString(), date = utcDate, value = i }));
+    }
+
+    private async Task<AsyncDisposableAction> IndexDocumentsAsync<T>(string index, IEnumerable<T> documents) where T : class
+    {
+        var response = await _client.IndexManyAsync(documents, index, TestCancellationToken);
+        Assert.False(response.Errors, response.DebugInformation);
+        await _client.Indices.RefreshAsync(index, TestCancellationToken);
+
+        return new AsyncDisposableAction(async () => await _client.Indices.DeleteAsync(index, CancellationToken.None));
+    }
+
+    private sealed class ExternalLogEventIndex(IElasticConfiguration configuration) : Index<LogEvent>(configuration, "external-logevents");
+
+    private sealed class ExternalLogEventRepository(IIndex index) : ElasticRepositoryBase<LogEvent>(index);
 
     [Fact]
     public async Task GetAllWithSearchAfterPagingWithCustomSortAsync()
