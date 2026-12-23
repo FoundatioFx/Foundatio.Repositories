@@ -384,14 +384,14 @@ var results = await repository.FindAsync(
     q => q.SortDescending(e => e.CreatedUtc),
     o => o.SearchAfterPaging());
 
-// For subsequent pages, use the token
+// For subsequent pages, use the token (serializer is the ITextSerializer of your Elasticsearch configuration)
 var nextResults = await repository.FindAsync(
     q => q.SortDescending(e => e.CreatedUtc),
-    o => o.SearchAfterToken(results.GetSearchAfterToken()));
+    o => o.SearchAfterToken(results.GetSearchAfterToken(), serializer));
 ```
 
-If any shard fails, the search throws a `DocumentException`, because the next page would start after the documents that the
-failed shard didn't return.
+If any shard fails or the query reaches its `Timeout()`, the search throws a `DocumentException` instead of returning
+a partial page, because the next page would start after the missing documents.
 
 > [!WARNING]
 > **Avoid unstable sort keys (`_doc`, `_score`) with search after paging.** These keys are only
@@ -418,9 +418,12 @@ failed shard didn't return.
 An index created outside the library, for example by Logstash, may not map `id`. The repository can still query it:
 Elasticsearch treats the missing `id` as empty, and documents with equal sort values come back in no particular order.
 
+Reading more than one page by page number can therefore repeat or miss documents. A point-in-time or a snapshot avoids that.
+
 Cursors need a unique tiebreaker, so `Live` search-after paging and `SearchBefore` throw a `DocumentException` rather than
 skip or repeat documents, even if only some of the queried indexes don't map `id`. `BatchProcessAsync` uses `Live` paging by
-default. Page these indexes with a point-in-time or a snapshot instead:
+default, and so do `RemoveAllAsync` and `PatchAllAsync` when they read documents first. Page these indexes with a
+point-in-time or a snapshot instead:
 
 ```csharp
 var results = await repository.FindAsync(
