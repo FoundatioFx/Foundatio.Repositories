@@ -29,7 +29,18 @@ namespace Foundatio.Repositories
         internal const string ReadCacheEnabledKey = "@ReadCacheEnabled";
         public static T ReadCache<T>(this T options) where T : ICommandOptions
         {
-            return options.BuildOption(ReadCacheEnabledKey, true);
+            return options.ReadCache(true);
+        }
+
+        /// <summary>
+        /// Enables or disables cache reads without changing cache writes. Takes precedence over <c>Cache()</c>.
+        /// </summary>
+        /// <remarks>
+        /// Removing by ID and looking up original documents always read from the cache.
+        /// </remarks>
+        public static T ReadCache<T>(this T options, bool enabled) where T : ICommandOptions
+        {
+            return options.BuildOption(ReadCacheEnabledKey, enabled);
         }
 
         internal const string CacheKeyKey = "@CacheKey";

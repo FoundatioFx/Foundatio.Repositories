@@ -131,6 +131,9 @@ o.CacheExpiresAt(DateTime.UtcNow.AddHours(1))
 // Read from cache only (don't write)
 o.ReadCache()
 
+// Write to cache but don't read from it
+o.Cache().ReadCache(false)
+
 // Disable caching for this operation
 o.Cache(false)
 ```

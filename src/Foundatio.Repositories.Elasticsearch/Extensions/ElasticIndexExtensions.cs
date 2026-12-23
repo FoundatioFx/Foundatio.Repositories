@@ -5,6 +5,7 @@ using System.Linq;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.AsyncSearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
+using Elastic.Clients.Elasticsearch.Core.MGet;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
@@ -72,7 +73,7 @@ public static class ElasticIndexExtensions
 
         if (!response.IsValidResponse)
         {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404 && !options.ShouldRequireCompleteResults())
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
@@ -457,6 +458,22 @@ public static class ElasticIndexExtensions
             if (findHit is not null)
                 yield return findHit;
         }
+    }
+
+    /// <summary>
+    /// Gets the items Elasticsearch could not read, or <c>null</c> when there are none. A missing document is not an error.
+    /// </summary>
+    internal static List<MultiGetError>? GetItemErrors<T>(this MultiGetResponse<T> response) where T : class
+    {
+        List<MultiGetError>? errors = null;
+        foreach (var doc in response.Docs)
+        {
+            var error = doc.Match<MultiGetError?>(static _ => null, static e => e);
+            if (error is not null)
+                (errors ??= []).Add(error);
+        }
+
+        return errors;
     }
 
     private static readonly long _epochTicks = new DateTimeOffset(1970, 1, 1, 0, 0, 0, 0, TimeSpan.Zero).Ticks;

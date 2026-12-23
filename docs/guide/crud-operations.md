@@ -75,6 +75,17 @@ var employees = await repository.GetByIdsAsync(ids);
 Console.WriteLine($"Found {employees.Count} employees");
 ```
 
+When Elasticsearch can't read a document, for example because its index is closed or its shard is unavailable, `GetByIdsAsync` logs a warning and omits the document. That looks the same as a document that doesn't exist. If a missing document leads to a delete or an authorization decision, use `ThrowOnMultiGetErrors()` to get a `DocumentException` instead:
+
+```csharp
+var employees = await repository.GetByIdsAsync(ids, o => o.ThrowOnMultiGetErrors());
+```
+
+- Documents that don't exist are still omitted.
+- Time-series and parent/child repositories look for remaining IDs with a fallback search. The error is thrown only if that search doesn't find the document. The search must also be complete: an unavailable index, a failed shard or a timeout throws.
+- If the fallback search is complete, an ID whose daily or monthly index doesn't exist, for example because retention removed it, is omitted like any other missing document. If the repository has no index at all, the call throws.
+- The option doesn't bypass cached documents or make the fallback search real-time.
+
 ### Get All Documents
 
 ```csharp
@@ -380,6 +391,8 @@ do
 | `.Cache()` | Enable caching |
 | `.CacheKey(key)` | Set cache key |
 | `.CacheExpiresIn(duration)` | Set cache expiration |
+| `.ReadCache(bool)` | Enable or disable cache reads without changing cache writes |
+| `.ThrowOnMultiGetErrors()` | Throw when `GetByIdsAsync` can't read a document |
 | `.Notifications(bool)` | Enable/disable notifications |
 | `.SkipValidation()` | Skip document validation |
 | `.SkipVersionCheck()` | Skip optimistic concurrency |

@@ -1,6 +1,8 @@
 using System.Threading.Tasks;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Exceptions;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -79,6 +81,32 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         var resultsWithRouting = await _childRepository.GetByIdsAsync(idsWithRouting);
         Assert.NotNull(resultsWithRouting);
         Assert.Equal(2, resultsWithRouting.Count);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithUnavailableIndexAndNoRouting_ThrowsWhenThrowOnMultiGetErrors()
+    {
+        // Without routing, a child can't be read with a multi-get and is only found by the fallback search.
+        using var repository = new RoutingRequiredChildRepository(_configuration);
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Generate(), o => o.ImmediateConsistency());
+        var child = await repository.AddAsync(ChildGenerator.Generate(parentId: parent.Id), o => o.ImmediateConsistency());
+        Assert.Single(await repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+
+        var closeResponse = await _client.Indices.CloseAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
+        Assert.True(closeResponse.IsValidResponse, closeResponse.DebugInformation);
+        Assert.Empty(await repository.GetByIdsAsync([child.Id]));
+        await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+
+        await _client.Indices.DeleteAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
+        await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+    }
+
+    private sealed class RoutingRequiredChildRepository : ChildRepository
+    {
+        public RoutingRequiredChildRepository(MyAppElasticConfiguration configuration) : base(configuration)
+        {
+            HasParent = true;
+        }
     }
 
     [Fact]
