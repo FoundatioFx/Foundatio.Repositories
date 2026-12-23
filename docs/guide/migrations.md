@@ -352,6 +352,13 @@ public override async Task RunAsync(MigrationContext context)
 
 ### Handling Cancellation
 
+When the token passed to `RunMigrationsAsync` is cancelled, no further migrations start and the run returns `Cancelled`, or `Success` if none were left. What happens to the running migration depends on its type:
+
+- `VersionedAndResumable` and `Repeatable` migrations see the cancellation on `context.CancellationToken`. They aren't marked as completed, even if they return normally, and run again on the next call.
+- `Versioned` migrations can't be resumed, so they don't see the cancellation and keep running until they finish.
+
+Losing the migration lock cancels `context.CancellationToken` for every type, so always check it:
+
 ```csharp
 public override async Task RunAsync(MigrationContext context)
 {
