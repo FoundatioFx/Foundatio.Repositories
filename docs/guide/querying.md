@@ -375,6 +375,16 @@ do
 } while (await results.NextPageAsync());
 ```
 
+To continue from another request or process, pass the scroll id instead of calling `NextPageAsync`. Elasticsearch keeps the
+page size of the first request. Stop at the first page without documents:
+
+```csharp
+var nextResults = await repository.FindAsync(query, o => o.SnapshotPagingScrollId(scrollId));
+```
+
+An expired scroll id also returns a page without documents, so you can't tell it from the end. `NextPageAsync` can, and throws
+a `DocumentException`.
+
 ### Search After Paging
 
 More efficient for deep pagination:
@@ -389,6 +399,10 @@ var nextResults = await repository.FindAsync(
     q => q.SortDescending(e => e.CreatedUtc),
     o => o.SearchAfterToken(results.GetSearchAfterToken(), serializer));
 ```
+
+To page backward, pass `results.GetSearchBeforeToken()` to `SearchBeforeToken()`. `NextPageAsync` and `BatchProcessAsync` then
+continue toward the first document, and `HasMore` tells you whether earlier documents remain. A query uses one cursor: setting
+one direction clears the other. Pages read with a cursor are never cached.
 
 If any shard fails or the query reaches its `Timeout()`, the search throws a `DocumentException` instead of returning
 a partial page, because the next page would start after the missing documents. The same applies to snapshot paging.
@@ -421,7 +435,8 @@ one minute after the last page by default. You can close a point-in-time sooner 
 `ISupportPointInTime.ClosePointInTimeAsync`. The repository never closes one that you pass to `PointInTimeId()`.
 
 If a point-in-time or snapshot expires before paging finishes, `NextPageAsync` throws a `DocumentException`. Increase the
-keep-alive with `SnapshotPagingLifetime()` if processing a page takes longer.
+keep-alive with `SnapshotPagingLifetime()` if processing a page takes longer. After any failed page, start a new snapshot
+instead of calling `NextPageAsync` again.
 
 #### Indexes without an `id` mapping
 

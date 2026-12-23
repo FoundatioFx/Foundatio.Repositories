@@ -135,7 +135,9 @@ public static class FindHitExtensions
         }
         else if (sort.GeoDistance != null)
         {
-            sort.GeoDistance.Order = !sort.GeoDistance.Order.HasValue || sort.GeoDistance.Order == SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
+            var order = sort.GeoDistance.Order ?? SortOrder.Asc;
+            sort.GeoDistance.Mode ??= order is SortOrder.Asc ? SortMode.Min : SortMode.Max;
+            sort.GeoDistance.Order = order is SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
         }
         else if (sort.Script != null)
         {

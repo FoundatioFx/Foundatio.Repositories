@@ -56,6 +56,9 @@ namespace Foundatio.Repositories
             return options.BuildOption(RepoOwnedPointInTimeKey, repoOwned);
         }
 
+        /// <summary>
+        /// Returns the page after the document with these sort values. Replaces a cursor set by <c>SearchBefore</c>.
+        /// </summary>
         public static T SearchAfter<T>(this T options, params object[] values) where T : ICommandOptions
         {
             options.SearchAfterPaging();
@@ -72,6 +75,9 @@ namespace Foundatio.Repositories
             return options;
         }
 
+        /// <summary>
+        /// Returns the page after the one that <paramref name="searchAfterToken"/> came from. Replaces a cursor set by <c>SearchBefore</c>.
+        /// </summary>
         public static T SearchAfterToken<T>(this T options, string? searchAfterToken, ITextSerializer serializer) where T : ICommandOptions
         {
             options.SearchAfterPaging();
@@ -92,6 +98,10 @@ namespace Foundatio.Repositories
             return options;
         }
 
+        /// <summary>
+        /// Returns the page before the document with these sort values. Later pages continue toward the first document.
+        /// Replaces a cursor set by <c>SearchAfter</c>.
+        /// </summary>
         public static T SearchBefore<T>(this T options, params object[] values) where T : ICommandOptions
         {
             options.SearchAfterPaging();
@@ -108,6 +118,10 @@ namespace Foundatio.Repositories
             return options;
         }
 
+        /// <summary>
+        /// Returns the page before the one that <paramref name="searchBeforeToken"/> came from. Later pages continue toward the
+        /// first document. Replaces a cursor set by <c>SearchAfter</c>.
+        /// </summary>
         public static T SearchBeforeToken<T>(this T options, string? searchBeforeToken, ITextSerializer serializer) where T : ICommandOptions
         {
             options.SearchAfterPaging();

@@ -532,20 +532,15 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         string? scrollId = previousResults.GetScrollId();
         if (!String.IsNullOrEmpty(scrollId))
         {
-            var scrollRequest = new ScrollRequest(scrollId) { Scroll = options.GetSnapshotLifetime() };
-            var scrollResponse = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
-            _logger.LogRequest(scrollResponse, options.GetQueryLogLevel());
-
-            var results = scrollResponse.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+            var results = await GetNextScrollPageAsync<TResult>(scrollId, options).AnyContext();
             ((IFindResults<TResult>)results).Page = previousResults.Page + 1;
-
-            if (!results.HasMore)
-                await ClearScrollAsync(scrollId).AnyContext();
 
             return results;
         }
 
-        if (options.ShouldUseSearchAfterPaging())
+        if (options.HasSearchBefore())
+            options.SearchBeforeToken(previousResults.GetSearchBeforeToken(), ElasticIndex.Configuration.Serializer);
+        else if (options.ShouldUseSearchAfterPaging())
             options.SearchAfterToken(previousResults.GetSearchAfterToken(), ElasticIndex.Configuration.Serializer);
 
         if (options.ShouldUseSearchAfterPagingPointInTime())
@@ -556,6 +551,31 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         options.PageNumber(!options.HasPageNumber() ? 2 : options.GetPage() + 1);
         return await FindAsAsync<TResult>(query, options).AnyContext();
+    }
+
+    private async Task<FindResults<TResult>> GetNextScrollPageAsync<TResult>(string scrollId, ICommandOptions options) where TResult : class, new()
+    {
+        try
+        {
+            var response = await _client.ScrollAsync<TResult>(new ScrollRequest(scrollId) { Scroll = options.GetSnapshotLifetime() }).AnyContext();
+            _logger.LogRequest(response, options.GetQueryLogLevel());
+
+            // The previous page had more, so a missing scroll expired before paging finished.
+            if (response.ApiCallDetails is { HttpStatusCode: 404 })
+                throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
+
+            var results = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+            if (!results.HasMore)
+                await ClearScrollAsync(scrollId).AnyContext();
+
+            return results;
+        }
+        catch
+        {
+            // Some shards may have moved on already, so another attempt would skip their documents instead of failing.
+            await ClearScrollAsync(scrollId).AnyContext();
+            throw;
+        }
     }
 
     public Task<FindHit<T>> FindOneAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -919,7 +939,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         {
             var response = await _client.ClearScrollAsync(s => s.ScrollId(scrollId)).AnyContext();
             _logger.LogRequest(response);
-            if (!response.IsValidResponse)
+            if (!response.IsValidResponse && response.ApiCallDetails is not { HttpStatusCode: 404 })
                 _logger.LogWarning("Failed to clear scroll; it will expire after its keep-alive window");
         }
         catch (Exception ex)

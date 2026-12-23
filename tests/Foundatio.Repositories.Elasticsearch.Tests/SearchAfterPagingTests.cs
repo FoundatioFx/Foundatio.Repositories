@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Mapping;
+using Elastic.Clients.Elasticsearch.QueryDsl;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
@@ -90,12 +91,57 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         Assert.False(await ClearScrollAsync(scrollId));
     }
 
-    [Fact]
-    public async Task NextPageAsync_WithExpiredScroll_ThrowsDocumentException()
+    [Theory]
+    [InlineData(5)]
+    [InlineData(100)]
+    public async Task FindAsync_WithScrollIdAndDifferentPageLimit_ReturnsEveryDocument(int pageLimit)
     {
         // Arrange
-        await AddEmployeesAsync("Aaron", "Blake");
+        // Elasticsearch keeps the page size of the request that opened the scroll.
+        string[] names = Enumerable.Range(0, 25).Select(i => $"Employee {i}").ToArray();
+        await AddEmployeesAsync(names);
+        var results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(12).SnapshotPaging());
+        var pagedNames = results.Documents.Select(d => d.Name).ToList();
+
+        // Act
+        while (results.HasMore)
+        {
+            results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(pageLimit).SnapshotPagingScrollId(results));
+            pagedNames.AddRange(results.Documents.Select(d => d.Name));
+        }
+
+        // Assert
+        Assert.Equal(names.Order(), pagedNames.Order());
+    }
+
+    [Fact]
+    public async Task FindAsync_WithScrollIdOfFinishedScroll_ReturnsEmptyResults()
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron");
+        var results = await _employeeRepository.FindAsync(q => q, o => o.SnapshotPaging());
+        Assert.Single(results.Documents);
+        Assert.False(results.HasMore);
+
+        // Act
+        results = await _employeeRepository.FindAsync(q => q, o => o.SnapshotPagingScrollId(results));
+
+        // Assert
+        Assert.Empty(results.Documents);
+        Assert.False(results.HasMore);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextPageAsync_WithExpiredScroll_ThrowsDocumentException(bool continueByScrollId)
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron", "Blake", "Charlie");
         var results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(1).SnapshotPaging());
+        if (continueByScrollId)
+            results = await _employeeRepository.FindAsync(q => q, o => o.SnapshotPagingScrollId(results));
+
         Assert.True(await ClearScrollAsync(results.GetScrollId()));
 
         // Act & Assert
@@ -103,7 +149,7 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task NextPageAsync_WithScrollAndDeletedIndex_ThrowsDocumentException()
+    public async Task NextPageAsync_WithScrollAndDeletedIndex_ThrowsAndClearsScroll()
     {
         // Arrange
         var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -118,7 +164,11 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         // The remaining index still answers, so Elasticsearch reports a successful but partial page.
         await _client.Indices.DeleteAsync(_configuration.DailyLogEvents.GetVersionedIndex(utcDate), TestCancellationToken);
 
+        await Assert.ThrowsAsync<DocumentException>(() => results.NextPageAsync());
+
         // Assert
+        // The remaining index has already moved to its next page, so continuing this scroll would skip documents.
+        Assert.False(await ClearScrollAsync(results.GetScrollId()));
         await Assert.ThrowsAsync<DocumentException>(() => results.NextPageAsync());
     }
 
@@ -142,6 +192,23 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         {
             await _client.Indices.DeleteAsync(textIndex, TestCancellationToken);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindAsync_WhenQueryTimesOutWhilePaging_ThrowsDocumentException(bool snapshotPaging)
+    {
+        // Arrange
+        await AddEmployeesAsync(Enumerable.Range(0, 100).Select(i => $"Employee {i}").ToArray());
+        var slowFilter = new ScriptQuery(new Script { Source = "long total = 0; for (int i = 0; i < 500000; i++) { total += i % 7 } return total > 0" });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.FindAsync(q => q.ElasticFilter(slowFilter), o =>
+        {
+            o.Timeout(TimeSpan.FromMilliseconds(1));
+            return snapshotPaging ? o.SnapshotPaging() : o.SearchAfterPaging();
+        }));
     }
 
     [Fact]
@@ -195,12 +262,19 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         Assert.True(await _employeeRepository.ClosePointInTimeAsync(response.Id));
     }
 
-    [Fact]
-    public async Task NextPageAsync_WithExpiredPointInTime_ThrowsDocumentException()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextPageAsync_WithExpiredPointInTime_ThrowsDocumentException(bool asyncQuery)
     {
         // Arrange
         await AddEmployeesAsync("Aaron", "Blake");
-        var results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(1).SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+        var results = await _employeeRepository.FindAsync(q => q, o =>
+        {
+            o.PageLimit(1).SearchAfterPaging(SearchAfterPagingMode.PointInTime);
+            return asyncQuery ? o.AsyncQuery(TimeSpan.FromSeconds(10)) : o;
+        });
+        Assert.True(results.HasMore);
         Assert.True(await _employeeRepository.ClosePointInTimeAsync(results));
 
         // Act & Assert
@@ -244,26 +318,77 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         Assert.Equal(searchBefore ? "Aaron" : "Charlie", Assert.Single(page.Documents).Name);
     }
 
-    [Fact]
-    public async Task NextPageAsync_AfterSearchBefore_ReturnsFollowingPage()
+    [Theory]
+    [InlineData(SearchAfterPagingMode.Live)]
+    [InlineData(SearchAfterPagingMode.PointInTime)]
+    public async Task BatchProcessAsync_WithSearchBefore_ProcessesEveryEarlierDocumentOnce(SearchAfterPagingMode mode)
     {
         // Arrange
-        await AddEmployeesAsync("Aaron", "Blake", "Charlie", "Daniel");
-        var lastPage = await _employeeRepository.FindAsync(q => q.SortDescending(e => e.Name), o => o.PageLimit(1).SearchAfterPaging());
-        string? beforeAaron = null;
-        do
-        {
-            beforeAaron = lastPage.GetSearchBeforeToken() ?? beforeAaron;
-        } while (await lastPage.NextPageAsync());
-
-        var results = await _employeeRepository.FindAsync(q => q.SortDescending(e => e.Name), o => o.PageLimit(1).SearchBeforeToken(beforeAaron, _serializer));
-        Assert.Equal("Blake", Assert.Single(results.Documents).Name);
+        await AddEmployeesAsync("Aaron", "Blake", "Charlie", "Daniel", "Eric", "Frank");
+        var page = await _employeeRepository.FindAsync(q => q.SortAscending(e => e.Name), o => o.PageLimit(5).SearchAfterPaging());
+        Assert.True(await page.NextPageAsync());
+        string? beforeFrank = page.GetSearchBeforeToken();
+        var names = new List<string?>();
 
         // Act
-        Assert.True(await results.NextPageAsync());
+        long processed = await _employeeRepository.BatchProcessAsync(q => q.SortAscending(e => e.Name), results =>
+        {
+            names.AddRange(results.Documents.Select(d => d.Name));
+            return Task.FromResult(true);
+        }, o => o.PageLimit(2).SearchAfterPaging(mode).SearchBeforeToken(beforeFrank, _serializer));
 
         // Assert
-        Assert.Equal("Aaron", Assert.Single(results.Documents).Name);
+        Assert.Equal(["Daniel", "Eric", "Blake", "Charlie", "Aaron"], names);
+        Assert.Equal(5, processed);
+    }
+
+    [Fact]
+    public async Task BatchProcessAsync_WithReusedOptions_ProcessesEveryDocumentAgain()
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron", "Blake", "Charlie");
+        var options = new CommandOptions<Employee>().PageLimit(1);
+        await _employeeRepository.BatchProcessAsync(new RepositoryQuery<Employee>(), _ => Task.FromResult(true), options);
+
+        // Act
+        long processed = await _employeeRepository.BatchProcessAsync(new RepositoryQuery<Employee>(), _ => Task.FromResult(true), options);
+
+        // Assert
+        Assert.Equal(3, processed);
+    }
+
+    [Fact]
+    public async Task FindAsync_WithPointInTimeAndSnapshotLifetime_ClosesPointInTimeAfterFullLastPage()
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron", "Blake");
+
+        // Act
+        var results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(2).SearchAfterPaging(SearchAfterPagingMode.PointInTime).SnapshotPagingLifetime(TimeSpan.FromMinutes(5)));
+
+        // Assert
+        Assert.Equal(2, results.Documents.Count);
+        Assert.False(results.HasMore);
+        Assert.False(await _employeeRepository.ClosePointInTimeAsync(results.GetPointInTimeId()!));
+    }
+
+    [Fact]
+    public async Task FindAsync_WithTwoCursors_UsesLastOne()
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron", "Blake", "Charlie");
+        var page = await _employeeRepository.FindAsync(q => q.SortAscending(e => e.Name), o => o.PageLimit(1).SearchAfterPaging());
+        Assert.True(await page.NextPageAsync());
+        string? before = page.GetSearchBeforeToken();
+        string? after = page.GetSearchAfterToken();
+
+        // Act
+        var previous = await _employeeRepository.FindAsync(q => q.SortAscending(e => e.Name), o => o.PageLimit(1).SearchAfterToken(after, _serializer).SearchBeforeToken(before, _serializer));
+        var next = await _employeeRepository.FindAsync(q => q.SortAscending(e => e.Name), o => o.PageLimit(1).SearchBeforeToken(before, _serializer).SearchAfterToken(after, _serializer));
+
+        // Assert
+        Assert.Equal("Aaron", Assert.Single(previous.Documents).Name);
+        Assert.Equal("Charlie", Assert.Single(next.Documents).Name);
     }
 
     [Theory]
@@ -383,6 +508,23 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         Assert.Null(field.Field.Missing);
         Assert.Null(field.Field.Mode);
         Assert.Equal(expected, score.Score!.Order);
+    }
+
+    [Theory]
+    [InlineData(null, SortMode.Min)]
+    [InlineData(SortOrder.Asc, SortMode.Min)]
+    [InlineData(SortOrder.Desc, SortMode.Max)]
+    public void ReverseOrder_WithGeoDistance_KeepsComparedPoint(SortOrder? order, SortMode expected)
+    {
+        // Arrange
+        var sort = new SortOptions { GeoDistance = new GeoDistanceSort { Field = "location", Location = [], Order = order } };
+
+        // Act
+        sort.ReverseOrder();
+
+        // Assert
+        Assert.Equal(order is SortOrder.Desc ? SortOrder.Asc : SortOrder.Desc, sort.GeoDistance!.Order);
+        Assert.Equal(expected, sort.GeoDistance.Mode);
     }
 
     private async Task<bool> ClearScrollAsync(string? scrollId)
