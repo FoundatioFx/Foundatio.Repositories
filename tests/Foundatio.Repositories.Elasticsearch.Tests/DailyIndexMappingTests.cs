@@ -10,6 +10,8 @@ using Elastic.Transport;
 using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Queries.Builders;
+using Foundatio.Repositories.Exceptions;
+using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
 using Foundatio.Xunit;
 using Microsoft.Extensions.Logging;
@@ -47,77 +49,160 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
     [Theory]
     [InlineData("sort")]
     [InlineData("condition")]
-    [InlineData("includes")]
+    [InlineData("include")]
     [InlineData("date-range")]
     [InlineData("default-sort")]
     [InlineData("search-after")]
     [InlineData("filter-expression")]
+    [InlineData("sort-expression")]
+    [InlineData("aliased-sort-expression")]
     public async Task BuildAsync_WithColdMapping_ReturnsWithoutBlockingCaller(string operation)
     {
         // Arrange
         using var invoker = new MappingRequestInvoker("events-v1-2026.09.07") { BlockDiscovery = true };
         using var configuration = new MappingConfiguration(invoker, Log);
         using var index = new DailyIndex(configuration, "events");
-        var query = new RepositoryQuery<MappingDocument>();
-        var options = new CommandOptions<MappingDocument>().ElasticIndex(index);
-        IElasticQueryBuilder builder;
-        switch (operation)
-        {
-            case "sort":
-                query.Sort("dynamic");
-                builder = new SortQueryBuilder();
-                break;
-            case "condition":
-                query.FieldEquals("dynamic", "value");
-                builder = new FieldConditionsQueryBuilder();
-                break;
-            case "includes":
-                query.Include("dynamic");
-                builder = new FieldIncludesQueryBuilder();
-                break;
-            case "date-range":
-                query.DateRange(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow, "dynamic");
-                builder = new DateRangeQueryBuilder();
-                break;
-            case "default-sort":
-                builder = new DefaultSortQueryBuilder();
-                break;
-            case "search-after":
-                options.SearchAfterPaging();
-                builder = new SearchAfterQueryBuilder();
-                break;
-            default:
-                query.FilterExpression("dynamic:value");
-                builder = index.QueryBuilder;
-                break;
-        }
-
-        var context = new QueryBuilderContext<MappingDocument>(query, options);
-        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (builder, context) = CreateBuilder(index, operation, "dynamic");
 
         // Act
-        var invocation = Task.Run(async () =>
-        {
-            var build = builder.BuildAsync(context);
-            returned.TrySetResult();
-            await build;
-        }, TestCancellationToken);
+        await AssertCallerIsNotBlockedAsync(invoker, () => builder.BuildAsync(context));
 
         // Assert
-        try
-        {
-            await returned.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
-            await invoker.BlockedRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
-            Assert.False(invocation.IsCompleted);
-        }
-        finally
-        {
-            invoker.ReleaseBlockedRequest.TrySetResult();
-            await invocation.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
-        }
-
         Assert.Equal(0, invoker.SyncRequests);
         Assert.Equal(2, invoker.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData("sort", 1)]
+    [InlineData("condition", 1)]
+    [InlineData("condition", 2)]
+    [InlineData("contains-condition", 1)]
+    [InlineData("not-contains-condition", 1)]
+    [InlineData("include", 1)]
+    [InlineData("exclude", 1)]
+    [InlineData("required", 1)]
+    [InlineData("date-range", 1)]
+    [InlineData("default-sort", 1)]
+    [InlineData("search-after", 1)]
+    [InlineData("filter-expression", 1)]
+    [InlineData("sort-expression", 1)]
+    [InlineData("aliased-sort-expression", 1)]
+    public async Task BuildAsync_WithUnmappedField_ReloadsMappingWithoutBlockingCaller(string operation, int blockedReload)
+    {
+        // Arrange: every lookup of the unmapped field reloads the mapping, and one of those reloads is held.
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07") { BlockDiscovery = true, RequestsBeforeBlocking = blockedReload * 2 };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        index.MappingResolver.UnmappedFieldRefreshInterval = TimeSpan.FromTicks(1);
+        await index.MappingResolver.GetMappingAsync("dynamic", cancellationToken: TestCancellationToken);
+        var (builder, context) = CreateBuilder(index, operation, "missing");
+
+        // Act
+        await AssertCallerIsNotBlockedAsync(invoker, async () =>
+        {
+            if (operation is "contains-condition" or "not-contains-condition")
+                await Assert.ThrowsAsync<QueryValidationException>(() => builder.BuildAsync(context));
+            else
+                await builder.BuildAsync(context);
+        });
+
+        // Assert
+        Assert.Equal(0, invoker.SyncRequests);
+    }
+
+    [Theory]
+    [InlineData(false, "include")]
+    [InlineData(false, "exclude")]
+    [InlineData(false, "default-exclude")]
+    [InlineData(true, "include")]
+    [InlineData(true, "exclude")]
+    [InlineData(true, "default-exclude")]
+    public async Task GetByIdAsync_WithColdMapping_ReturnsWithoutBlockingCaller(bool multiple, string restriction)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07") { BlockDiscovery = true };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        using var repository = new MappingRepository(index, defaultExclude: restriction is "default-exclude" ? "DYNAMIC" : null);
+        var options = new CommandOptions<MappingDocument>();
+        if (restriction is "include")
+            options.Include("DYNAMIC");
+        else if (restriction is "exclude")
+            options.Exclude("DYNAMIC");
+
+        // Act
+        await AssertCallerIsNotBlockedAsync(invoker, () => GetDocumentAsync(repository, options, multiple));
+
+        // Assert
+        Assert.Equal(0, invoker.SyncRequests);
+        Assert.Equal(3, invoker.Requests.Count);
+        Assert.Contains(restriction is "include" ? "_source_includes=dynamic" : "_source_excludes=dynamic", invoker.Requests[^1].Query);
+    }
+
+    [Theory]
+    [InlineData(false, "include")]
+    [InlineData(false, "required")]
+    [InlineData(true, "include")]
+    [InlineData(true, "required")]
+    public async Task GetByIdAsync_WithUnmappedField_ReloadsMappingWithoutBlockingCaller(bool multiple, string restriction)
+    {
+        // Arrange: the mapping is loaded, and the reload for the unmapped field is held.
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07") { BlockDiscovery = true, RequestsBeforeBlocking = 2 };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        await index.MappingResolver.GetMappingAsync("dynamic", cancellationToken: TestCancellationToken);
+        using var repository = new MappingRepository(index, requiredField: restriction is "required" ? "missing" : null);
+        var options = new CommandOptions<MappingDocument>();
+        if (restriction is "include")
+            options.Include("missing");
+        else
+            options.Exclude("dynamic");
+
+        // Act
+        await AssertCallerIsNotBlockedAsync(invoker, () => GetDocumentAsync(repository, options, multiple));
+
+        // Assert
+        Assert.Equal(0, invoker.SyncRequests);
+        Assert.Equal(5, invoker.Requests.Count);
+        Assert.Contains(restriction is "include" ? "_source_includes=missing" : "_source_excludes=dynamic", invoker.Requests[^1].Query);
+        Assert.DoesNotContain(Log.LogEntries, entry => entry.Message.Contains("Unable to resolve mapping", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithColdMappingAndUnmappedField_LoadsMappingOnce(bool multiple)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07");
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        using var repository = new MappingRepository(index);
+
+        // Act
+        await GetDocumentAsync(repository, new CommandOptions<MappingDocument>().Include("missing"), multiple);
+
+        // Assert
+        Assert.Equal(3, invoker.Requests.Count);
+        Assert.Contains("_source_includes=missing", invoker.Requests[^1].Query);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithFieldAddedByOverride_ResolvesField(bool multiple)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07");
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        using var repository = new MappingRepository(index, includeAddedByOverride: "DYNAMIC");
+
+        // Act
+        await GetDocumentAsync(repository, new CommandOptions<MappingDocument>().Include("ID"), multiple);
+
+        // Assert
+        Assert.Contains("_source_includes=id,dynamic", Uri.UnescapeDataString(invoker.Requests[^1].Query));
     }
 
     [Fact]
@@ -240,6 +325,108 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         Assert.Empty(invoker.Requests);
     }
 
+    private static (IElasticQueryBuilder Builder, QueryBuilderContext<MappingDocument> Context) CreateBuilder(DailyIndex index, string operation, string field)
+    {
+        var query = new RepositoryQuery<MappingDocument>();
+        var options = new CommandOptions<MappingDocument>().ElasticIndex(index);
+        var sorts = new List<SortOptions>();
+        IElasticQueryBuilder builder;
+        switch (operation)
+        {
+            case "sort":
+                query.Sort(field);
+                builder = new SortQueryBuilder();
+                break;
+            case "condition":
+                query.FieldEquals("dynamic", "value");
+                options.QueryFieldResolver((_, _) => Task.FromResult<string?>(field));
+                builder = new FieldConditionsQueryBuilder();
+                break;
+            case "contains-condition":
+            case "not-contains-condition":
+                query.FieldCondition("dynamic", operation is "contains-condition" ? ComparisonOperator.Contains : ComparisonOperator.NotContains, "value");
+                options.QueryFieldResolver((_, _) => Task.FromResult<string?>(field));
+                builder = new FieldConditionsQueryBuilder();
+                break;
+            case "include":
+                query.Include(field);
+                builder = new FieldIncludesQueryBuilder();
+                break;
+            case "exclude":
+                query.Exclude(field);
+                builder = new FieldIncludesQueryBuilder();
+                break;
+            case "required":
+                query.Exclude("dynamic");
+                options.RequiredFields([field]);
+                builder = new FieldIncludesQueryBuilder();
+                break;
+            case "date-range":
+                query.DateRange(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow, field);
+                builder = new DateRangeQueryBuilder();
+                break;
+            case "default-sort":
+                sorts.Add(new FieldSort { Field = field });
+                builder = new DefaultSortQueryBuilder();
+                break;
+            case "search-after":
+                sorts.Add(new FieldSort { Field = field });
+                options.SearchAfterPaging();
+                builder = new SearchAfterQueryBuilder();
+                break;
+            case "filter-expression":
+                query.FilterExpression($"{field}:value");
+                builder = index.QueryBuilder;
+                break;
+            case "sort-expression":
+                query.SortExpression(field);
+                builder = new ExpressionQueryBuilder();
+                break;
+            default:
+                query.SortExpression("alias");
+                builder = new FieldResolverQueryBuilder((_, _) => Task.FromResult<string?>(field));
+                break;
+        }
+
+        var context = new QueryBuilderContext<MappingDocument>(query, options);
+        if (sorts.Count > 0)
+            context.Data[SortQueryBuilder.SortFieldsKey] = sorts;
+
+        return (builder, context);
+    }
+
+    private async Task AssertCallerIsNotBlockedAsync(MappingRequestInvoker invoker, Func<Task> operation)
+    {
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var invocation = Task.Run(async () =>
+        {
+            var pending = operation();
+            returned.TrySetResult();
+            await pending;
+        }, TestCancellationToken);
+
+        try
+        {
+            await returned.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
+            await invoker.BlockedRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
+            Assert.False(invocation.IsCompleted);
+        }
+        finally
+        {
+            invoker.ReleaseBlockedRequest.TrySetResult();
+            await invocation.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
+        }
+    }
+
+    private static async Task GetDocumentAsync(MappingRepository repository, ICommandOptions options, bool multiple)
+    {
+        var document = multiple
+            ? Assert.Single(await repository.GetByIdsAsync(new Ids(MappingDocument.ExistingId), options))
+            : await repository.GetByIdAsync(MappingDocument.ExistingId, options);
+
+        Assert.Equal(MappingDocument.ExistingId, document?.Id);
+    }
+
     private static DailyIndex CreateIndex(ElasticConfiguration configuration, bool monthly, bool typed) => (monthly, typed) switch
     {
         (true, true) => new MonthlyIndex<MappingDocument>(configuration, "events"),
@@ -259,7 +446,41 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         }
     }
 
-    private sealed class MappingDocument;
+    private sealed class MappingDocument : IIdentity
+    {
+        public const string ExistingId = "68bcc8800000000000000001";
+
+        public string Id { get; set; } = null!;
+    }
+
+    private sealed class MappingRepository : ElasticReadOnlyRepositoryBase<MappingDocument>
+    {
+        private readonly string? _includeAddedByOverride;
+
+        public MappingRepository(IIndex index, string? defaultExclude = null, string? requiredField = null, string? includeAddedByOverride = null) : base(index)
+        {
+            _includeAddedByOverride = includeAddedByOverride;
+            if (defaultExclude is not null)
+                AddDefaultExclude(defaultExclude);
+            if (requiredField is not null)
+                AddRequiredField(requiredField);
+        }
+
+        protected override void ConfigureGetRequest(GetRequest request, ICommandOptions options)
+        {
+            base.ConfigureGetRequest(request, AddInclude(options));
+        }
+
+        protected override void ConfigureMultiGetRequest(MultiGetRequestDescriptor request, ICommandOptions options)
+        {
+            base.ConfigureMultiGetRequest(request, AddInclude(options));
+        }
+
+        private ICommandOptions AddInclude(ICommandOptions options)
+        {
+            return _includeAddedByOverride is null ? options : options.Include(_includeAddedByOverride);
+        }
+    }
 
     private sealed class MappingConfiguration(MappingRequestInvoker invoker, ILoggerFactory loggerFactory) : ElasticConfiguration(loggerFactory: loggerFactory)
     {
@@ -267,7 +488,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
             new SingleNodePool(new Uri("http://localhost:9200")), invoker).DisablePing().MaximumRetries(0));
     }
 
-    /// <summary>Answers names-and-aliases discovery and mapping requests in memory, recording which client path made them.</summary>
+    /// <summary>Answers names-and-aliases discovery, mapping and get requests in memory, recording which client path made them.</summary>
     private sealed class MappingRequestInvoker(params string[] indexNames)
         : InMemoryRequestInvoker([], 200, headers: new Dictionary<string, IEnumerable<string>> { { "x-elastic-product", ["Elasticsearch"] } }), IRequestInvoker
     {
@@ -275,6 +496,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         public int MappingStatusCode { get; set; } = 200;
         public bool BlockDiscovery { get; init; }
         public bool BlockMapping { get; init; }
+        public int RequestsBeforeBlocking { get; init; }
         public int SyncRequests { get; private set; }
         public List<Uri> Requests { get; } = [];
         public TaskCompletionSource BlockedRequestStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -302,7 +524,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         private Task WaitForReleaseAsync(Uri uri)
         {
             Requests.Add(uri);
-            if (!(IsMappingRequest(uri) ? BlockMapping : BlockDiscovery))
+            if (IsGetRequest(uri) || Requests.Count <= RequestsBeforeBlocking || !(IsMappingRequest(uri) ? BlockMapping : BlockDiscovery))
                 return Task.CompletedTask;
 
             BlockedRequestStarted.TrySetResult();
@@ -311,6 +533,12 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
 
         private (byte[] Body, int StatusCode) GetResponse(Uri uri)
         {
+            if (IsGetRequest(uri))
+            {
+                string document = $$$"""{"_index":"{{{indexNames[^1]}}}","_id":"{{{MappingDocument.ExistingId}}}","found":true,"_source":{"id":"{{{MappingDocument.ExistingId}}}"}}""";
+                return (Encoding.UTF8.GetBytes(IsMultiGetRequest(uri) ? $$"""{"docs":[{{document}}]}""" : document), 200);
+            }
+
             int statusCode = IsMappingRequest(uri) ? MappingStatusCode : DiscoveryStatusCode;
             if (statusCode is not 200)
                 return (Encoding.UTF8.GetBytes($$"""{"error":{"type":"test_failure","reason":"test failure"},"status":{{statusCode}}}"""), statusCode);
@@ -319,6 +547,10 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
             string index = IsMappingRequest(uri) ? """{"mappings":{"properties":{"id":{"type":"keyword"},"dynamic":{"type":"keyword"}}}}""" : """{"aliases":{}}""";
             return (Encoding.UTF8.GetBytes($"{{{String.Join(',', names.Select(name => $"\"{name}\":{index}"))}}}"), statusCode);
         }
+
+        private static bool IsGetRequest(Uri uri) => IsMultiGetRequest(uri) || uri.AbsolutePath.Contains("/_doc/", StringComparison.Ordinal);
+
+        private static bool IsMultiGetRequest(Uri uri) => uri.AbsolutePath.EndsWith("/_mget", StringComparison.Ordinal);
 
         private static bool IsMappingRequest(Uri uri) => uri.AbsolutePath.EndsWith("/_mapping", StringComparison.Ordinal);
     }

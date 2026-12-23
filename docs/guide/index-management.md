@@ -891,7 +891,7 @@ This clears the cached server mapping and forces the next `GetMapping()` call to
 
 Daily and monthly indexes load the server mapping asynchronously from their newest partition. Concurrent lookups share one load: cancelling a caller only stops that caller's wait, while disposing the index cancels the load. A failed load is retried by a later lookup.
 
-The built-in sort, field condition, include/exclude, date range, and paging query builders await field resolution. In custom query builders, await `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, `ResolveFieldSortAsync`, or the resolver's own `*Async` methods. The synchronous versions still work, but block the calling thread while a mapping loads. `GetByIdAsync` and `GetByIdsAsync` still resolve includes and excludes synchronously.
+The built-in sort, field condition, include/exclude, date range, and paging query builders await field resolution, as do `GetByIdAsync` and `GetByIdsAsync`. In custom query builders, await `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, `ResolveFieldSortAsync`, or the resolver's own `*Async` methods. The synchronous versions still work, but block the calling thread while a mapping loads. Avoid them in request code on daily and monthly indexes: if many threads wait for the same load, they can exhaust the thread pool and stall for seconds. Fields that you add in an override of `ConfigureGetRequest` or `ConfigureMultiGetRequest` are also resolved synchronously.
 
 #### Cache lifetime summary
 

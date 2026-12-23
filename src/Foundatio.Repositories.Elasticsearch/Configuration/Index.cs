@@ -102,6 +102,7 @@ public class Index : IIndex, IHaveLogger
         return resolver;
     }
 
+    /// <summary>Creates the resolver returned by <see cref="MappingResolver"/>. The index owns it and disposes it with itself, so do not share one resolver between indexes.</summary>
     protected virtual ElasticMappingResolver CreateMappingResolver()
     {
         return ElasticMappingResolver.Create(Configuration.Client, Name, _logger);

@@ -342,7 +342,7 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 | `_ensuredDates` (DailyIndex) | Process lifetime per-date | `DeleteAsync(name)` or `Dispose()` |
 | `ConfigureIndexesAsync` cache marker | 5 minutes (distributed) | Expires automatically; or `ConfigureIndexesAsync(force: true)` |
 
-Daily/monthly resolvers load the newest partition's mapping asynchronously. Concurrent lookups share one load, a cancelled caller does not cancel it, and disposing the index does. Synchronous resolver calls, including include/exclude resolution in `GetByIdAsync`/`GetByIdsAsync`, block while a mapping loads.
+Daily/monthly resolvers load the newest partition's mapping asynchronously. Concurrent lookups share one load, a cancelled caller does not cancel it, and disposing the index does. Queries, `GetByIdAsync` and `GetByIdsAsync` await field resolution. Synchronous resolver calls block while a mapping loads, including for fields added in a `ConfigureGetRequest`/`ConfigureMultiGetRequest` override, and many concurrent ones can exhaust the thread pool.
 
 ## Index Operations
 

@@ -38,6 +38,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     protected static readonly bool HasCustomFields = typeof(IHaveCustomFields).IsAssignableFrom(typeof(T)) || typeof(IHaveVirtualCustomFields).IsAssignableFrom(typeof(T));
     protected static readonly string EntityTypeName = typeof(T).Name;
     protected static readonly IReadOnlyCollection<T> EmptyList = new List<T>(0).AsReadOnly();
+    private const string ResolvedSourceFieldsKey = "@ResolvedSourceFields";
     private readonly List<Lazy<Field>> _defaultExcludes = new();
     private readonly List<Lazy<Field>> _requiredFields = new();
     protected IReadOnlyList<Lazy<Field>> RequiredFields => _requiredFields;
@@ -127,6 +128,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (id.Routing != null)
             request.Routing = id.Routing;
 
+        await ResolveSourceFieldsAsync(options).AnyContext();
         ConfigureGetRequest(request, options);
         var response = await _client.GetAsync<T>(request).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
@@ -185,6 +187,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             var multiGet = new MultiGetRequestDescriptor().Docs(docOperations);
 
+            await ResolveSourceFieldsAsync(options).AnyContext();
             ConfigureMultiGetRequest(multiGet, options);
             var multiGetResults = await _client.MultiGetAsync<T>(multiGet).AnyContext();
             _logger.LogRequest(multiGetResults, options.GetQueryLogLevel());
@@ -968,6 +971,51 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     protected (Field[] Includes, Field[] Excludes) GetResolvedIncludesAndExcludes(IRepositoryQuery? query, ICommandOptions options)
     {
+        var (includes, excludes, requiredFields) = GetSourceFields(query, options);
+
+        var resolvedIncludes = GetResolvedSourceFields(includes, options);
+        var resolvedExcludes = GetResolvedSourceFields(excludes, options)
+            .Where(f => !resolvedIncludes.Contains(f))
+            .ToArray();
+
+        if (requiredFields.Count > 0 && resolvedIncludes.Length is 0)
+        {
+            var resolvedRequiredFields = GetResolvedSourceFields(requiredFields, options);
+            resolvedExcludes = resolvedExcludes.Where(f => !resolvedRequiredFields.Contains(f)).ToArray();
+        }
+
+        return (resolvedIncludes, resolvedExcludes);
+    }
+
+    /// <summary>
+    /// Resolves the include, exclude, and required fields of a get request, so that the synchronous
+    /// <see cref="GetResolvedIncludesAndExcludes(ICommandOptions)"/> does not block while a mapping loads.
+    /// </summary>
+    private async Task ResolveSourceFieldsAsync(ICommandOptions options)
+    {
+        var (fields, excludes, requiredFields) = GetSourceFields(null, options);
+        fields.UnionWith(excludes);
+        fields.UnionWith(requiredFields);
+
+        var resolvedFields = new Dictionary<Field, Field>(fields.Count);
+        foreach (var field in fields)
+            resolvedFields[field] = await ElasticIndex.MappingResolver.ResolveFieldNameAsync(field).AnyContext();
+
+        options.Values.Set(ResolvedSourceFieldsKey, resolvedFields);
+    }
+
+    private Field[] GetResolvedSourceFields(ICollection<Field> fields, ICommandOptions options)
+    {
+        var resolvedFields = options.SafeGetOption<Dictionary<Field, Field>>(ResolvedSourceFieldsKey);
+
+        // An override of ConfigureGetRequest or ConfigureMultiGetRequest can add fields that are not resolved yet.
+        return fields
+            .Select(f => resolvedFields?.GetValueOrDefault(f) ?? ElasticIndex.MappingResolver.ResolveFieldName(f))
+            .ToArray();
+    }
+
+    private (HashSet<Field> Includes, HashSet<Field> Excludes, ICollection<Field> RequiredFields) GetSourceFields(IRepositoryQuery? query, ICommandOptions options)
+    {
         var includes = new HashSet<Field>();
         if (query is not null)
             includes.AddRange(query.GetIncludes());
@@ -995,18 +1043,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (requiredFields.Count > 0 && includes.Count > 0)
             includes.AddRange(requiredFields);
 
-        var resolvedIncludes = ElasticIndex.MappingResolver.GetResolvedFields(includes).ToArray();
-        var resolvedExcludes = ElasticIndex.MappingResolver.GetResolvedFields(excludes)
-            .Where(f => !resolvedIncludes.Contains(f))
-            .ToArray();
-
-        if (requiredFields.Count > 0 && resolvedIncludes.Length is 0)
-        {
-            var resolvedRequiredFields = ElasticIndex.MappingResolver.GetResolvedFields(requiredFields);
-            resolvedExcludes = resolvedExcludes.Where(f => !resolvedRequiredFields.Contains(f)).ToArray();
-        }
-
-        return (resolvedIncludes, resolvedExcludes);
+        return (includes, excludes, requiredFields);
     }
 
     protected bool ShouldReturnDocument([NotNullWhen(true)] T? document, ICommandOptions options)
