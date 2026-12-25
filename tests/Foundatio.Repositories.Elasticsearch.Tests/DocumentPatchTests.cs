@@ -629,6 +629,46 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAsync_WhenHandlerThrowsAndIdIsMissing_ReportsTheMissingId(PatchType patchType)
+    {
+        // Arrange
+        var employees = NewEmployees(2);
+        await _employeeRepository.AddAsync(employees[1], o => o.ImmediateConsistency());
+        _employeeRepository.DocumentsChanged.AddSyncHandler((_, _) => throw new InvalidOperationException("Handler failed"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched")));
+
+        // Assert
+        Assert.Equal(employees[0].Id, exception.Id);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains("Handler failed"));
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    public async Task PatchAsync_WhenHandlerThrows_PatchesTheOtherBatches(PatchType patchType)
+    {
+        // Arrange
+        var employees = NewEmployees(3);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        int calls = 0;
+        _employeeRepository.DocumentsChanged.AddSyncHandler((_, _) => throw new InvalidOperationException($"Handler failed {++calls}"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.PageLimit(1)));
+
+        // Assert
+        Assert.Equal("Handler failed 1", exception.Message);
+        Assert.Equal(3, calls);
+        Assert.All(await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false)), e => Assert.Equal("patched", e.Name));
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     public async Task PatchAsync_WithJsonPatch_SetsDatesLikeASave(int count)

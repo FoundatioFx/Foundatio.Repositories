@@ -260,11 +260,18 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         options = ConfigureOptions(options?.As<T>());
         operation = PreparePatch(operation);
 
-        Task PatchTargetsAsync(IReadOnlyList<PatchTarget> pending) => PatchBatchesAsync(pending, operation, options);
+        ExceptionDispatchInfo? handlerError = null;
+        async Task OnPatchedAsync(IReadOnlyCollection<PatchTarget> patched)
+        {
+            var error = await RunHandlersAsync(() => OnDocumentsPatchedAsync(patched, options)).AnyContext();
+            handlerError ??= error;
+        }
+
+        Task PatchTargetsAsync(IReadOnlyList<PatchTarget> pending) => PatchBatchesAsync(pending, operation, options, OnPatchedAsync);
         var targets = operation is JsonPatch or ActionPatch<T>
             ? await PatchWhereFoundAsync(ids.ToHashSet(), options, PatchTargetsAsync).AnyContext()
             : await PatchWhereStoredAsync(ids.ToHashSet(), options, ensureIndexes: UsesUpdateApi(operation), PatchTargetsAsync).AnyContext();
-        ThrowForFailedPatches(targets);
+        ThrowForFailedPatches(targets, handlerError);
 
         return targets.Count(t => !t.Result.IsNoop);
     }
@@ -414,7 +421,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return targets;
     }
 
-    private async Task PatchBatchesAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options)
+    private async Task PatchBatchesAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options, Func<IReadOnlyCollection<PatchTarget>, Task> onPatchedAsync)
     {
         int batchSize = operation switch
         {
@@ -434,7 +441,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             }
 
             // Report each attempt, so an exception in a later one doesn't hide what is already written.
-            await PatchWithRetriesAsync(batch, operation, options, patched => OnDocumentsPatchedAsync(patched, options)).AnyContext();
+            await PatchWithRetriesAsync(batch, operation, options, onPatchedAsync).AnyContext();
             rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected);
         }
     }
@@ -753,12 +760,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return patched;
     }
 
-    private void ThrowForFailedPatches(IReadOnlyList<PatchTarget> targets)
+    private void ThrowForFailedPatches(IReadOnlyList<PatchTarget> targets, ExceptionDispatchInfo? handlerError = null)
     {
         if (targets.Max(t => t.Result.Status) is WriteStatus.NotFound)
             throw new DocumentNotFoundException(targets.Where(t => t.Result.Status is WriteStatus.NotFound).Select(t => t.Id.Value).ToList());
 
-        ThrowForFailedWrites(targets, targets.Select(t => t.Result).ToArray(), "patching", t => (t.Id.Value, t.Index, (t.Document as IVersioned)?.Version));
+        ThrowForFailedWrites(targets, targets.Select(t => t.Result).ToArray(), "patching", t => (t.Id.Value, t.Index, (t.Document as IVersioned)?.Version), handlerError);
     }
 
     public Task RemoveAsync(Id id, CommandOptionsDescriptor<T>? options)
