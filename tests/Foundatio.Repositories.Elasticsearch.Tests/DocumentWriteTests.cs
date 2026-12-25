@@ -556,8 +556,10 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         employee.Version = "1:9999";
 
         // Act & Assert
+#pragma warning disable CS0618 // Obsolete, but it still has to do what its parameter says.
         await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee, o => o.VersionCheck(true)));
         await _repository.SaveAsync(employee, o => o.VersionCheck(false));
+#pragma warning restore CS0618
     }
 
     [Fact]

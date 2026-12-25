@@ -191,13 +191,11 @@ This is last-write-wins at the document level. Elasticsearch re-runs the script 
 await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 ```
 
-`o.VersionCheck(false)` does the same.
+::: warning VersionCheck(bool) is obsolete
+Up to 8.0.1, `VersionCheck(bool)` did the opposite of what its parameter says. It now does what it says and gives a compiler warning, so replace it when you upgrade:
 
-::: warning Changed behavior
-Earlier versions had `VersionCheck(bool)` inverted, so search your code for it when you upgrade:
-
-- `VersionCheck(false)` used to keep the check. It now **overwrites the stored document without checking**. Remove it if you want the check, which is on by default.
-- `VersionCheck(true)` used to skip the check. It now checks. Use `SkipVersionCheck()` instead.
+- `VersionCheck(false)` used to keep the check. It now **overwrites the stored document without checking**. If you want to skip the check, use `SkipVersionCheck()`. Otherwise remove the call, because the check is on by default.
+- `VersionCheck(true)` used to skip the check. It now checks. Use `SkipVersionCheck()` if you relied on skipping it.
 :::
 
 `SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to the single-document JsonPatch, ActionPatch and pipeline Partial patches. The bulk patch paths ignore it today.
