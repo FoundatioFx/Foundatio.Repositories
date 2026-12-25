@@ -69,9 +69,9 @@ public class MyRepository : ElasticRepositoryBase<MyEntity>
 |------|---------|-----------------|
 | `HasDateTracking` | Gate for all date tracking logic | `true` when `T` implements `IHaveDates` |
 | `GetUpdatedUtcFieldPath()` | Returns the Elasticsearch field path for the updated timestamp | Returns the inferred `UpdatedUtc` field name. Throws `RepositoryException` if `HasDateTracking` is `true` but no field path is available |
-| `SetDocumentDates(T, TimeProvider)` | Sets date properties on the C# object (used by Add, Save, ActionPatch, JsonPatch bulk) | Sets `CreatedUtc` and `UpdatedUtc` on `IHaveDates` models |
+| `SetDocumentDates(T, TimeProvider)` | Sets date properties on the C# object (used by Add, Save, ActionPatch, JsonPatch) | Sets `CreatedUtc` and `UpdatedUtc` on `IHaveDates` models |
 
-The `ApplyDateTracking` overloads for `ScriptPatch`, `PartialPatch`, and `JsonNode` are also virtual and can be overridden for full control over how dates are injected into each patch type. For nested fields, the script parameter key uses the last segment of the field path (e.g., `dateUpdatedUtc` for `metaData.dateUpdatedUtc`).
+The `ApplyDateTracking` overloads for `ScriptPatch` and `PartialPatch` are also virtual and can be overridden for full control over how dates are injected into each patch type. The overload for `JsonNode` is obsolete and not called any more: a `JsonPatch` of one ID now uses `SetDocumentDates`, like a `JsonPatch` of a list. For nested fields, the script parameter key uses the last segment of the field path (e.g., `dateUpdatedUtc` for `metaData.dateUpdatedUtc`).
 
 ## Patch Types
 
