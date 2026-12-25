@@ -145,8 +145,8 @@ Earlier versions formatted the date with the process culture. Cultures whose def
 
 Copy them as part of the upgrade, with all writers stopped and before calling `ConfigureIndexesAsync`, which runs maintenance:
 
-1. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. It throws for a date past `MaxIndexAge`; delete those indexes instead.
-2. Copy the documents. `create` keeps documents that are already in the new index:
+1. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. Hijri and Persian months overlap two Gregorian months, so for those monthly indexes call it once for each. It throws `ArgumentException` for a day or month past `MaxIndexAge`: skip only that one, because the other month can still be within retention.
+2. Copy the documents into each new index. `create` keeps documents that are already there:
 
    ```json
    POST _reindex
@@ -157,8 +157,15 @@ Copy them as part of the upgrade, with all writers stopped and before calling `C
    }
    ```
 
-   Hijri and Persian months overlap two Gregorian months. Copy such a monthly index in two parts, each with a range query on the document date.
-3. Compare the document counts, then delete the old index.
+   When the old index overlaps two months, run this once for each new index and add a range query on the document date to `source`, so each one gets only its own month:
+
+   ```json
+   "source": {
+     "index": "logs-v1-1405.07",
+     "query": { "range": { "createdUtc": { "gte": "2026-10-01", "lt": "2026-11-01" } } }
+   }
+   ```
+3. Check that every document still within retention is in a new index, then delete the old index. If every day or month it covers was skipped in step 1, delete it without copying.
 
 Raising the schema version does not help, because `ReindexAsync` keeps the old date in the new name.
 :::
