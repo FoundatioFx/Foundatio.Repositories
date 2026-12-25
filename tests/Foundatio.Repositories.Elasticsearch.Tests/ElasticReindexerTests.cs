@@ -675,6 +675,53 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheBlockIsAppliedAfterATimeout_RemovesItAndTriesAgain()
+    {
+        // Arrange - Elasticsearch applies the block of the first request only after writes were allowed again
+        var elasticsearch = new StubElasticsearch();
+        var confirmed = elasticsearch["PUT /old/_block/write"];
+        elasticsearch["PUT /old/_block/write"] = (504, "{}");
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "PUT /old/_settings")
+                elasticsearch["PUT /old/_block/write"] = elasticsearch.Requests.Count(r => r == request) is 1 ? (200, """{ "acknowledged": true, "shards_acknowledged": false, "indices": [] }""") : confirmed;
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer(maxAttempts: 3).ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Equal(["PUT /old/_block/write", "PUT /old/_settings", "PUT /old/_block/write", "PUT /old/_settings", "PUT /old/_block/write"], elasticsearch.Requests.Where(r => r.StartsWith("PUT ")));
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WithAThrottle_DoesNotSlowDownTheCopyThatBlocksWrites()
+    {
+        // Arrange - the old index changes during each pass
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "POST /_reindex" && elasticsearch.ReindexQueries.Count is 0)
+            {
+                elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+            }
+            else if (request is "PUT /old/_block/write")
+            {
+                elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(11));
+                elasticsearch["POST /old/_search"] = (200, StubElasticsearch.CreateChange(11));
+            }
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem with { ReindexRequestsPerSecond = 50 });
+
+        // Assert
+        Assert.Equal(1, CountLastPasses(elasticsearch));
+        Assert.Equal([true, true, false], elasticsearch.ReindexQueries.Select(q => q.Contains("requests_per_second=50")));
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheChangesDoNotFitInOnePage_CopiesEveryPage()
     {
         // Arrange
@@ -752,7 +799,7 @@ public sealed class ElasticReindexerTests
 
     [Theory]
     [InlineData("POST /old/_count", 503, "{}")]
-    [InlineData("POST /new/_count", 200, """{ "count": 9, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""")]
+    [InlineData("POST /new/_count", 200, """{ "count": 11, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""")]
     public async Task ReindexAsync_WhenTheCountsDoNotMatch_KeepsTheOldIndex(string request, int statusCode, string body)
     {
         // Arrange
@@ -764,6 +811,25 @@ public sealed class ElasticReindexerTests
         // Assert
         Assert.Contains("POST /_aliases", elasticsearch.Requests);
         Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReindexAsync_WhenTheNewIndexHoldsFewerDocuments_OnlyMovesTheAliasWithAStartTime(bool hasStartTime)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["POST /new/_count"] = (200, """{ "count": 9, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""") };
+        var workItem = StubElasticsearch.WorkItem with { StartUtc = hasStartTime ? DateTime.UnixEpoch : null };
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => elasticsearch.CreateReindexer().ReindexAsync(workItem));
+
+        // Assert
+        Assert.Equal(!hasStartTime, ex is ReindexIncompleteException);
+        Assert.Equal(hasStartTime, elasticsearch.Requests.Contains("POST /_aliases"));
+        Assert.Equal(!hasStartTime, elasticsearch.Requests.Contains("PUT /old/_settings"));
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 

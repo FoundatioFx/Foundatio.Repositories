@@ -63,6 +63,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
     /// <summary>How long the reindexer waited each time. The waits end immediately.</summary>
     public List<TimeSpan> Delays => _timeProvider.Delays;
 
+    /// <summary>The query strings of the requests that start a reindex.</summary>
+    public List<string> ReindexQueries { get; } = [];
+
     /// <summary>The body of the last request to update the aliases.</summary>
     public string? AliasUpdate { get; private set; }
 
@@ -78,12 +81,12 @@ internal sealed class StubElasticsearch : IRequestInvoker
     public static string CreateChange(long sequenceNumber) =>
         $$"""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [{ "_index": "old", "_id": "{{sequenceNumber}}", "_seq_no": {{sequenceNumber}}, "_primary_term": 1, "_source": { "name": "confidential" } }] } }""";
 
-    public ElasticReindexer CreateReindexer(ILogger? logger = null)
+    public ElasticReindexer CreateReindexer(ILogger? logger = null, int maxAttempts = 2)
     {
         // Two nodes, because the client only repeats requests on another node. Buffered requests show up in the log if they are logged.
         var nodes = new StaticNodePool([new Uri("http://localhost:9200"), new Uri("http://localhost:9201")]);
         var client = new ElasticsearchClient(new ElasticsearchClientSettings(nodes, this).DisablePing().DisableDirectStreaming());
-        var resiliencePolicyProvider = new ResiliencePolicyProvider().WithPolicy<ElasticReindexer>(p => p.WithMaxAttempts(2).WithDelay(TimeSpan.Zero));
+        var resiliencePolicyProvider = new ResiliencePolicyProvider().WithPolicy<ElasticReindexer>(p => p.WithMaxAttempts(maxAttempts).WithDelay(TimeSpan.Zero));
         return new ElasticReindexer(client, new Foundatio.Serializer.SystemTextJsonSerializer(), _timeProvider, resiliencePolicyProvider, logger);
     }
 
@@ -103,6 +106,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
             postData!.Write(stream, boundConfiguration.ConnectionSettings, disableDirectStreaming: false);
             AliasUpdate = Encoding.UTF8.GetString(stream.ToArray());
         }
+
+        if (request is "POST /_reindex")
+            ReindexQueries.Add(endpoint.Uri.Query);
 
         Exception? error = null;
         if (request is "POST /_reindex" && ReindexError is not null)

@@ -493,7 +493,7 @@ The old index for a period is deleted at the very end of *that period's* reindex
 - Every reindex pass completed without failures.
 - Both partitions hold the same number of documents, and no [script skipped documents](#skipping-documents).
 
-If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. It still [refuses writes](#going-back-to-the-old-version). This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
+If a pass fails or documents are missing from the new partition, the aliases [stay on the old one](#error-handling-during-reindex). Otherwise, if a condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. It still [refuses writes](#going-back-to-the-old-version). This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
 #### What actually triggers a reindex
 
@@ -691,6 +691,8 @@ Don't use `noop` for this. A document can change while the reindex runs and is t
 
 The document counts can't confirm a complete copy if a script skipped documents, so the old index is then always kept, even with `DiscardIndexesOnReindex = true`. Delete it yourself after you compared the two.
 
+If a script merges several documents by giving them the same `ctx._id`, it has to skip all but one of them in this way, without changing their id. Documents that replace each other, or that a script writes to another index with `ctx._index`, count as missing and the reindex throws.
+
 ### Multi-Version Migration
 
 Scripts are applied incrementally. When upgrading, only scripts with a version greater than the current index version (and less than or equal to the target version) are applied. If upgrading from v1 to v3, both v2 and v3 scripts run:
@@ -759,7 +761,7 @@ public EmployeeIndex(IElasticConfiguration configuration)
 }
 ```
 
-Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
+Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. If documents are missing from the new index, the reindex [throws](#error-handling-during-reindex) and the aliases don't move. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
 
 #### Going Back to the Old Version
 
@@ -822,13 +824,15 @@ Both values must be greater than zero when set - `ReindexAsync` throws `Argument
 
 A low `ReindexRequestsPerSecond` makes Elasticsearch pause longer between internal batches (roughly `ReindexBatchSize` ÷ `ReindexRequestsPerSecond`) to honor the throttle. Reindex progress is monitored by polling for status, and a reindex that reports no progress for too long is treated as stalled and abandoned - the threshold defaults to 10 minutes but automatically extends (with a 3x safety margin) when a configured throttle would otherwise make that inter-batch pause exceed it, so a slow but healthy, intentionally throttled reindex isn't cancelled by mistake.
 
+The last changes are copied without the throttle, because your application [can't write](#catch-up-strategy) until this is done. `ReindexBatchSize` still applies.
+
 ### Error Handling During Reindex
 
-A reindex that can't confirm that every document was copied throws a `ReindexIncompleteException`. This includes rejected documents, a canceled or stalled Elasticsearch task, a lost response and a failed alias update. `IIndex.ReindexAsync` throws it directly, except that time-series indexes throw an `AggregateException` with one exception per failed partition. `configuration.ReindexAsync()` reindexes the remaining indexes first and then throws an `AggregateException`. Queued work items and `ElasticMigrationJobBase` fail.
+A reindex that can't confirm that every document was copied throws a `ReindexIncompleteException`. This includes rejected documents, a new index that holds fewer documents than the old one, a canceled or stalled Elasticsearch task, a lost response and a failed alias update. `IIndex.ReindexAsync` throws it directly, except that time-series indexes throw an `AggregateException` with one exception per failed partition. `configuration.ReindexAsync()` reindexes the remaining indexes first and then throws an `AggregateException`. Queued work items and `ElasticMigrationJobBase` fail.
 
 What to do depends on whether the aliases have moved:
 
-- **The aliases still point to the old index** (the usual case). Nothing changed for your application. Fix the cause and run the reindex again. It writes to the same new index, so delete that index first if documents were deleted from the old one since, or if you changed a script to skip or delete documents. Otherwise they stay in the new index. Delete it with the Elasticsearch API (`DELETE employees-v2`). **Don't use `DeleteAsync()` of the index class**, which also deletes the old index that your application still uses. `ReindexAsync` creates the new index again with its mappings. A queued work item doesn't and fails, so call `ConfigureAsync()` on the index first.
+- **The aliases still point to the old index** (the usual case). Nothing changed for your application. Fix the cause and run the reindex again. It writes to the same new index, so delete that index first if documents were deleted from the old one since, or if you changed a script to skip or delete documents. Otherwise they stay in the new index. Also delete it if someone deleted it during the copy, because Elasticsearch then creates it again and guesses its mappings. Delete it with the Elasticsearch API (`DELETE employees-v2`). **Don't use `DeleteAsync()` of the index class**, which also deletes the old index that your application still uses. `ReindexAsync` creates the new index again with its mappings. A queued work item doesn't and fails, so call `ConfigureAsync()` on the index first.
 - **The message says that the aliases may have moved.** Elasticsearch didn't confirm the alias update. The old index still refuses writes, because they would be missing from the new one. Check which index the aliases point to. If it is the new one, everything was copied before they moved, and you can compare the two indexes and delete the old one. If it is the old one, your application can't write until you run the reindex again, which allows writes first. To allow them without a reindex, set `index.blocks.write` to `false` in the settings of the old index.
 
 A reindex reads the state of the cluster to confirm the result. If your API key or role is restricted, it needs the `monitor` cluster privilege to list tasks and `manage` to cancel one that is still running. `manage` on the index, which moving an alias needs anyway, covers the rest, including the write block.
@@ -1382,7 +1386,7 @@ Documents that are written during the first pass are copied by more passes. Elas
 2. **Then Elasticsearch refuses writes to the old index** with the status `403`. It first waits for the writes that are already in progress. Now nothing can change, and one more pass copies the rest. This usually takes less than a second, and longer if many documents changed during the pass before or the cluster is overloaded.
 3. **The alias moves** and new writes go to the new index. The old index is deleted. If it is kept, it still refuses writes (see [Going Back to the Old Version](#going-back-to-the-old-version)).
 
-If anything fails before the alias has moved, the old index accepts writes again and stays in use. If the process dies in that moment, or Elasticsearch doesn't confirm that the alias moved, writes fail until the reindex runs again, which first allows them and then copies everything from the beginning. You can also allow them by hand:
+If anything fails before the alias has moved, the old index accepts writes again and stays in use. If the process dies in that moment, or Elasticsearch doesn't confirm that the alias moved, writes fail until the reindex runs again, which first allows them and then copies everything from the beginning. An app that goes back to the old version doesn't reindex, so you have to allow them by hand:
 
 ```json
 PUT employees-v1/_settings
@@ -1390,7 +1394,7 @@ PUT employees-v1/_settings
 ```
 
 - **A write block that you set yourself is removed too**, unless the alias has already moved. The reindex can't tell it from one that an interrupted reindex left behind.
-- **Deletes aren't copied.** A document that is deleted from the old index after it was copied is still in the new index. The document counts then differ, so the old index is kept and a warning is logged.
+- **Deletes aren't copied.** A document that is deleted from the old index after it was copied is still in the new index. The new index then holds more documents, so the old index is kept and a warning is logged.
 - **A patch of several documents can miss the switch.** `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read the documents from, not to the alias. If one reads before the alias moves and writes after it, a kept old index refuses the change and the patch throws. Run it again.
 - **An index without sequence numbers (`index.disable_sequence_numbers: true`) must not change during a reindex.** The changes can't be found, so the reindex throws.
 

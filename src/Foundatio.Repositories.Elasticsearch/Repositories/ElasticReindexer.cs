@@ -80,8 +80,8 @@ public class ElasticReindexer
     /// <remarks>
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
     /// if it is set. While the last changes are copied and the aliases move, Elasticsearch refuses writes to the old index with the
-    /// status 403. The old index is kept and a warning is logged if the number of documents doesn't match, the script skipped some,
-    /// or a start time is set. It still refuses writes then, because they would be missing from the new index. An exception thrown by
+    /// status 403. The old index is kept and a warning is logged if the new one holds more documents, the script skipped some, or a
+    /// start time is set. It still refuses writes then, because they would be missing from the new index. An exception thrown by
     /// <paramref name="progressCallbackAsync"/> stops the reindex. If Elasticsearch rejects a pass only because of load, it is repeated
     /// up to 3 times, but not while writes are refused or when the aliases already point to the new index.
     /// </remarks>
@@ -218,16 +218,21 @@ public class ElasticReindexer
 
         try
         {
-            skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, new ReindexPass(92, 96), catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
+            // This copy isn't throttled, because the application can't write until it is done.
+            var blockedState = await GetWriteStateAsync(workItem).AnyContext();
+            skippedCount += await CopyChangesAsync(workItem with { ReindexRequestsPerSecond = null }, progressCallbackAsync, new ReindexPass(92, 96), catchUpState, blockedState).AnyContext();
 
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
             oldCount = await CountAsync(workItem, workItem.OldIndex).AnyContext();
             newCount = await CountAsync(workItem, workItem.NewIndex).AnyContext();
 
-            // A reindex that doesn't share a lock with this one may have removed the block, so that later writes were not copied.
-            if (!await RefusesWritesAsync(workItem).AnyContext())
+            // A reindex that doesn't share a lock with this one may have removed the block, and set it again, so that later writes were not copied.
+            if (!await RefusesWritesAsync(workItem).AnyContext() || !(await GetWriteStateAsync(workItem).AnyContext()).HasSameWritesAs(blockedState))
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} were allowed again too early. Another reindex may be running");
+
+            if (!workItem.StartUtc.HasValue && newCount + skippedCount < oldCount)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"only {newCount:N0} of {oldCount:N0} documents are in the new index, and the script skipped {skippedCount:N0}. Check if documents replace each other because they get the same id. If the new index was deleted during the copy, delete it again, because Elasticsearch created it without its mappings");
 
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
         }
@@ -262,6 +267,7 @@ public class ElasticReindexer
     /// </summary>
     private async Task BlockWritesAsync(ReindexWorkItem workItem)
     {
+        bool mayHaveBlocked = false;
         await _resiliencePolicy.ExecuteAsync(async ct =>
         {
             AddBlockResponse response;
@@ -272,6 +278,7 @@ public class ElasticReindexer
             catch (Exception)
             {
                 // The block may have been applied, for example if the client can't read the response.
+                mayHaveBlocked = true;
                 await AllowWritesAsync(workItem).AnyContext();
                 throw;
             }
@@ -280,10 +287,12 @@ public class ElasticReindexer
             if (response is { IsValidResponse: true, ShardsAcknowledged: true })
                 return;
 
-            // Elasticsearch lists no index if another reindex has already blocked it. Allowing writes now could make that one lose them.
-            if (response is { IsValidResponse: true, Indices.Count: 0 })
+            // Elasticsearch lists no index if it is already blocked, and doesn't wait for writes in progress. Allowing writes now could make another reindex
+            // lose them, unless the block is from an earlier attempt that Elasticsearch only carried out after writes were allowed again.
+            if (!mayHaveBlocked && response is { IsValidResponse: true, Indices.Count: 0 })
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} are already blocked. If no other reindex is running, set index.blocks.write to false in its settings");
 
+            mayHaveBlocked = true;
             await AllowWritesAsync(workItem).AnyContext();
 
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not block writes to {workItem.OldIndex}"), response.OriginalException());
@@ -1119,6 +1128,11 @@ public class ElasticReindexer
         public IEnumerable<int> GetShardsChangedSince(WriteState earlier)
         {
             return Enumerable.Range(0, Shards.Count).Where(shard => Shards[shard].MaxSequenceNumber > earlier.Shards[shard].GlobalCheckpoint);
+        }
+
+        public bool HasSameWritesAs(WriteState other)
+        {
+            return Shards.Select(s => s.MaxSequenceNumber).SequenceEqual(other.Shards.Select(s => s.MaxSequenceNumber));
         }
     }
 
