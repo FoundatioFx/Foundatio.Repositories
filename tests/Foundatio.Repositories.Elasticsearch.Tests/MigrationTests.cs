@@ -10,8 +10,8 @@ using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Time.Testing;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -789,8 +789,6 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         protected override ElasticsearchClient CreateElasticClient() => client;
     }
 
-    private sealed class TestMigrationJob(MigrationManager manager, IElasticConfiguration configuration) : ElasticMigrationJobBase(manager, configuration);
-
     private sealed class LoggingIndex(IElasticConfiguration configuration, string name) : VersionedIndex(configuration, name, 2)
     {
         public override Task ConfigureAsync() => LogAsync("Configuring");
@@ -809,7 +807,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         }
     }
 
-    private sealed class TestMigrationJob(MigrationManager migrationManager, IElasticConfiguration configuration, ILoggerFactory loggerFactory)
+    private sealed class TestMigrationJob(MigrationManager migrationManager, IElasticConfiguration configuration, ILoggerFactory? loggerFactory = null)
         : ElasticMigrationJobBase(migrationManager, configuration, loggerFactory);
 }
 

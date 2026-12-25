@@ -37,11 +37,10 @@ namespace Foundatio.Repositories
         }
 
         /// <summary>
-        /// Explicitly enables or disables cache reads without changing cache writes.
+        /// Enables or disables cache reads without changing cache writes. Takes precedence over <c>Cache()</c>.
         /// </summary>
         /// <remarks>
-        /// This setting takes precedence over <c>Cache()</c>. Use <c>Cache(false).ReadCache(false)</c>
-        /// to disable both reads and writes, including a previously enabled <c>ReadCache()</c> setting.
+        /// Removing by ID and looking up original documents always read from the cache.
         /// </remarks>
         public static T ReadCache<T>(this T options, bool enabled) where T : ICommandOptions
         {
