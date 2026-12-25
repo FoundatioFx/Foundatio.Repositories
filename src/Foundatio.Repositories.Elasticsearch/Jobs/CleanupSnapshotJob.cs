@@ -135,6 +135,8 @@ public class CleanupSnapshotJob : IJob
                     }
                     else
                     {
+                        // The client reports a request canceled by a shutdown as a failed response. Don't check pct: a policy timeout cancels it too.
+                        cancellationToken.ThrowIfCancellationRequested();
                         shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, response, null).AnyContext();
                         if (shouldContinue)
                             throw response.OriginalException() ?? new ApplicationException($"Failed deleting snapshot(s) \"{snapshotNames}\"");
@@ -145,6 +147,7 @@ public class CleanupSnapshotJob : IJob
             catch (Exception ex)
             {
                 sw.Stop();
+                cancellationToken.ThrowIfCancellationRequested();
                 shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, null, ex).AnyContext();
             }
         }
