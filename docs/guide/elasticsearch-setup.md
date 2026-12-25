@@ -77,7 +77,7 @@ protected override NodePool CreateConnectionPool()
 
 ### Connection Settings
 
-Override `ConfigureSettings` to customize the client:
+Override `ConfigureSettings` to customize the client. Call `base.ConfigureSettings`, which turns on TCP keep-alive:
 
 ```csharp
 protected override void ConfigureSettings(ElasticsearchClientSettings settings)
@@ -104,7 +104,7 @@ protected override void ConfigureSettings(ElasticsearchClientSettings settings)
 
 ### Serialization
 
-The new `Elastic.Clients.Elasticsearch` client uses **System.Text.Json** by default. Custom serialization is configured via `SourceSerializerFactory` if needed.
+The client serializes documents with **System.Text.Json** and the options from [`ConfigureFoundatioRepositoryDefaults()`](/guide/upgrading-to-elastic-clients-elasticsearch#configurefoundatiorepositorydefaults). Override `CreateElasticClient` to use other options.
 
 ### Configuration with Dependency Injection
 
@@ -150,38 +150,23 @@ public class MyElasticConfiguration : ElasticConfiguration
 
 ## Index Configuration
 
-### IElasticConfiguration Interface
-
-```csharp
-public interface IElasticConfiguration : IDisposable
-{
-    ElasticsearchClient Client { get; }
-    ICacheClient Cache { get; }
-    IMessageBus MessageBus { get; }
-    ILoggerFactory LoggerFactory { get; }
-    IReadOnlyCollection<IIndex> Indexes { get; }
-
-    Task ConfigureIndexesAsync(IEnumerable<IIndex> indexes = null);
-    Task MaintainIndexesAsync(IEnumerable<IIndex> indexes = null);
-    Task DeleteIndexesAsync(IEnumerable<IIndex> indexes = null);
-    Task ReindexAsync(IEnumerable<IIndex> indexes = null);
-}
-```
-
 ### Configuring Indexes
 
-Call `ConfigureIndexesAsync` to create indexes:
+Call `ConfigureIndexesAsync` to create indexes, then `ReindexAsync` to upgrade indexes with an older version:
 
 ```csharp
-var config = new MyElasticConfiguration(loggerFactory);
-await config.ConfigureIndexesAsync();
+var config = app.Services.GetRequiredService<MyElasticConfiguration>();
+await config.ConfigureIndexesAsync(beginReindexingOutdated: false);
+await config.ReindexAsync();
 ```
 
-This will:
+`ReindexAsync` copies every document of an outdated index and returns when it is done. For large indexes, call it from a job instead of at startup.
+
+`ConfigureIndexesAsync` will:
 1. Create indexes that don't exist
 2. Update mappings for existing `Index<T>` and `VersionedIndex<T>` indexes (if compatible). Note: `DailyIndex`/`MonthlyIndex` existing partitions are **not** updated — see [Mapping Lifecycle](/guide/index-management#mapping-lifecycle).
 3. Create aliases
-4. Start reindexing for outdated indexes (if `beginReindexingOutdated` is true)
+4. Enqueue a reindex for each outdated index, if `beginReindexingOutdated` is `true` (the default). It throws `InvalidOperationException` if an index is outdated and the configuration has no work item queue.
 
 When running at scale with multiple processes, `ConfigureIndexesAsync` uses a distributed lock and cache marker to prevent redundant Elasticsearch admin API calls. See [Index Management - Concurrency Protection](/guide/index-management#concurrency-protection) for details.
 
@@ -223,7 +208,7 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
 ```
 
 ::: warning Dynamic mapping is disabled
-All index configurations should use `.Dynamic(false)`. This means any model field you want to query, filter, sort, or aggregate on **must** have an explicit mapping in `ConfigureIndexMapping`. Unmapped fields are stored in `_source` but never indexed -- queries against them silently return zero results with no error.
+All index configurations should use `.Dynamic(DynamicMapping.False)`. This means any model field you want to query, filter, sort, or aggregate on **must** have an explicit mapping in `ConfigureIndexMapping`. Unmapped fields are stored in `_source` but never indexed -- queries against them silently return zero results with no error.
 
 For details on how and when mappings are applied (including important differences between `VersionedIndex` and `DailyIndex`/`MonthlyIndex`), see [Mapping Lifecycle](/guide/index-management#mapping-lifecycle).
 :::
@@ -237,11 +222,13 @@ The `SetupDefaults()` extension automatically configures common fields:
 ```
 
 This configures:
-- `Id` as keyword
-- `CreatedUtc` as date
-- `UpdatedUtc` as date
-- `IsDeleted` as boolean (if `ISupportSoftDeletes`)
-- `Version` as keyword (if `IVersioned`)
+- `Id` as keyword (if `IIdentity`)
+- `CreatedUtc` as date, with the alias `created` (if `IHaveCreatedDate`)
+- `UpdatedUtc` as date, with the alias `updated` (if `IHaveDates`)
+- `IsDeleted` as boolean, with the alias `deleted` (if `ISupportSoftDeletes`)
+- `idx` as an object with dynamic mapping (if `IHaveCustomFields` or `IHaveVirtualCustomFields`)
+
+`IVersioned.Version` isn't mapped. The repository reads it from the document's sequence number and primary term.
 
 ### Field Types
 
@@ -271,8 +258,8 @@ This creates:
 ```csharp
 .Nested(e => e.Addresses, n => n
     .Properties(ap => ap
-        .Keyword(a => a.City)
-        .Keyword(a => a.Country)
+        .Keyword("city")
+        .Keyword("country")
     ))
 ```
 
@@ -304,7 +291,7 @@ public class MyElasticConfiguration : ElasticConfiguration
     public MyElasticConfiguration(
         ICacheClient cache,
         ILoggerFactory loggerFactory)
-        : base(cache: cache, loggerFactory: loggerFactory)
+        : base(cacheClient: cache, loggerFactory: loggerFactory)
     {
         AddIndex(Employees = new EmployeeIndex(this));
     }
@@ -324,7 +311,7 @@ public class MyElasticConfiguration : ElasticConfiguration
         ICacheClient cache,
         IMessageBus messageBus,
         ILoggerFactory loggerFactory)
-        : base(cache: cache, messageBus: messageBus, loggerFactory: loggerFactory)
+        : base(cacheClient: cache, messageBus: messageBus, loggerFactory: loggerFactory)
     {
         AddIndex(Employees = new EmployeeIndex(this));
     }
@@ -347,7 +334,7 @@ public class MyElasticConfiguration : ElasticConfiguration
         ICacheClient cache,
         IMessageBus messageBus,
         ILoggerFactory loggerFactory)
-        : base(cache: cache, messageBus: messageBus, loggerFactory: loggerFactory)
+        : base(cacheClient: cache, messageBus: messageBus, loggerFactory: loggerFactory)
     {
         _config = config;
         _env = env;
@@ -422,16 +409,18 @@ services.AddSingleton<IProjectRepository, ProjectRepository>();
 ```csharp
 // In Program.cs or Startup.cs
 var config = app.Services.GetRequiredService<MyElasticConfiguration>();
-await config.ConfigureIndexesAsync();
+await config.ConfigureIndexesAsync(beginReindexingOutdated: false);
+await config.ReindexAsync();
 ```
 
-Or use a startup action:
+Or use a startup action from the `Foundatio.Extensions.Hosting` package:
 
 ```csharp
 services.AddStartupAction("ConfigureElasticsearch", async sp =>
 {
     var config = sp.GetRequiredService<MyElasticConfiguration>();
-    await config.ConfigureIndexesAsync();
+    await config.ConfigureIndexesAsync(beginReindexingOutdated: false);
+    await config.ReindexAsync();
 });
 ```
 
@@ -444,9 +433,9 @@ Elasticsearch supports parent-child relationships using join fields. This allows
 Implement `IParentChildDocument` for both parent and child entities:
 
 ```csharp
-using Foundatio.Repositories.Elasticsearch;
+using System.Text.Json.Serialization;
 using Elastic.Clients.Elasticsearch;
-using Foundatio.Repositories.Elasticsearch.Repositories;
+using Foundatio.Repositories.Elasticsearch;
 using Foundatio.Repositories.Models;
 
 // Parent document
@@ -456,7 +445,10 @@ public class Organization : IParentChildDocument, IHaveDates, ISupportSoftDelete
 
     // IParentChildDocument - parent doesn't need a ParentId
     string IParentChildDocument.ParentId { get; set; }
-    JoinField IParentChildDocument.Discriminator { get; set; }
+
+    // Must be public and named "discriminator" in JSON
+    [JsonPropertyName("discriminator")]
+    public JoinField Discriminator { get; set; }
 
     public string Name { get; set; }
     public DateTime CreatedUtc { get; set; }
@@ -471,7 +463,9 @@ public class Employee : IParentChildDocument, IHaveDates, ISupportSoftDeletes
 
     // Child must have ParentId
     public string ParentId { get; set; }
-    JoinField IParentChildDocument.Discriminator { get; set; }
+
+    [JsonPropertyName("discriminator")]
+    public JoinField Discriminator { get; set; }
 
     public string Name { get; set; }
     public string Email { get; set; }
@@ -483,7 +477,7 @@ public class Employee : IParentChildDocument, IHaveDates, ISupportSoftDeletes
 
 ### Configuring the Index
 
-Create a single index with a join field mapping:
+Create a single index with a join field mapping. The relation names must be the lowercase type names:
 
 ```csharp
 public sealed class OrganizationIndex : VersionedIndex
@@ -510,26 +504,58 @@ public sealed class OrganizationIndex : VersionedIndex
 
 ### Creating Repositories
 
-Create separate repositories for parent and child:
+Create separate repositories for parent and child. Both set the join field before each write and filter their queries by it, because the index holds both types:
 
 ```csharp
 // Parent repository
 public class OrganizationRepository : ElasticRepositoryBase<Organization>
 {
-    public OrganizationRepository(OrganizationIndex index) : base(index) { }
+    public OrganizationRepository(OrganizationIndex index) : base(index)
+    {
+        BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.Discriminator("organization");
+            return Task.CompletedTask;
+        });
+
+        DocumentsChanging.AddHandler((_, args) =>
+        {
+            foreach (var document in args.Documents)
+                document.Value.Discriminator = JoinField.Root<Organization>();
+
+            return Task.CompletedTask;
+        });
+    }
 }
 
-// Child repository - must set HasParent and GetParentIdFunc
+// Child repository
 public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
     public EmployeeRepository(OrganizationIndex index) : base(index)
     {
+        // Search for a document when its ID is used without routing
         HasParent = true;
         GetParentIdFunc = e => e.ParentId;
 
-        // Required for soft delete filtering on parent
-        DocumentType = typeof(Employee);
-        ParentDocumentType = typeof(Organization);
+        BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.Discriminator("employee");
+            return Task.CompletedTask;
+        });
+
+        DocumentsChanging.AddHandler((_, args) =>
+        {
+            foreach (var document in args.Documents)
+                document.Value.Discriminator = JoinField.Link<Employee>(document.Value.ParentId);
+
+            return Task.CompletedTask;
+        });
+    }
+
+    // Required for parent queries and for soft delete filtering on the parent
+    protected override ICommandOptions<Employee> ConfigureOptions(ICommandOptions<Employee> options)
+    {
+        return base.ConfigureOptions(options).ParentDocumentType(typeof(Organization));
     }
 }
 ```
@@ -565,14 +591,14 @@ When a parent is soft-deleted, children are automatically filtered from queries:
 ```csharp
 // Soft delete the parent
 org.IsDeleted = true;
-await orgRepository.SaveAsync(org);
+await orgRepository.SaveAsync(org, o => o.ImmediateConsistency());
 
 // Children are now filtered (even though they're not deleted)
 var count = await employeeRepository.CountAsync();  // Returns 0
 
 // Restore parent
 org.IsDeleted = false;
-await orgRepository.SaveAsync(org);
+await orgRepository.SaveAsync(org, o => o.ImmediateConsistency());
 
 // Children are visible again
 var count = await employeeRepository.CountAsync();  // Returns children count
@@ -583,8 +609,7 @@ var count = await employeeRepository.CountAsync();  // Returns children count
 ```csharp
 // Find children where parent matches criteria
 var results = await employeeRepository.FindAsync(q => q
-    .ParentQuery(pq => pq
-        .DocumentType<Organization>()
+    .ParentQuery(new RepositoryQuery<Organization>()
         .FieldEquals(o => o.Name, "Acme Corp")));
 ```
 
@@ -596,19 +621,28 @@ var results = await employeeRepository.FindAsync(q => q
 
 ## Health Checks
 
-Add Elasticsearch health checks:
+Add an Elasticsearch health check:
 
 ```csharp
-services.AddHealthChecks()
-    .AddCheck("elasticsearch", () =>
+public class ElasticsearchHealthCheck : IHealthCheck
+{
+    private readonly MyElasticConfiguration _config;
+
+    public ElasticsearchHealthCheck(MyElasticConfiguration config)
     {
-        var config = services.BuildServiceProvider()
-            .GetRequiredService<MyElasticConfiguration>();
-        var response = config.Client.Ping();
-        return response.IsValidResponse 
-            ? HealthCheckResult.Healthy() 
+        _config = config;
+    }
+
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        var response = await _config.Client.PingAsync(cancellationToken);
+        return response.IsValidResponse
+            ? HealthCheckResult.Healthy()
             : HealthCheckResult.Unhealthy("Elasticsearch is not responding");
-    });
+    }
+}
+
+services.AddHealthChecks().AddCheck<ElasticsearchHealthCheck>("elasticsearch");
 ```
 
 ## Next Steps
