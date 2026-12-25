@@ -83,7 +83,7 @@ public sealed class LogEventIndex : DailyIndex<LogEvent>
 }
 ```
 
-Index naming: `logs-v1-2024.01.15`. Alias `logs` covers all partitions. Daily and monthly names always use Gregorian dates, whatever the process culture. Indexes that earlier versions created under a non-Gregorian culture (`th-TH`, `ar-SA`) keep their old names and must be reindexed.
+Index naming: `logs-v1-2024.01.15`. Alias `logs` covers all partitions. Daily and monthly names always use Gregorian dates, whatever the process culture. Indexes that earlier versions created under a non-Gregorian culture (`th-TH`, `ar-SA`, `fa-IR`) keep their old names and must be copied with Elasticsearch's `_reindex`, not by raising the version.
 
 ### MonthlyIndex&lt;T&gt;
 

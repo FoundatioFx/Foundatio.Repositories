@@ -136,7 +136,31 @@ Because read/write routing targets the **dated alias** (unversioned), the physic
 The date is always Gregorian, whatever culture the process runs under, so writers and maintenance jobs agree on every name.
 
 ::: warning Indexes created under a non-Gregorian culture
-Earlier versions formatted the date with the process culture. Cultures whose default calendar is not Gregorian, such as `th-TH` and `ar-SA`, produced names like `logs-v1-2567.01.15`. Upgrading does not rename those indexes or their aliases. Their documents stay reachable through the umbrella alias, but not by id or date range. Maintenance reads the old dates as Gregorian, so Thai years never expire, while Hijri years look expired and are deleted when `MaxIndexAge` is set. Reindex them to Gregorian names as part of the upgrade, before maintenance runs.
+Earlier versions formatted the date with the process culture. Cultures whose default calendar is not Gregorian, such as `th-TH`, `ar-SA`, and `fa-IR`, produced names like `logs-v1-2567.01.15`. Upgrading does not rename those indexes or their aliases. Until you copy them:
+
+- `GetByIdAsync` and queries limited to a date range miss their documents. Other queries and `GetByIdsAsync` still find them.
+- `RemoveAsync` reports success but leaves the document in the old index.
+- `SaveAsync` throws `VersionConflictDocumentException`. Without a version check, it stores a second copy, and queries return both.
+- Maintenance reads the old dates as Gregorian. Thai years never expire. Hijri and Persian years look expired and are deleted when `MaxIndexAge` is set.
+
+Copy them as part of the upgrade, with all writers stopped and before calling `ConfigureIndexesAsync`, which runs maintenance:
+
+1. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. It throws for a date past `MaxIndexAge`; delete those indexes instead.
+2. Copy the documents. `create` keeps documents that are already in the new index:
+
+   ```json
+   POST _reindex
+   {
+     "conflicts": "proceed",
+     "source": { "index": "logs-v1-2567.01.15" },
+     "dest": { "index": "logs-v1-2024.01.15", "op_type": "create" }
+   }
+   ```
+
+   Hijri and Persian months overlap two Gregorian months. Copy such a monthly index in two parts, each with a range query on the document date.
+3. Compare the document counts, then delete the old index.
+
+Raising the schema version does not help, because `ReindexAsync` keeps the old date in the new name.
 :::
 
 ### Picking the index at write time
