@@ -1,6 +1,6 @@
 # Caching
 
-Foundatio.Repositories provides built-in distributed caching with automatic invalidation. This guide covers cache configuration, behavior, and important gaps to be aware of.
+Foundatio.Repositories provides built-in distributed caching with automatic invalidation. This guide covers cache configuration, invalidation, and the cases where you have to invalidate the cache yourself.
 
 ## Overview
 
@@ -22,8 +22,8 @@ using Foundatio.Caching;
 
 public class MyElasticConfiguration : ElasticConfiguration
 {
-    public MyElasticConfiguration(ICacheClient cache, ILoggerFactory loggerFactory)
-        : base(cache: cache, loggerFactory: loggerFactory)
+    public MyElasticConfiguration(ICacheClient cacheClient, ILoggerFactory loggerFactory)
+        : base(cacheClient: cacheClient, loggerFactory: loggerFactory)
     {
         AddIndex(Employees = new EmployeeIndex(this));
     }
@@ -31,6 +31,10 @@ public class MyElasticConfiguration : ElasticConfiguration
     public EmployeeIndex Employees { get; }
 }
 ```
+
+::: warning Pass a shared cache when you run more than one instance
+Without a `cacheClient`, the configuration uses an in-memory cache. The locks for index setup, reindexing and custom field slots are stored in the cache too, so they then only work inside one process.
+:::
 
 ### Cache Implementations
 
@@ -121,8 +125,8 @@ o.Cache("my-cache-key")
 // Enable with key and expiration
 o.Cache("my-key", TimeSpan.FromMinutes(5))
 
-// Set cache key separately
-o.CacheKey("my-key")
+// Set cache key separately. On its own, CacheKey doesn't turn caching on
+o.Cache().CacheKey("my-key")
 
 // Set expiration
 o.CacheExpiresIn(TimeSpan.FromMinutes(10))
@@ -143,8 +147,8 @@ The repository automatically invalidates cache in most scenarios.
 
 | Operation | Behavior |
 |-----------|----------|
-| `AddAsync` | Documents added to cache after successful add |
-| `SaveAsync` | Cache invalidated by ID, then documents re-added |
+| `AddAsync` | Documents added to cache, but only with `o.Cache()` |
+| `SaveAsync` | Cache invalidated by ID, then documents re-added, but only with `o.Cache()` |
 | `RemoveAsync` | Cache invalidated by document ID |
 | `PatchAsync` (single ID) | Cache invalidated by ID |
 | `PatchAsync` (multiple IDs) | Cache invalidated for all IDs |
@@ -158,8 +162,8 @@ await repository.SaveAsync(employee);
 // Internally:
 // 1. Document is indexed to Elasticsearch
 // 2. Cache is invalidated for the document ID
-// 3. Document is added back to cache with updated values
-// 4. EntityChanged notification is published
+// 3. EntityChanged notification is published
+// 4. With o.Cache(), the document is added back to the cache
 ```
 
 ## Cache Behavior on Partial Failure
@@ -197,47 +201,21 @@ Patches don't compare against the cached version; they invalidate the cached ent
 
 ## Cache Invalidation Gaps
 
-::: warning Important
-There are scenarios where cache is NOT automatically invalidated. Understanding these gaps is critical for maintaining cache consistency.
-:::
+### Patches
 
-### PatchAllAsync - Partial Gap
-
-When using `PatchAllAsync`, only document IDs are invalidated. **Custom cache keys are NOT invalidated.**
+Every patch removes the entry stored by document ID. Entries with a custom key are only removed by your `InvalidateCacheAsync(documents)` override, and only some patch types pass the changed document to it. See [Cache Invalidation](/guide/patch-operations#cache-invalidation) for the list. After any other patch, remove the custom keys yourself:
 
 ```csharp
-// This will invalidate cache by document IDs
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Department, "Engineering"),
     new ScriptPatch("ctx._source.salary += 1000"));
 
-// But if you cached by a custom key like "dept:engineering:employees",
-// that cache key is NOT invalidated
-```
-
-**Solution:** Override `InvalidateCacheByQueryAsync` or manually invalidate:
-
-```csharp
-// After PatchAllAsync, manually invalidate custom keys
 await repository.InvalidateCacheAsync("dept:engineering:employees");
 ```
 
-### RemoveAllAsync (Query) - Conditional Gap
+### RemoveAllAsync (Query)
 
-When `RemoveAllAsync` uses `DeleteByQuery` (no event listeners and cache disabled), only query IDs are invalidated:
-
-```csharp
-// If no event listeners are registered and cache is disabled,
-// this uses DeleteByQuery which only invalidates query IDs
-await repository.RemoveAllAsync(q => q.FieldEquals(e => e.Status, "inactive"));
-```
-
-**Solution:** Ensure cache is enabled or add event listeners:
-
-```csharp
-// Enable cache for the operation
-await repository.RemoveAllAsync(query, o => o.Cache());
-```
+When the repository has a cache, `RemoveAllAsync(query)` reads and removes the documents page by page, so your `InvalidateCacheAsync(documents)` override runs. With `o.Cache(false)` and no handlers for the remove or change events, it uses delete-by-query instead, which only removes the entries of IDs named in the query.
 
 ### Direct Elasticsearch Operations
 
@@ -279,6 +257,8 @@ Override `InvalidateCacheAsync` to handle custom cache keys:
 ```csharp
 public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
+    public EmployeeRepository(EmployeeIndex index) : base(index) { }
+
     // Override to invalidate email cache when documents change
     protected override async Task InvalidateCacheAsync(
         IReadOnlyCollection<ModifiedDocument<Employee>> documents,
@@ -327,6 +307,8 @@ await repository.SaveAsync(employee);
 // 3. Queries automatically exclude IDs in the "deleted" list
 ```
 
+Only `SaveAsync` does this. After a patch that sets `IsDeleted`, queries can return the document until Elasticsearch refreshes the index.
+
 ### Query Filtering
 
 Before queries execute, soft-deleted IDs are excluded:
@@ -361,7 +343,7 @@ For distributed scenarios, subscribe to `EntityChanged` messages:
 ```csharp
 await messageBus.SubscribeAsync<EntityChanged>(async (msg, ct) =>
 {
-    if (msg.Type == nameof(Employee))
+    if (msg.Type == nameof(Employee) && msg.Id is not null)
     {
         // Invalidate local cache when other instances make changes
         await repository.InvalidateCacheAsync(msg.Id);
@@ -410,15 +392,7 @@ protected override async Task InvalidateCacheAsync(
 }
 ```
 
-### 3. Be Aware of PatchAllAsync Gaps
-
-```csharp
-// After bulk operations, manually invalidate if needed
-await repository.PatchAllAsync(query, patch);
-await repository.InvalidateCacheAsync("affected-cache-key");
-```
-
-### 4. Use Repository Methods
+### 3. Use Repository Methods
 
 ```csharp
 // Good: Uses repository, cache is managed
@@ -428,7 +402,7 @@ await repository.SaveAsync(employee);
 await _elasticClient.IndexAsync(employee);
 ```
 
-### 5. Test Cache Behavior
+### 4. Test Cache Behavior
 
 ```csharp
 // Use InMemoryCacheClient for testing
@@ -436,21 +410,8 @@ var cache = new InMemoryCacheClient();
 // ... perform operations ...
 
 // Check cache statistics
-var stats = cache.GetStats();
-Console.WriteLine($"Hits: {stats.Hits}, Misses: {stats.Misses}");
+Console.WriteLine($"Hits: {cache.Hits}, Misses: {cache.Misses}");
 ```
-
-## Summary: Cache Invalidation Matrix
-
-| Operation | Auto-Invalidated | Custom Keys | Notes |
-|-----------|------------------|-------------|-------|
-| `AddAsync` | Yes (adds to cache) | No | Override `InvalidateCacheAsync` |
-| `SaveAsync` | Yes | No | Override `InvalidateCacheAsync` |
-| `RemoveAsync` | Yes | No | Override `InvalidateCacheAsync` |
-| `PatchAsync` (ID) | Yes | No | Override `InvalidateCacheAsync` |
-| `PatchAllAsync` | Partial (IDs only) | No | Manual invalidation needed |
-| `RemoveAllAsync` | Partial | No | Use `o.Cache()` or add listeners |
-| Direct ES | No | No | Always use repository |
 
 ## Advanced: How Caching Handles Dirty Reads
 
@@ -488,6 +449,8 @@ You can use custom cache keys to make `FindOneAsync` work reliably without requi
 ```csharp
 public class UserRepository : ElasticRepositoryBase<User>
 {
+    public UserRepository(UserIndex index) : base(index) { }
+
     public async Task<User?> GetByEmailAddressAsync(string emailAddress)
     {
         if (String.IsNullOrWhiteSpace(emailAddress))
@@ -665,6 +628,7 @@ See [Required Fields](querying.md#required-fields) for full details on injection
 
 The repository automatically registers these as required fields:
 - `Id` (always required)
+- `UpdatedUtc` (if entity implements `IHaveDates`)
 - `CreatedUtc` (if entity implements `IHaveCreatedDate`)
 
 ### Use Cases
