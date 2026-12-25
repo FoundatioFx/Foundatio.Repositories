@@ -21,21 +21,25 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
     public MigrationDiscoveryTests(ITestOutputHelper output) : base(output) { }
 
     [Theory]
-    [InlineData(typeof(FirstMigration))]
-    [InlineData(typeof(InternalMigration))]
-    public async Task GetMigrationStatus_WhenAMigrationIsOnlyRegisteredByConcreteType_Throws(Type migrationType)
+    [InlineData(typeof(FirstMigration), true)]
+    [InlineData(typeof(FirstMigration), false)]
+    [InlineData(typeof(InternalMigration), true)]
+    public async Task GetMigrationStatus_WhenAMigrationIsNotRegisteredAsIMigration_Throws(Type migrationType, bool isRegisteredByItsOwnType)
     {
         // Arrange
-        var manager = CreateManager(new ServiceCollection()
-            .AddSingleton(migrationType)
-            .AddSingleton<IMigration, SecondMigration>());
+        var services = new ServiceCollection().AddSingleton<IMigration, SecondMigration>();
+        if (isRegisteredByItsOwnType)
+            services.AddSingleton(migrationType);
+        var manager = CreateManager(services);
 
         // Act
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.GetMigrationStatus());
 
         // Assert
         Assert.Contains(migrationType.Name, exception.Message);
+        Assert.Contains("services.AddMigrationsFromAssembly", exception.Message);
         Assert.DoesNotContain(nameof(SecondMigration), exception.Message);
+        Assert.DoesNotContain(nameof(NestedInternalMigration), exception.Message);
         await Assert.ThrowsAsync<InvalidOperationException>(() => manager.GetMigrationStatus());
     }
 
@@ -146,7 +150,7 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
         // Assert
         Assert.IsType(expectedException, exception);
         Assert.Empty(manager.Migrations);
-        Assert.Equal(baseType == typeof(MigrationDependency), Log.LogEntries.Any(e => e.LogLevel is LogLevel.Warning && e.Message.Contains("PartiallyLoadable")));
+        Assert.Contains(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains("PartiallyLoadable"));
     }
 
     [Fact]
@@ -223,14 +227,15 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
     {
         // Arrange
         var services = new ServiceCollection();
-        services.AddSingleton<IMigration, FirstMigration>();
+        services.AddScoped<IMigration, FirstMigration>();
 
         // Act
         services.AddMigrationsFromAssembly(typeof(FirstMigration).Assembly);
         services.AddMigrationsFromAssembly(typeof(FirstMigration).Assembly);
 
         // Assert
-        Assert.All(services, d => Assert.Equal((typeof(IMigration), ServiceLifetime.Singleton), (d.ServiceType, d.Lifetime)));
+        Assert.All(services, d => Assert.Equal(typeof(IMigration), d.ServiceType));
+        Assert.Equal([ServiceLifetime.Scoped, ServiceLifetime.Singleton, ServiceLifetime.Singleton], services.Select(d => d.Lifetime));
         Assert.Equal([nameof(FirstMigration), nameof(OtherFirstMigration), nameof(SecondMigration)], services.Select(d => d.ImplementationType!.Name).Order());
     }
 

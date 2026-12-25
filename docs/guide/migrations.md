@@ -215,22 +215,32 @@ services.AddMigrationsFromAssembly(typeof(AddDepartmentFieldMigration).Assembly)
 services.AddSingleton<MigrationManager>();
 ```
 
-`AddMigrationsFromAssembly` skips migrations that aren't public. It throws if some types in the assembly can't be loaded, because a migration could be among them. In those cases, or when the app is trimmed or uses Native AOT, or a migration depends on scoped services, register each migration yourself:
+`AddMigrationsFromAssembly` skips migrations that aren't public. It throws if some types in the assembly can't be loaded, because a migration could be among them. In those cases, or when the app is trimmed or uses Native AOT, register each migration yourself:
 
 ```csharp
 services.AddSingleton<IMigration, AddDepartmentFieldMigration>();
 services.AddSingleton<IMigration, BackfillDataMigration>();
 ```
 
+If a migration depends on a scoped service, register it and the manager as scoped, and resolve the manager from a scope. Register the migration before calling `AddMigrationsFromAssembly`, which skips types that are already registered as `IMigration`:
+
+```csharp
+services.AddScoped<IMigration, BackfillDataMigration>();
+services.AddMigrationsFromAssembly(typeof(BackfillDataMigration).Assembly);
+services.AddScoped<MigrationManager>();
+```
+
 `MigrationManager` uses the first of these that has any migrations:
 
 1. Migrations added to the manager, for example with `manager.AddMigration<T>()` or in `ElasticMigrationJobBase.Configure`. These must be registered by their own type, not as `IMigration`. Registered migrations that weren't added don't run, and a warning names them.
-2. `IMigration` services. If other migrations are registered only by their own type, `GetMigrationStatus` and `RunMigrationsAsync` throw instead of skipping them. Register those as `IMigration` too. Two registered migrations with the same version also throw. A warning names migrations that aren't registered at all. `manager.Migrations` doesn't list registered services.
-3. Public migrations found by scanning the loaded assemblies. This is a fallback for existing apps and logs a warning, because a migration in an assembly that isn't loaded yet will not run. Each one must be registered by its own type. Only `RunMigrationsAsync` does this scan, so `GetMigrationStatus` reports no migrations before the first run. The scan throws if it finds migrations in an assembly that has types that can't be loaded. If none of the types that did load is a migration, it logs a warning and skips the assembly.
+2. `IMigration` services. `GetMigrationStatus` and `RunMigrationsAsync` throw if a loaded assembly has a public migration that isn't registered as `IMigration`, because it would never run once a higher version completes. A migration that isn't public also throws if it is registered only by its own type; otherwise a warning names it. A versioned migration without a `Version` is disabled, so registering it only by its own type is fine. Two registered migrations with the same version also throw. `manager.Migrations` doesn't list registered services.
+3. Public migrations found by scanning the loaded assemblies. This is a fallback for existing apps and logs a warning, because a migration in an assembly that isn't loaded yet will not run. Each one must be registered by its own type. Only `RunMigrationsAsync` does this scan, so `GetMigrationStatus` reports no migrations before the first run. The scan throws if it finds migrations in an assembly that has types that can't be loaded. If none of the types that did load is a public migration, it logs a warning and skips the assembly.
+
+Versions never run out of order. If a version never completed although a lower and a higher one did, for example because it was registered too late, a warning names it. Give that migration a higher version to run it.
 
 ### New Stores
 
-On a store with no migration history, `RunMigrationsAsync` records the highest version as completed without running any versioned migrations, then runs the repeatable ones. A warning lists the versions that weren't run. `GetMigrationStatus` returns that version as `CurrentVersion` but never records it. Until it is recorded, `NeedsMigration` is `true` even though `PendingMigrations` is empty, so check `NeedsMigration` instead of `PendingMigrations` to decide whether to run migrations.
+On a store with no migration history, `RunMigrationsAsync` records the highest version as completed without running any versioned migrations, then runs the repeatable ones. A warning lists the versions that weren't run. `GetMigrationStatus` returns that version as `CurrentVersion` but never records it. Until it is recorded, `NeedsMigration` is `true` even if `PendingMigrations` is empty, because it lists only the repeatable migrations. Check `NeedsMigration` instead of `PendingMigrations` to decide whether to run migrations.
 
 ::: warning Call `RunMigrationsAsync` on the first deployment
 Versioned migrations you add later run only if an earlier version was recorded first. If the first call to `RunMigrationsAsync` comes after the store already has data, every versioned migration that exists at that point is treated as completed.

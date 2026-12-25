@@ -94,7 +94,7 @@ public static class MigrationExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(assembly);
 
-        foreach (var migrationType in MigrationManager.GetMigrationTypes(assembly))
+        foreach (var migrationType in MigrationManager.GetPublicMigrationTypes(assembly))
             services.TryAddEnumerable(ServiceDescriptor.Singleton(typeof(IMigration), migrationType));
 
         return services;
