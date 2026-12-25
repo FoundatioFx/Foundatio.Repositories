@@ -111,6 +111,32 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
     }
 
     [Theory]
+    [InlineData("default-sort", 1)]
+    [InlineData("default-sort", 2)]
+    [InlineData("default-sort", 3)]
+    [InlineData("search-after", 1)]
+    [InlineData("search-after", 2)]
+    [InlineData("search-after", 3)]
+    public async Task BuildAsync_WithUnmappedId_ReloadsMappingWithoutBlockingCaller(string operation, int blockedReload)
+    {
+        // Arrange: the id tiebreaker looks up the unmapped id three times, and one of those reloads is held.
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07") { IdField = "other", BlockDiscovery = true, RequestsBeforeBlocking = blockedReload * 2 };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        index.MappingResolver.UnmappedFieldRefreshInterval = TimeSpan.FromTicks(1);
+        await index.MappingResolver.GetMappingAsync("dynamic", cancellationToken: TestCancellationToken);
+        var (builder, context) = CreateBuilder(index, operation, "dynamic");
+
+        // Act
+        await AssertCallerIsNotBlockedAsync(invoker, () => builder.BuildAsync(context));
+
+        // Assert
+        Assert.Equal(0, invoker.SyncRequests);
+        var sorts = Assert.IsType<List<SortOptions>>(context.Data[SortQueryBuilder.SortFieldsKey]);
+        Assert.Equal(["dynamic", "Id"], sorts.Select(s => s.Field!.Field.Name));
+    }
+
+    [Theory]
     [InlineData("filter")]
     [InlineData("search")]
     [InlineData("sort")]
@@ -602,6 +628,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         public bool BlockDiscovery { get; init; }
         public bool BlockMapping { get; init; }
         public int RequestsBeforeBlocking { get; init; }
+        public string IdField { get; init; } = "id";
         public string DynamicField { get; init; } = "dynamic";
         public int SyncRequests { get; private set; }
         public List<Uri> Requests { get; } = [];
@@ -650,7 +677,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
                 return (Encoding.UTF8.GetBytes($$"""{"error":{"type":"test_failure","reason":"test failure"},"status":{{statusCode}}}"""), statusCode);
 
             string[] names = IsMappingRequest(uri) ? [uri.AbsolutePath.Split('/')[1]] : indexNames;
-            string index = IsMappingRequest(uri) ? $$"""{"mappings":{"properties":{"id":{"type":"keyword"},"{{DynamicField}}":{"type":"keyword"} } } }""" : """{"aliases":{}}""";
+            string index = IsMappingRequest(uri) ? $$"""{"mappings":{"properties":{"{{IdField}}":{"type":"keyword"},"{{DynamicField}}":{"type":"keyword"} } } }""" : """{"aliases":{}}""";
             return (Encoding.UTF8.GetBytes($"{{{String.Join(',', names.Select(name => $"\"{name}\":{index}"))}}}"), statusCode);
         }
 

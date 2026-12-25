@@ -33,6 +33,7 @@ public static class ElasticIndexExtensions
         var asyncSearchRequest = new SubmitAsyncSearchRequest(searchRequest.Indices)
         {
             Aggregations = searchRequest.Aggregations,
+            AllowPartialSearchResults = searchRequest.AllowPartialSearchResults,
             Collapse = searchRequest.Collapse,
             DocvalueFields = searchRequest.DocvalueFields,
             Explain = searchRequest.Explain,
