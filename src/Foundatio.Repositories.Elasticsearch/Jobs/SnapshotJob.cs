@@ -94,7 +94,7 @@ public class SnapshotJob : IJob
                 await Task.Delay(TimeSpan.FromSeconds(10), _timeProvider, cancellationToken).AnyContext();
 
                 // The status API reports a partial snapshot as SUCCESS, so get the snapshot itself.
-                var snapshot = await _client.Snapshot.GetAsync(Repository, snapshotName, cancellationToken).AnyContext();
+                var snapshot = await _client.Snapshot.GetAsync(Repository, snapshotName, d => d.RequestConfiguration(r => r.ThrowExceptions(false)), cancellationToken).AnyContext();
                 _logger.LogRequest(snapshot);
                 if (snapshot.IsValidResponse)
                     state = snapshot.Snapshots?.FirstOrDefault()?.State;

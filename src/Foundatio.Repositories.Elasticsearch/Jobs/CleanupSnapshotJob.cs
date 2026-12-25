@@ -129,7 +129,8 @@ public class CleanupSnapshotJob : IJob
         bool shouldContinue = true;
         int batchSize = snapshotsToDelete.Count > 10 ? 25 : 1;
         int batch = 0;
-        foreach (var snapshotBatch in snapshotsToDelete.Chunk(batchSize))
+        var batches = new Queue<SnapshotDate[]>(snapshotsToDelete.Chunk(batchSize));
+        while (batches.TryDequeue(out var snapshotBatch))
         {
             if (!shouldContinue)
             {
@@ -149,12 +150,23 @@ public class CleanupSnapshotJob : IJob
                 {
                     _logger.LogInformation("Deleting {SnapshotCount} expired snapshot(s) from {Repo}: {SnapshotNames}", snapshotCount, repo, snapshotNames);
 
-                    var response = await _client.Snapshot.DeleteAsync(repo, snapshotNames, r => r.RequestConfiguration(c => c.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken: pct).AnyContext();
+                    var response = await _client.Snapshot.DeleteAsync(repo, snapshotNames, r => r.RequestConfiguration(c => c.RequestTimeout(TimeSpan.FromMinutes(5)).ThrowExceptions(false)), cancellationToken: pct).AnyContext();
                     _logger.LogRequest(response);
 
                     if (response.IsValidResponse)
                     {
                         await OnSnapshotDeleted(snapshotNames, sw.Elapsed).AnyContext();
+                    }
+                    else if (response.ApiCallDetails.HttpStatusCode is 404 && snapshotCount is 1)
+                    {
+                        // Another instance or an earlier attempt can delete the snapshot first.
+                        _logger.LogInformation("Snapshot {SnapshotName} was already deleted from {Repo}", snapshotNames, repo);
+                    }
+                    else if (response.ApiCallDetails.HttpStatusCode is 404)
+                    {
+                        // Elasticsearch deletes nothing if one snapshot is missing, so delete them one by one.
+                        foreach (var snapshot in snapshotBatch)
+                            batches.Enqueue([snapshot]);
                     }
                     else
                     {

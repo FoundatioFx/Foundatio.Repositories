@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -200,12 +201,14 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         Assert.Equal(["logstash-2020.01.01", "logstash-2020.01.03"], job.DeletedIndexes);
     }
 
-    [Fact]
-    public async Task RunAsync_WhenIndexesAreAlreadyDeleted_ReturnsSuccessWithoutLoggingFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_WhenIndexesAreAlreadyDeleted_ReturnsSuccessWithoutLoggingFailure(bool throwExceptions)
     {
         // Arrange
         var handler = new CleanupHandler(_ => Task.CompletedTask) { IndexesAreMissing = true };
-        var job = new RecordingCleanupIndexesJob(CreateClient(handler, throwExceptions: false), Log);
+        var job = new RecordingCleanupIndexesJob(CreateClient(handler, throwExceptions), Log);
 
         // Act
         var result = await job.TryRunAsync(TestCancellationToken);
@@ -214,6 +217,26 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         Assert.True(result.IsSuccess);
         Assert.Equal(3, handler.DeleteCount);
         Assert.Empty(job.DeletedIndexes!);
+        Assert.DoesNotContain(Log.LogEntries, IsDeleteFailure);
+    }
+
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    [InlineData(12, false)]
+    [InlineData(12, true)]
+    public async Task RunAsync_WhenOneSnapshotIsAlreadyDeleted_DeletesTheOthers(int snapshotCount, bool throwExceptions)
+    {
+        // Arrange
+        var handler = new SnapshotRepositoryHandler(snapshotCount, missingSnapshot: "snapshot-2");
+        var job = CreateJob(cleanupSnapshots: true, handler, throwExceptions, "data");
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Empty(handler.RemainingSnapshots);
         Assert.DoesNotContain(Log.LogEntries, IsDeleteFailure);
     }
 
@@ -287,6 +310,47 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         {
             await base.OnSnapshotDeleteFailure(snapshotName, duration, response, ex);
             return false;
+        }
+    }
+
+    /// <summary>Lists one snapshot that no longer exists. Like Elasticsearch, it deletes nothing if any name in a request is missing.</summary>
+    private sealed class SnapshotRepositoryHandler(int snapshotCount, string missingSnapshot) : HttpMessageHandler
+    {
+        private readonly string[] _snapshots = Enumerable.Range(1, snapshotCount).Select(i => $"snapshot-{i}").ToArray();
+        private HashSet<string>? _remainingSnapshots;
+
+        public HashSet<string> RemainingSnapshots => _remainingSnapshots ??= _snapshots.Where(s => s != missingSnapshot).ToHashSet();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var statusCode = HttpStatusCode.OK;
+            string content = """{"acknowledged":true}""";
+            if (request.Method == HttpMethod.Delete)
+            {
+                string[] names = Uri.UnescapeDataString(request.RequestUri!.Segments[^1]).Split(',');
+                if (names.All(RemainingSnapshots.Contains))
+                {
+                    RemainingSnapshots.ExceptWith(names);
+                }
+                else
+                {
+                    statusCode = HttpStatusCode.NotFound;
+                    content = """{"error":{"type":"snapshot_missing_exception","reason":"[data:snapshot-2] is missing"},"status":404}""";
+                }
+            }
+            else
+            {
+                var snapshots = _snapshots.Select(s => $$"""{"snapshot":"{{s}}","uuid":"{{s}}","state":"PARTIAL","indices":[],"data_streams":[],"end_time":"2020-01-01T00:00:00.000Z"}""");
+                content = $$"""{"snapshots":[{{String.Join(',', snapshots)}}],"total":{{snapshotCount}},"remaining":0}""";
+            }
+
+            var response = new HttpResponseMessage(statusCode)
+            {
+                RequestMessage = request,
+                Content = new StringContent(content, Encoding.UTF8, "application/json")
+            };
+            response.Headers.Add("X-Elastic-Product", "Elasticsearch");
+            return Task.FromResult(response);
         }
     }
 

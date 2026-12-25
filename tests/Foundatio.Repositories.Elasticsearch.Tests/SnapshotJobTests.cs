@@ -106,6 +106,32 @@ public sealed class SnapshotJobTests : TestWithLoggingBase
         Assert.DoesNotContain(Log.LogEntries, IsFailure);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_WhenOneRequestFailsWhileWaiting_KeepsWaiting(bool throwExceptions)
+    {
+        // Arrange
+        int statusRequests = 0;
+        var job = CreateJob(new SnapshotHandler("IN_PROGRESS", "SUCCESS")
+        {
+            OnRequest = (request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath.StartsWith("/_snapshot/data/", StringComparison.Ordinal) && request.Method == HttpMethod.Get && ++statusRequests is 2)
+                    throw new HttpRequestException("Connection refused");
+
+                return Task.CompletedTask;
+            }
+        }, throwExceptions);
+
+        // Act
+        var result = await RunAsync(job, TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Equal(3, statusRequests);
+    }
+
     [Fact]
     public async Task RunAsync_WhenShutdownCancelsWaitingForLock_ReturnsCancelled()
     {
@@ -122,10 +148,10 @@ public sealed class SnapshotJobTests : TestWithLoggingBase
         Assert.True(result.IsCancelled);
     }
 
-    private SnapshotJob CreateJob(HttpMessageHandler handler)
+    private SnapshotJob CreateJob(HttpMessageHandler handler, bool throwExceptions = false)
     {
         var invoker = new HttpRequestInvoker((_, _) => handler);
-        var client = new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://localhost")), invoker));
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://localhost")), invoker).ThrowExceptions(throwExceptions));
         var policyProvider = new ResiliencePolicyProvider().WithPolicy<SnapshotJob>(new ResiliencePolicy { MaxAttempts = 1 });
         return new SnapshotJob(client, _lockProvider, _timeProvider, policyProvider, Log);
     }
