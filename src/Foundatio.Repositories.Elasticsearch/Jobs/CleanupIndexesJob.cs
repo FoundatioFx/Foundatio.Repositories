@@ -55,9 +55,17 @@ public class CleanupIndexesJob : IJob
         _logger.LogInformation("Starting index cleanup...");
 
         var sw = Stopwatch.StartNew();
-        // Note: ResolveIndexAsync sends a body in ES 9.x client which ES rejects; use GetAsync instead.
-        var result = await _client.Indices.GetAsync(Indices.All,
-            d => d.LimitToNamesAndAliases().IgnoreUnavailable().RequestConfiguration(r => r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
+        GetIndexResponse result;
+        try
+        {
+            // Note: ResolveIndexAsync sends a body in ES 9.x client which ES rejects; use GetAsync instead.
+            result = await _client.Indices.GetAsync(Indices.All,
+                d => d.LimitToNamesAndAliases().IgnoreUnavailable().RequestConfiguration(r => r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         sw.Stop();
 
         if (result.IsValidResponse)

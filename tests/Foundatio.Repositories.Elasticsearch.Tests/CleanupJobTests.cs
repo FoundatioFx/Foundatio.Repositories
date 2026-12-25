@@ -60,9 +60,11 @@ public sealed class CleanupJobTests : TestWithLoggingBase
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RunAsync_WhenShutdownCancelsListing_ReturnsCancelledWithoutLoggingError(bool cleanupSnapshots)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RunAsync_WhenShutdownCancelsListing_ReturnsCancelledWithoutLoggingError(bool cleanupSnapshots, bool throwExceptions)
     {
         // Arrange
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
@@ -71,7 +73,7 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             shutdown.Cancel();
             await Task.Delay(Timeout.Infinite, token);
         });
-        var job = CreateJob(cleanupSnapshots, handler, throwExceptions: false);
+        var job = CreateJob(cleanupSnapshots, handler, throwExceptions);
 
         // Act
         var result = await job.TryRunAsync(shutdown.Token);
