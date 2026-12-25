@@ -16,6 +16,10 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Foundatio.Repositories.Elasticsearch.Jobs;
 
+/// <summary>
+/// Deletes the snapshots that are older than the maximum age of their repository. The newest successful snapshot in
+/// each repository is always kept, however old it is, because every newer backup may have failed.
+/// </summary>
 public class CleanupSnapshotJob : IJob
 {
     protected readonly ElasticsearchClient _client;
@@ -96,7 +100,7 @@ public class CleanupSnapshotJob : IJob
         {
             snapshots = result.Snapshots
                 .Where(r => !String.Equals(r.State, "IN_PROGRESS"))
-                .Select(r => new SnapshotDate { Name = r.Snapshot, Date = r.EndTime.HasValue ? r.EndTime.Value.UtcDateTime : DateTime.MinValue })
+                .Select(r => new SnapshotDate { Name = r.Snapshot, State = r.State, Date = r.EndTime.HasValue ? r.EndTime.Value.UtcDateTime : DateTime.MinValue })
                 .ToList();
         }
 
@@ -115,11 +119,16 @@ public class CleanupSnapshotJob : IJob
 
         var oldestValidSnapshot = _timeProvider.GetUtcNow().UtcDateTime.Subtract(maxAge);
         var snapshotsToDelete = snapshots.Where(r => r.Date.IsBefore(oldestValidSnapshot)).OrderBy(s => s.Date).ToList();
+
+        var newestSuccessfulSnapshot = snapshots.Where(s => s.State is "SUCCESS").MaxBy(s => s.Date);
+        if (newestSuccessfulSnapshot is not null && snapshotsToDelete.Remove(newestSuccessfulSnapshot))
+            _logger.LogWarning("Keeping snapshot {SnapshotName} in {Repo} although it is too old, because no newer snapshot succeeded", newestSuccessfulSnapshot.Name, repo);
+
         if (snapshotsToDelete.Count == 0)
             return true;
 
         // log that we are seeing snapshots that should have been deleted already
-        var oldSnapshots = snapshots.Where(s => s.Date < oldestValidSnapshot.AddDays(-1)).Select(s => s.Name).ToList();
+        var oldSnapshots = snapshotsToDelete.Where(s => s.Date < oldestValidSnapshot.AddDays(-1)).Select(s => s.Name).ToList();
         if (oldSnapshots.Count > 0)
             _logger.LogError("Found old snapshots that should have been deleted: {SnapShots}", String.Join(", ", oldSnapshots));
 
@@ -222,6 +231,7 @@ public class CleanupSnapshotJob : IJob
     private record SnapshotDate
     {
         public required string Name { get; init; }
+        public string? State { get; init; }
         public DateTime Date { get; init; }
     }
 }
