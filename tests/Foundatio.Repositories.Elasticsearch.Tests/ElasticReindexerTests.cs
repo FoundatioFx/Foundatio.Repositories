@@ -615,7 +615,32 @@ public sealed class ElasticReindexerTests
         Assert.Contains("DELETE /old", elasticsearch.Requests);
     }
 
+    // Results of a reindex task on an overloaded cluster. A bulk or search request that is rejected as a whole is reported as an error.
+    private const string RejectedBulk = """ "error": { "type": "es_rejected_execution_exception", "reason": "rejected execution of coordinating operation" } """;
+    private const string RejectedByCircuitBreaker = """ "error": { "type": "circuit_breaking_exception", "reason": "[request] Data too large, data for [reindex_bulk_batch]" } """;
+    private const string RejectedSearch = """ "error": { "type": "search_phase_execution_exception", "reason": "all shards failed", "caused_by": { "type": "es_rejected_execution_exception", "reason": "rejected execution" } } """;
+    private const string RejectedShard = """ "error": { "type": "search_phase_execution_exception", "reason": "Partial shards failure", "failed_shards": [{ "shard": 0, "index": "old", "reason": { "type": "es_rejected_execution_exception", "reason": "rejected execution" } }] } """;
     private const string RejectedDocuments = """ "response": { "total": 10, "updated": 8, "failures": [{ "index": "new", "id": "1", "status": 429, "cause": { "type": "es_rejected_execution_exception", "reason": "rejected execution of primary operation" } }, { "index": "new", "status": 503, "cause": { "type": "unavailable_shards_exception", "reason": "primary shard is not active" } }] } """;
+
+    [Theory]
+    [InlineData(RejectedBulk, true)]
+    [InlineData(RejectedByCircuitBreaker, true)]
+    [InlineData(RejectedSearch, true)]
+    [InlineData(RejectedShard, true)]
+    [InlineData(RejectedDocuments, true)]
+    [InlineData(""" "error": { "type": "script_exception", "reason": "compile error" } """, false)]
+    [InlineData(""" "response": { "total": 10, "failures": [{ "index": "new", "id": "1", "status": 400 }] } """, false)]
+    public async Task ReindexAsync_WhenElasticsearchIsOverloaded_SaysHowToReduceTheLoad(string result, bool isOverloaded)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(result) };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Equal(isOverloaded, ex.Reason.Contains($"lower {nameof(ReindexWorkItem.ReindexBatchSize)}"));
+    }
 
     [Theory]
     [InlineData("HEAD /new-error")]
