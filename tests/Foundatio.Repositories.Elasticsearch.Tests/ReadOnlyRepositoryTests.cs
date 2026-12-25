@@ -6,6 +6,7 @@ using Elastic.Clients.Elasticsearch;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Parsers;
 using Foundatio.Repositories.Elasticsearch.Extensions;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
@@ -327,6 +328,25 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(employee.CompanyName, full.Document.CompanyName);
     }
 
+    [Fact]
+    public async Task AddDocumentsToCacheAsync_WithProjectedOptions_DoesNotCachePartialDocumentById()
+    {
+        // Arrange
+        var identity = await _identityRepository.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+        var repository = new CachingIdentityRepository(_configuration);
+
+        // Act
+        await repository.CacheAsync(identity, new CommandOptions<Identity>().Cache().IncludeMask("id"));
+
+        // Assert
+        Assert.Equal(0, _cache.Count);
+    }
+
+    private sealed class CachingIdentityRepository(MyAppElasticConfiguration configuration) : IdentityRepository(configuration)
+    {
+        public Task CacheAsync(Identity document, ICommandOptions options) => AddDocumentsToCacheAsync(document, options, false);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -342,10 +362,13 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         // Act
         var results = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id, other.Id), o => o.Cache("custom"));
         var current = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache());
+        var cached = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id, other.Id), o => o.CacheKey("custom").ReadCache());
 
-        // Assert
+        // Assert: the custom key still holds the outdated document next to the new one.
         Assert.Equal(2, results.Count);
         Assert.Equal(employee, current);
+        Assert.Equal(results.OrderBy(e => e.Id), cached.OrderBy(e => e.Id));
+        Assert.DoesNotContain(employee, cached);
     }
 
     [Fact]
@@ -380,6 +403,51 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Null(cached.CompanyId);
         Assert.Equal(log.CompanyId, single?.CompanyId);
         Assert.Equal(log.CompanyId, Assert.Single(multiple).CompanyId);
+    }
+
+    [Theory]
+    [InlineData("Include", true)]
+    [InlineData("IncludeMask", true)]
+    [InlineData("Exclude", false)]
+    [InlineData("ExcludeMask", false)]
+    public async Task GetByIdAsync_WithProjectionAndDefaultExcludes_UsesCacheOnlyWhenTheyStayExcluded(string projection, bool usesCache)
+    {
+        // Arrange
+        var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        await repository.GetByIdAsync(log.Id, o => o.Cache());
+        _cache.ResetStats();
+
+        // Act: an explicit exclude replaces the default ones.
+        var partial = await repository.GetByIdAsync(log.Id, o => projection switch
+        {
+            "Include" => o.Cache().Include(e => e.Message),
+            "IncludeMask" => o.Cache().IncludeMask("message"),
+            "Exclude" => o.Cache().Exclude(e => e.Message),
+            _ => o.Cache().ExcludeMask("message")
+        });
+
+        // Assert
+        Assert.NotNull(partial);
+        Assert.Equal(usesCache ? null : log.CompanyId, partial.CompanyId);
+        Assert.Equal(usesCache ? 1 : 0, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithIncludedDefaultExcludeAndCacheKey_IsAnsweredFromThatKey()
+    {
+        // Arrange
+        var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        await repository.GetByIdAsync(log.Id, o => o.Cache("company").Include(e => e.CompanyId));
+        _cache.ResetStats();
+
+        // Act
+        var cached = await repository.GetByIdAsync(log.Id, o => o.Cache("company").Include(e => e.CompanyId));
+
+        // Assert
+        Assert.Equal(log.CompanyId, cached?.CompanyId);
+        Assert.Equal(1, _cache.Hits);
     }
 
     [Fact]
@@ -464,23 +532,44 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(employee.CompanyName, full.CompanyName);
     }
 
+    [Fact]
+    public async Task FindOneAsync_WithQueryProjectionAndDefaultCacheKey_IsAnsweredByCompleteDocument()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        await _employeeRepository.FindOneAsync(q => q.Id(employee.Id), o => o.DefaultCacheKey("default").Cache());
+        _cache.ResetStats();
+
+        // Act
+        var hit = await _employeeRepository.FindOneAsync(q => q.Id(employee.Id).Include(e => e.Name), o => o.DefaultCacheKey("default").Cache());
+
+        // Assert
+        Assert.Equal(employee, hit.Document);
+        Assert.Equal(1, _cache.Hits);
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task FindAsync_WithProjectionAndDefaultCacheKey_DoesNotCachePartialDocumentsUnderThatKey(bool projectWithOptions)
+    [InlineData("query")]
+    [InlineData("options")]
+    [InlineData("only-ids")]
+    public async Task FindAsync_WithProjectionAndDefaultCacheKey_DoesNotCachePartialDocumentsUnderThatKey(string projection)
     {
         // Arrange
         var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
 
         // Act
-        var partial = await _employeeRepository.FindAsync(q => projectWithOptions ? q.Id(employee.Id) : q.Id(employee.Id).Include(e => e.Name),
-            o => projectWithOptions ? o.DefaultCacheKey("default").Cache().Include(e => e.Name) : o.DefaultCacheKey("default").Cache());
+        var partial = await _employeeRepository.FindAsync(q => projection switch
+        {
+            "query" => q.Id(employee.Id).Include(e => e.Name),
+            "only-ids" => q.Id(employee.Id).OnlyIds(),
+            _ => q.Id(employee.Id)
+        }, o => projection is "options" ? o.DefaultCacheKey("default").Cache().Include(e => e.Name) : o.DefaultCacheKey("default").Cache());
         var full = await _employeeRepository.FindAsync(q => q.Id(employee.Id), o => o.DefaultCacheKey("default").Cache());
         _cache.ResetStats();
         var cached = await _employeeRepository.FindAsync(q => q.Id(employee.Id), o => o.DefaultCacheKey("default").Cache());
 
         // Assert
-        Assert.Null(Assert.Single(partial.Documents).CompanyName);
+        Assert.Null(Assert.Single(partial.Hits).Document?.CompanyName);
         Assert.Equal(employee.CompanyName, Assert.Single(full.Documents).CompanyName);
         Assert.Equal(employee.CompanyName, Assert.Single(cached.Documents).CompanyName);
         Assert.Equal(1, _cache.Hits);
@@ -715,27 +804,49 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
 
         // Act
         var results = await _dailyRepository.GetByIdsAsync(ids, o => readOnlyCache ? o.ReadCache() : o.Cache());
+        _cache.ResetStats();
+        var cached = await _dailyRepository.GetByIdAsync(log.Id, o => o.ReadCache());
 
-        // Assert
+        // Assert: the search for the missing document found nothing, so the other one is cached by ID.
         Assert.Equal(log, Assert.Single(results));
+        Assert.Equal(log, cached);
+        Assert.Equal(readOnlyCache ? 0 : 1, _cache.Hits);
     }
 
     [Fact]
-    public async Task GetByIdsAsync_WhenFoundByEventuallyConsistentSearch_DoesNotCacheStaleDocumentById()
+    public async Task GetByIdsAsync_WhenCachedDocumentIsInvalidatedDuringRead_DoesNotCacheItAgain()
     {
-        // Arrange: the ID maps to today's index but the document lives in yesterday's, so only a search can find it.
-        var log = await _dailyRepository.AddAsync(LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(),
-            message: "before", date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
-        log.Message = "after";
-        await _dailyRepository.SaveAsync(log);
+        // Arrange
+        var repository = new DailyLogEventRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency().Cache());
+        repository.BeforeQuery.AddHandler((_, _) => repository.InvalidateCacheAsync(log.Id));
 
-        // Act
-        await _dailyRepository.GetByIdsAsync(new Ids(log.Id), o => o.Cache("search"));
-        await _client.Indices.RefreshAsync(_configuration.DailyLogEvents.Name, TestCancellationToken);
-        var results = await _dailyRepository.GetByIdsAsync(new Ids(log.Id), o => o.Cache());
+        // Act: the search for the missing document runs after the other one was read from the cache.
+        await repository.GetByIdsAsync(new Ids(log.Id, ObjectId.GenerateNewId().ToString()), o => o.Cache());
+        _cache.ResetStats();
+        await repository.GetByIdAsync(log.Id, o => o.ReadCache());
 
         // Assert
-        Assert.Equal("after", Assert.Single(results).Message);
+        Assert.Equal(0, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WhenFoundByEventuallyConsistentSearch_DoesNotCacheDocumentsById()
+    {
+        // Arrange: the ID maps to today's index but the document lives in yesterday's, so only a search can find it.
+        var searched = await _dailyRepository.AddAsync(LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(),
+            date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
+        var read = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var ids = new Ids(searched.Id, read.Id);
+
+        // Act
+        var results = await _dailyRepository.GetByIdsAsync(ids, o => o.Cache("search"));
+        _cache.ResetStats();
+        await _dailyRepository.GetByIdsAsync(ids, o => o.ReadCache());
+
+        // Assert
+        Assert.Equal(2, results.Count);
+        Assert.Equal(0, _cache.Hits);
     }
 
     [Fact]

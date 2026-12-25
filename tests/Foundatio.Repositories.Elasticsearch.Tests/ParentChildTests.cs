@@ -225,6 +225,15 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal(["parent-1", "parent-2"], unrouted.Select(c => c.ParentId).Order());
         Assert.Equal("parent-2", Assert.Single(routed).ParentId);
+
+        // Act
+        await repository.GetByIdsAsync(new Ids("child"), o => o.Cache().ImmediateConsistency());
+        _cache.ResetStats();
+        var cached = await repository.GetByIdsAsync(new Ids("child"), o => o.ReadCache());
+
+        // Assert
+        Assert.Equal(["parent-1", "parent-2"], cached.Select(c => c.ParentId).Order());
+        Assert.Equal(1, _cache.Hits);
     }
 
     [Fact]
@@ -279,6 +288,20 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
 
         // Act
         var results = await repository.GetByIdsAsync(ids);
+
+        // Assert
+        Assert.Equal(child.Id, Assert.Single(results).Id);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithChildRequestedWithAndWithoutRouting_ReturnsItOnce()
+    {
+        // Arrange: the index has one shard, so Elasticsearch finds the child for both IDs.
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _childRepository.GetByIdsAsync(new Ids(new Id(child.Id), new Id(child.Id, parent.Id)));
 
         // Assert
         Assert.Equal(child.Id, Assert.Single(results).Id);

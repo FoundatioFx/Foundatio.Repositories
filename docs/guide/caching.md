@@ -113,11 +113,12 @@ var employee = await repository.GetByIdAsync(id,
 
 Entries stored by document ID answer later unfiltered reads and supply the originals that `SaveAsync` and `RemoveAsync` load, so only complete, current documents are stored there:
 
-- **Projected reads** (`Include`, `Exclude`, `IncludeMask`, `ExcludeMask`) are never cached by ID. `GetByIdAsync`, `GetByIdsAsync`, `FindOneAsync` and `FindAsync` only cache them under an explicit cache key, not under the repository's `DefaultCacheKey`. They don't call `AddDocumentsToCacheAsync`, so an override can't store a partial document under its own keys.
-- **Projected ID reads can be answered by a complete cached document**. The exception is a repository that uses `AddDefaultExclude` or has custom fields, which excludes `Idx`: cached documents don't have the excluded fields, so these reads go to Elasticsearch unless they have an explicit cache key.
-- **Search results** can lag behind writes, so `FindOneAsync` and ID reads that have to search only cache by ID with `ImmediateConsistency()`. ID reads search for a child document without routing, and `GetByIdsAsync` also searches for a time-series document that isn't in the index its ID maps to. If that search finds a document, none of the documents from that call are cached by ID.
+- **Projected reads** (`Include`, `Exclude`, `IncludeMask`, `ExcludeMask`, `OnlyIds`) are never cached by ID. `GetByIdAsync`, `GetByIdsAsync`, `FindOneAsync` and `FindAsync` only cache them under an explicit cache key, not under the repository's `DefaultCacheKey`. They don't call `AddDocumentsToCacheAsync`, so an override can't store a partial document under its own keys. A projection that `ConfigureOptions` adds to every call turns off caching by ID, so use `AddDefaultExclude` instead.
+- **Projected ID reads can be answered by a complete cached document**. Cached documents may not have the fields that the repository excludes by default (`AddDefaultExclude`, or `Idx` with custom fields). A read that includes one of those fields, or sets its own excludes, which replace the default ones, goes to Elasticsearch unless it has an explicit cache key.
+- **Search results** can lag behind writes, so `FindOneAsync` and ID reads that have to search only cache by ID with `ImmediateConsistency()`. ID reads search for a child document without routing, so pass its routing to read and cache it in real time. `GetByIdsAsync` also searches for a time-series document that isn't in the index its ID maps to. If an eventually consistent search finds a document, none of the documents from that call are cached by ID.
 - **Documents read from a custom cache key** can be outdated because writes don't invalidate it. When `GetByIdsAsync` finds only some IDs under its key, the combined result is stored under that key only.
 - **Routed IDs** only match a cached document with the same routing, and `GetByIdsAsync` doesn't search for them in other routes. An ID without routing matches any document with that ID. Elasticsearch uses routing only to pick the shard, so a routed read can still return a document from another route if both routes share a shard. If that matters, compare the parent ID of the returned document.
+- **Cached reads don't apply search filters**, so a cached child is returned until its entry expires after its parent is soft-deleted.
 
 ### Cache Options
 
@@ -141,7 +142,7 @@ o.CacheExpiresAt(DateTime.UtcNow.AddHours(1))
 // Read from cache only (don't write)
 o.ReadCache()
 
-// Refresh the cache: skip reading, but still write
+// Write to cache but don't read from it
 o.Cache().ReadCache(false)
 
 // Disable caching for this operation

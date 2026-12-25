@@ -175,20 +175,14 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         await OnBeforeGetAsync(new Ids(idList), options, typeof(T)).AnyContext();
 
         var hits = new List<FindHit<T>>();
+        var itemsToFind = idList.ToHashSet();
         if (IsCacheEnabled && options.ShouldReadCache() && CanAnswerFromCache(options))
-            hits.AddRange(await GetCachedFindHit(idList, options.GetCacheKey()).AnyContext());
+        {
+            foreach (var cachedHit in await GetCachedFindHit(idList, options.GetCacheKey()).AnyContext())
+                AddFoundHit(cachedHit, hits, itemsToFind);
+        }
         int cachedCount = hits.Count;
 
-        // An ID without routing accepts a hit from any route.
-        var cachedIds = new HashSet<Id>(hits.Count);
-        foreach (var hit in hits)
-        {
-            cachedIds.Add(new Id(hit.Id!));
-            if (hit.Routing is not null)
-                cachedIds.Add(new Id(hit.Id!, hit.Routing));
-        }
-
-        var itemsToFind = idList.Where(id => !cachedIds.Contains(id)).ToHashSet();
         if (itemsToFind.Count == 0)
             return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
 
@@ -215,12 +209,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             if (!multiGetResults.IsValidResponse)
                 throw new DocumentException(multiGetResults.GetErrorMessage("Error getting documents"), multiGetResults.OriginalException());
 
-            foreach (var findHit in multiGetResults.ToFindHits(_logger))
-            {
-                hits.Add(findHit);
-                itemsToFind.Remove(new Id(findHit.Id!));
-                itemsToFind.Remove(new Id(findHit.Id!, findHit.Routing));
-            }
+            // An ID with and without its routing can both find the same document.
+            foreach (var findHit in multiGetResults.ToFindHits(_logger).DistinctBy(h => (h.Id, h.Routing)))
+                AddFoundHit(findHit, hits, itemsToFind);
         }
 
         // fallback to doing a find
@@ -240,11 +231,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 {
                     // The search ignores routing, so it can also find documents from other routes.
                     foreach (var hit in response.Hits.Where(h => h.Document != null && MatchesRequestedId(h, requestedIds)))
-                    {
-                        hits.Add(hit);
-                        itemsToFind.Remove(new Id(hit.Id!));
-                        itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
-                    }
+                        AddFoundHit(hit, hits, itemsToFind);
                 }
             } while (await response.NextPageAsync().AnyContext());
 
@@ -267,6 +254,15 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
+    }
+
+    private static void AddFoundHit(FindHit<T> hit, List<FindHit<T>> hits, HashSet<Id> itemsToFind)
+    {
+        hits.Add(hit);
+
+        // A document with routing can also be requested by its ID alone.
+        itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
+        itemsToFind.Remove(new Id(hit.Id!));
     }
 
     public Task<FindResults<T>> GetAllAsync(CommandOptionsDescriptor<T>? options)
@@ -1207,7 +1203,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             }
 
             // Note: the distinct by is an extra safety check just in case we ever get into a weird state.
-            var distinctResults = result.DistinctBy(v => v.Id).ToList();
+            var distinctResults = result.DistinctBy(v => (v.Id, v.Routing)).ToList();
 
             if (_logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Trace))
                 _logger.LogTrace("Cache {HitOrMiss}: type={EntityType} key={CacheKey}", (distinctResults.Count > 0 ? "hit" : "miss"), EntityTypeName, cacheKey ?? String.Join(", ", idList));
@@ -1255,16 +1251,27 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return AddDocumentsToCacheAsync(findHits, options, isDirtyRead);
         }
 
-        bool canUseKey = isPartial ? HasExplicitCacheKey(options) : options.HasCacheKey();
+        // here a complete result includes hits from the cache key, so there is one
+        bool canUseKey = !isPartial || HasExplicitCacheKey(options);
         return canUseKey ? Cache.SetAsync(options.GetCacheKey()!, findHits, options.GetExpiresIn()) : Task.CompletedTask;
     }
 
     /// <summary>
-    /// Cached documents don't have the repository's default excludes, but a projected read can ask for those fields.
+    /// Cached documents may not have the repository's default excludes, so they can't answer a projected read that returns those fields.
     /// </summary>
     private bool CanAnswerFromCache(ICommandOptions options, IRepositoryQuery? query = null)
     {
-        return _defaultExcludes.Count is 0 || !(HasProjection(options) || HasProjection(query)) || HasExplicitCacheKey(options);
+        if (_defaultExcludes.Count is 0 || HasExplicitCacheKey(options))
+            return true;
+
+        if (HasProjection(query))
+            return false;
+
+        if (!HasProjection(options))
+            return true;
+
+        var (_, excludes) = GetResolvedIncludesAndExcludes(options);
+        return ElasticIndex.MappingResolver.GetResolvedFields(_defaultExcludes.Select(e => e.Value).ToArray()).All(excludes.Contains);
     }
 
     /// <summary>
@@ -1285,7 +1292,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     {
         // running a search adds the default excludes to its query, and reads by ID leave out the same fields
         return query is not null && (query.GetIncludes().Count > 0 || query.GetExcludes().Any(field => !IsDefaultExclude(field))
-            || !String.IsNullOrEmpty(query.GetIncludeMask()) || !String.IsNullOrEmpty(query.GetExcludeMask()));
+            || !String.IsNullOrEmpty(query.GetIncludeMask()) || !String.IsNullOrEmpty(query.GetExcludeMask()) || query.ShouldOnlyHaveIds());
     }
 
     private bool IsDefaultExclude(Field field)
