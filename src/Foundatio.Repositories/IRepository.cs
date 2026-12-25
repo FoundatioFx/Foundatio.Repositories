@@ -86,6 +86,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </returns>
     /// <exception cref="Exceptions.DocumentNotFoundException">Thrown when the document does not exist.</exception>
     /// <exception cref="Exceptions.VersionConflictDocumentException">Thrown when the document version conflicts (HTTP 409).</exception>
+    /// <exception cref="Exceptions.DocumentValidationException">Thrown when an <see cref="ActionPatch{T}"/> produces an invalid document.</exception>
     /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails.</exception>
     /// <remarks>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> uses document-based cache invalidation
@@ -119,6 +120,8 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and bulk <see cref="JsonPatch"/> use
     /// document-based cache invalidation. <see cref="ScriptPatch"/> and <see cref="PartialPatch"/> use
     /// ID-based invalidation only (the modified document is not available client-side).</para>
+    /// <para><b>Partial failure:</b> Documents written before an exception stay written, and are still removed from
+    /// the cache and announced.</para>
     /// </remarks>
     Task<long> PatchAsync(Ids ids, IPatchOperation operation, CommandOptionsDescriptor<T>? options);
 

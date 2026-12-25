@@ -197,6 +197,8 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
 `ActionPatch` fetches the document, applies the lambda, and saves it. For true partial updates without fetching, use `PartialPatch` or `ScriptPatch`.
 :::
 
+`ActionPatch` is the only patch type that runs the repository's `ValidateAndThrowAsync`. See [ActionPatch Validation](/guide/validation#actionpatch-validation).
+
 ## Return Values
 
 All `PatchAsync` overloads return status information:
@@ -356,6 +358,9 @@ await repository.PatchAsync(id, patch, o => o.SkipVersionCheck());
 
 // Change the conflict retry budget (default 10)
 await repository.PatchAsync(id, patch, o => o.Retry(3));
+
+// Skip document validation (only ActionPatch validates)
+await repository.PatchAsync(id, patch, o => o.SkipValidation());
 
 // Disable notifications
 await repository.PatchAsync(id, patch, o => o.Notifications(false));
@@ -561,7 +566,7 @@ All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConf
 | `PartialPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict` (with a default pipeline: get, merge, index) |
 | `ScriptPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict`; thrown only after the server-side retries run out |
 | `JsonPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies patch, then indexes |
-| `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, then indexes |
+| `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, validates, then indexes. Also throws whatever `ValidateAndThrowAsync` throws |
 
 ::: tip
 `ScriptPatch` and `PartialPatch` execute on the Elasticsearch node via the Update API. On a conflict, Elasticsearch re-applies them to the latest document up to `o.Retry(n)` times (default 10) without a round trip. `JsonPatch` and `ActionPatch` perform a client-side fetch-mutate-index cycle. On a conflict the whole cycle runs again with a fresh fetch (see [Automatic Retry Behavior](#automatic-retry-behavior)).
@@ -588,7 +593,7 @@ See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full
 
 - `o.Retry(n)` means n retries after the first attempt. The Update API paths retry conflicts on the server. `PatchAsync(ids)` and a `ScriptPatch` with a default pipeline retry them from the client. The default for these is 10.
 - One ID with a JsonPatch, ActionPatch or pipeline PartialPatch goes through the repository's resilience policy. When `Retry` isn't set, the policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second.
-- The resilience policy retries version conflicts and transient errors. It doesn't retry `DocumentNotFoundException`.
+- The resilience policy retries version conflicts and transient errors. It doesn't retry `DocumentNotFoundException` or a validation failure.
 - Patches that Elasticsearch rejects because of load (429 or 503) are retried the same way.
 - After a timeout or a lost response, only the resilience policy tries again. The first attempt may have been applied, so a patch like `e => e.Count++` can then run twice.
 

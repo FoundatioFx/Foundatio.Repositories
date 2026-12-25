@@ -7,10 +7,12 @@ using System.Threading.Tasks;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.AsyncEx;
 using Foundatio.Caching;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
+using Foundatio.Resilience;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
@@ -2577,6 +2579,224 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAsync_ActionPatchProducesInvalidDocument_ThrowsWithoutWritingOrRetrying()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Alice"));
+
+        // A policy the application supplies replaces the repository's own, so it knows nothing about validation.
+        var policyProvider = new ResiliencePolicyProvider().WithPolicy<ValidatingEmployeeRepository>(p => p.WithMaxAttempts(3).WithDelay(TimeSpan.Zero));
+        using var cache = new InMemoryCacheClient(new InMemoryCacheClientOptions { ResiliencePolicyProvider = policyProvider, LoggerFactory = Log });
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, cache, _messageBus, Log);
+
+        int validations = 0;
+        var repository = new ValidatingEmployeeRepository(configuration, e =>
+        {
+            validations++;
+            throw new DocumentValidationException($"{e.Name} is not valid");
+        });
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentValidationException>(() =>
+            repository.PatchAsync(employee.Id, new ActionPatch<Employee>(e => e.Name = "Invalid")));
+
+        // Assert
+        Assert.Equal("Invalid is not valid", exception.Message);
+        Assert.Equal(1, validations);
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.Equal("Alice", stored?.Name);
+    }
+
+    [Fact]
+    public async Task PatchAsync_ActionPatchWithVersionConflict_ValidatesEachWriteAttempt()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Alice", companyName: "Original"));
+        var validatedCompanies = new List<string?>();
+        var repository = new ValidatingEmployeeRepository(_configuration, async e =>
+        {
+            validatedCompanies.Add(e.CompanyName);
+            if (validatedCompanies.Count is 1)
+                await _employeeRepository.PatchAsync(e.Id, new PartialPatch(new { companyName = "Concurrent" }));
+        });
+
+        // Act
+        bool modified = await repository.PatchAsync(employee.Id, new ActionPatch<Employee>(e => e.Name = "Patched"));
+
+        // Assert
+        Assert.True(modified);
+        Assert.Equal(["Original", "Concurrent"], validatedCompanies);
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.Equal("Patched", stored?.Name);
+        Assert.Equal("Concurrent", stored?.CompanyName);
+    }
+
+    [Fact]
+    public async Task PatchAsync_ActionPatchNoopOrSkipValidation_DoesNotValidate()
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var ids = new Ids(employees.Select(e => e.Id));
+        var repository = new ValidatingEmployeeRepository(_configuration, _ => throw new DocumentValidationException("Validation should not run"));
+        var noop = new ActionPatch<Employee>(_ => false);
+        var rename = new ActionPatch<Employee>(e => e.Name = "Renamed");
+
+        // Act & Assert
+        Assert.False(await repository.PatchAsync(ids[0], noop));
+        Assert.Equal(0, await repository.PatchAsync(ids, noop));
+        Assert.True(await repository.PatchAsync(ids[0], rename, o => o.SkipValidation().ImmediateConsistency()));
+        Assert.Equal(2, await repository.PatchAsync(ids, rename, o => o.SkipValidation()));
+    }
+
+    [Fact]
+    public async Task PatchAsync_MultipleIdsWithOneInvalidActionPatchResult_WritesNothingFromBatch()
+    {
+        // Arrange
+        var employees = new List<Employee>
+        {
+            EmployeeGenerator.Generate(name: "Alice"),
+            EmployeeGenerator.Generate(name: "Bob"),
+            EmployeeGenerator.Generate(name: "Unmodified")
+        };
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var ids = new Ids(employees.Select(e => e.Id));
+
+        var validated = new List<string?>();
+        var repository = new ValidatingEmployeeRepository(_configuration, e =>
+        {
+            validated.Add(e.Name);
+            return validated.Count is 2 ? throw new DocumentValidationException($"{e.Name} is not valid") : Task.CompletedTask;
+        });
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => repository.PatchAsync(ids, new ActionPatch<Employee>(e =>
+        {
+            if (e.Name is "Unmodified")
+                return false;
+
+            e.Name += " patched";
+            return true;
+        })));
+
+        // Assert
+        Assert.Equal(["Alice patched", "Bob patched"], validated.Order());
+        Assert.Equal(0, repository.QueryCacheInvalidationCount);
+        var stored = await _employeeRepository.GetByIdsAsync(ids, o => o.Cache(false));
+        Assert.Equal(["Alice", "Bob", "Unmodified"], stored.Select(e => e.Name).Order());
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ActionPatchInvalidAfterVersionConflict_InvalidatesAndNotifiesWrittenDocuments()
+    {
+        // Arrange
+        var alice = EmployeeGenerator.Generate(name: "Alice", companyName: "Original");
+        var bob = EmployeeGenerator.Generate(name: "Bob", companyName: "Original");
+        await _employeeRepository.AddAsync(new List<Employee> { alice, bob }, o => o.Cache().ImmediateConsistency());
+        _messageBus.ResetMessagesSent();
+
+        int bobValidations = 0;
+        var repository = new ValidatingEmployeeRepository(_configuration, async e =>
+        {
+            if (e.Name is not "Bob")
+                return;
+
+            if (++bobValidations is 2)
+                throw new DocumentValidationException("Bob became invalid");
+
+            // Conflict with the bulk request that is about to write Alice and Bob
+            await _employeeRepository.PatchAsync(bob.Id, new PartialPatch(new { companyName = "Concurrent" }), o => o.Notifications(false));
+        });
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() =>
+            repository.PatchAllAsync(q => q, new ActionPatch<Employee>(e => e.CompanyName = "Patched")));
+
+        // Assert
+        Assert.Equal(2, bobValidations);
+        Assert.Equal(1, _messageBus.MessagesSent);
+        Assert.Equal("Patched", (await _employeeRepository.GetByIdAsync(alice.Id, o => o.Cache()))?.CompanyName);
+        Assert.Equal("Concurrent", (await _employeeRepository.GetByIdAsync(bob.Id, o => o.Cache()))?.CompanyName);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_JsonPatchRetryFailsAfterVersionConflict_InvalidatesAndNotifiesWrittenDocuments()
+    {
+        // Arrange
+        var alice = EmployeeGenerator.Generate(name: "Alice", companyName: "Original");
+        var bob = EmployeeGenerator.Generate(name: "Bob", companyName: "Original");
+        var carol = EmployeeGenerator.Generate(name: "Carol", companyName: "Original");
+        await _employeeRepository.AddAsync(new List<Employee> { alice, bob, carol }, o => o.Cache().ImmediateConsistency());
+
+        // Hide the next two writes from search, so the bulk request conflicts on Bob and Carol
+        await _client.Indices.PutSettingsAsync(_configuration.Employees.Name, s => s.Settings(i => i.RefreshInterval(Elastic.Clients.Elasticsearch.Duration.MinusOne)), TestCancellationToken);
+        await _employeeRepository.PatchAsync(bob.Id, new PartialPatch(new { age = 50 }));
+        await _employeeRepository.RemoveAsync(carol.Id);
+        _messageBus.ResetMessagesSent();
+
+        var updatedIds = new List<string>();
+        var patch = new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "companyName", Value = "Patched" }));
+
+        // Act
+        await Assert.ThrowsAsync<DocumentNotFoundException>(() =>
+            _employeeRepository.PatchAllAsync(q => q.SortAscending(e => e.Name), patch, o => o.UpdateCallback(updatedIds.AddRange)));
+
+        // Assert
+        Assert.Equal([alice.Id, bob.Id], updatedIds);
+        Assert.Equal(2, _messageBus.MessagesSent);
+        Assert.Equal("Patched", (await _employeeRepository.GetByIdAsync(alice.Id, o => o.Cache()))?.CompanyName);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ActionPatchInvalidInLaterBatch_CompletesEarlierBatches()
+    {
+        // Arrange
+        await _employeeRepository.AddAsync(EmployeeGenerator.GenerateEmployees(3), o => o.ImmediateConsistency());
+        int validations = 0;
+        var repository = new ValidatingEmployeeRepository(_configuration, _ =>
+            ++validations is 2 ? throw new DocumentValidationException("Invalid") : Task.CompletedTask);
+        int documentsChanged = 0;
+        using var handler = repository.DocumentsChanged.AddSyncHandler((_, _) =>
+        {
+            documentsChanged++;
+            throw new InvalidOperationException("A failing subscriber must not hide the validation failure");
+        });
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() =>
+            repository.PatchAllAsync(q => q, new ActionPatch<Employee>(e => e.CompanyName = "Patched"), o => o.PageLimit(1)));
+
+        // Assert
+        Assert.Equal(1, repository.QueryCacheInvalidationCount);
+        Assert.Equal(1, documentsChanged);
+        var stored = await _employeeRepository.GetAllAsync(o => o.ImmediateConsistency());
+        Assert.Single(stored.Documents, e => e.CompanyName is "Patched");
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_ScriptFailsInLaterBatch_NotifiesEarlierBatches()
+    {
+        // Arrange: update by query runs the script on 1,000 documents at a time
+        var identities = IdentityGenerator.GenerateIdentities(1001);
+        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
+        _messageBus.ResetMessagesSent();
+        var patch = new ScriptPatch("""
+            if (ctx._id == params.id)
+                throw new IllegalArgumentException('Invalid');
+            ctx._source.name = 'Patched';
+            """)
+        {
+            Params = new Dictionary<string, object> { ["id"] = identities[^1].Id }
+        };
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => _identityRepositoryWithNoCaching.PatchAllAsync(q => q, patch));
+
+        // Assert
+        Assert.Equal(1, _messageBus.MessagesSent);
+    }
+
+    [Fact]
     public async Task PatchAllAsync_ScriptNoop_ReturnsOnlyModifiedCount()
     {
         // Arrange
@@ -3342,6 +3562,19 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         catch (OperationCanceledException ex)
         {
             Trace.WriteLine($"Writer cancellation expected during teardown: {ex.Message}");
+        }
+    }
+
+    private sealed class ValidatingEmployeeRepository(MyAppElasticConfiguration configuration, Func<Employee, Task> validate) : EmployeeRepository(configuration)
+    {
+        public int QueryCacheInvalidationCount { get; private set; }
+
+        protected override Task ValidateAndThrowAsync(Employee document) => validate(document);
+
+        protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query)
+        {
+            QueryCacheInvalidationCount++;
+            return base.InvalidateCacheByQueryAsync(query);
         }
     }
 }

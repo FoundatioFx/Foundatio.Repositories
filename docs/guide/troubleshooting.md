@@ -510,7 +510,7 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 | `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists, and no document in the call failed for another reason | No — remove the existing document or use `SaveAsync` |
 | `VersionConflictDocumentException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
 | `DocumentNotFoundException` | `PatchAsync` when a target document doesn't exist (HTTP 404). With several IDs, the others are patched first | No — verify the document ID |
-| `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
+| `DocumentValidationException` | `AddAsync`, `SaveAsync` or an `ActionPatch` when document validation fails | No — fix the document data |
 | `DocumentVersioningNotSupportedException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` on an index with sequence numbers disabled | No — see [Indexes Without Sequence Numbers](/guide/versioning#indexes-without-sequence-numbers-elasticsearch-9-4) |
 | `DocumentException` | Other Elasticsearch errors not covered above | Depends on the underlying cause |
 
@@ -521,6 +521,8 @@ When `AddAsync`, `SaveAsync` or `RemoveAsync` is called with multiple documents,
 1. **Removes conflicting and failed documents from the cache** — the stored document may differ from the cached one, because someone else wrote it or because a write that timed out was applied anyway. Documents rejected because of load were never written, so their entries stay.
 2. **Processes all successes** — fires events, populates cache, sends notifications.
 3. **Throws a typed exception** — `DuplicateDocumentException` for an add where every failure is a duplicate, `VersionConflictDocumentException` for a save or remove with a conflict, otherwise usually `DocumentException`. The message counts the failures of each kind.
+
+`PatchAllAsync` and `PatchAsync(Ids, ...)` with an `ActionPatch` or `JsonPatch` also process successes first. If one throws part way, the documents it already wrote, including earlier batches, still get their cache invalidation, notifications and `DocumentsChanged` event.
 
 ```csharp
 try
