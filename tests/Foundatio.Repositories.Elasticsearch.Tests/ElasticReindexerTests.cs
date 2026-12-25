@@ -278,19 +278,23 @@ public sealed class ElasticReindexerTests
     }
 
     [Theory]
-    [InlineData("new")]
-    [InlineData("old")]
-    [InlineData("other")]
-    public async Task ReindexAsync_WhenTheAliasResponseIsLost_OnlyContinuesIfTheNewIndexHasTheAlias(string aliasedIndex)
+    [InlineData("new", 502, "{}")]
+    [InlineData("old", 502, "{}")]
+    [InlineData("other", 502, "{}")]
+    [InlineData("new", 200, "{ not readable")]
+    [InlineData("old", 200, "{ not readable")]
+    [InlineData("other", 200, "{ not readable")]
+    public async Task ReindexAsync_WhenTheAliasResponseIsLost_OnlyContinuesIfTheNewIndexHasTheAlias(string aliasedIndex, int statusCode, string body)
     {
         // Arrange
         var elasticsearch = new StubElasticsearch();
-        elasticsearch["POST /_aliases"] = (502, "{}");
+        elasticsearch["POST /_aliases"] = (statusCode, body);
         elasticsearch.OnRequest = request =>
         {
             if (request is not "POST /_aliases" || aliasedIndex is "old")
                 return;
 
+            elasticsearch[request] = (404, """{ "error": { "type": "aliases_not_found_exception", "reason": "aliases [alias] missing" }, "status": 404 }""");
             elasticsearch["GET /_alias/alias"] = (200, $$"""{ "{{aliasedIndex}}": { "aliases": { "alias": {} } } }""");
             elasticsearch[$"GET /{aliasedIndex}/_alias"] = (200, $$"""{ "{{aliasedIndex}}": { "aliases": { "alias": {} } } }""");
             elasticsearch["GET /old/_alias"] = (200, """{ "old": { "aliases": {} } }""");

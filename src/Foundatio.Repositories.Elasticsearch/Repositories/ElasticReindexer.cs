@@ -733,7 +733,17 @@ public class ElasticReindexer
             await _resiliencePolicy.ExecuteAsync(async ct =>
             {
                 failure = null;
-                var response = await _client.Transport.PostAsync<UpdateAliasesResponse>("/_aliases", PostData.String(request), ct).AnyContext();
+                UpdateAliasesResponse response;
+                try
+                {
+                    response = await _client.Transport.RequestAsync<UpdateAliasesResponse>(Elastic.Transport.HttpMethod.POST, "/_aliases", PostData.String(request), new RequestConfiguration { ForceNode = SelectNode() }, ct).AnyContext();
+                }
+                catch (Exception)
+                {
+                    mayHaveMoved = true;
+                    throw;
+                }
+
                 if (response.IsValidResponse)
                 {
                     _logger.LogRequest(response);
