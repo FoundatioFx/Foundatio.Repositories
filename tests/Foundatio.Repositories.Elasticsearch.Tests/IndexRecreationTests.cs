@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
+using Foundatio.Lock;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
@@ -443,6 +444,24 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhileIndexIsBeingReindexed_RefusesWithoutWaiting()
+    {
+        // Arrange
+        using var configuration = CreateConfiguration();
+        await configuration.Versioned.ConfigureAsync();
+        await ReportAsOldAsync(VersionedName);
+        await using var reindexLock = await configuration.LockProvider.AcquireAsync(ElasticReindexer.GetLockName(configuration.Versioned.Name), cancellationToken: TestCancellationToken);
+        _cluster.Requests.Clear();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+
+        // Assert
+        Assert.Contains("something else is reindexing or recreating them", exception.Message);
+        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+    }
+
+    [Fact]
     public async Task RecreateIndexesForMajorUpgradeAsync_WhenPrivilegesAreMissing_RefusesBeforeChangingAnything()
     {
         // Arrange
@@ -530,6 +549,9 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
                 return;
 
             _cluster.OnRequestAsync = null;
+
+            // Elasticsearch creates the copy again when it is deleted before the last document was written.
+            await SendAsync(HttpMethod.Get, $"{request["GET /".Length..]}?wait_for_completion=true");
             await SendAsync(HttpMethod.Delete, $"foundatio-upgrade-{PlainName}");
             await SendAsync(HttpMethod.Put, $"{PlainName}/_settings", """{"index.blocks.write":null}""");
             await Assert.ThrowsAsync<RepositoryException>(() => secondConfiguration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));

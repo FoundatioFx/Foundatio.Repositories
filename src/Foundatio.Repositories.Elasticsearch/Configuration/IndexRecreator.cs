@@ -201,8 +201,8 @@ internal sealed class IndexRecreator
     private async Task<ILock> LockSchemaAsync(Index index, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var schemaLock = await _configuration.LockProvider.AcquireAsync(ElasticReindexer.GetLockName(index.Name), TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(1)).AnyContext();
-        return schemaLock ?? throw new RepositoryException($"Cannot recreate the indexes of {index.Name} while it is being reindexed.");
+        var schemaLock = await _configuration.LockProvider.TryAcquireAsync(ElasticReindexer.GetLockName(index.Name), TimeSpan.FromMinutes(20), TimeSpan.Zero).AnyContext();
+        return schemaLock ?? throw new RepositoryException($"Cannot recreate the indexes of {index.Name}, because something else is reindexing or recreating them. If nothing is, the process that did was stopped, and its lock expires within 20 minutes.");
     }
 
     /// <summary>
