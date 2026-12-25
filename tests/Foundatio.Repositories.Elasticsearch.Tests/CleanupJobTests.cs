@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Snapshot;
 using Elastic.Transport;
 using Foundatio.Caching;
 using Foundatio.Jobs;
@@ -13,6 +16,7 @@ using Foundatio.Messaging;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Resilience;
 using Foundatio.Xunit;
+using Microsoft.Extensions.Logging;
 using Xunit;
 using HttpMethod = System.Net.Http.HttpMethod;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -118,7 +122,7 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         var result = await job.TryRunAsync(TestCancellationToken);
 
         // Assert
-        Assert.True(result.IsSuccess);
+        AssertFailed(result);
         AssertEveryDeleteFailureLogged(cleanupSnapshots ? "snapshot-" : "logstash-2020.01.0");
     }
 
@@ -136,15 +140,132 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         var result = await job.TryRunAsync(TestCancellationToken);
 
         // Assert
-        Assert.True(result.IsSuccess);
+        AssertFailed(result);
         AssertEveryDeleteFailureLogged("snapshot-");
     }
 
-    private IJob CreateJob(bool cleanupSnapshots, HttpMessageHandler handler, bool throwExceptions)
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 2)]
+    public async Task RunAsync_WhenListingFails_ReturnsFailed(bool cleanupSnapshots, int expectedListCount)
+    {
+        // Arrange
+        int listCount = 0;
+        var handler = new CleanupHandler(_ => Task.CompletedTask, _ =>
+        {
+            listCount++;
+            throw new HttpRequestException("Connection refused");
+        });
+        var job = CreateJob(cleanupSnapshots, handler, throwExceptions: false, "first", "second");
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        AssertFailed(result);
+        Assert.Equal(expectedListCount, listCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenSnapshotListingThrows_TriesTheOtherRepositories()
+    {
+        // Arrange
+        int listCount = 0;
+        var handler = new CleanupHandler(_ => Task.CompletedTask, _ => ++listCount is 1 ? throw new HttpRequestException("Connection refused") : Task.CompletedTask);
+        var job = CreateJob(cleanupSnapshots: true, handler, throwExceptions: true, "first", "second");
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        AssertFailed(result);
+        Assert.Contains("first", result.Message);
+        Assert.DoesNotContain("second", result.Message);
+        Assert.Equal(3, handler.DeleteCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenOneIndexDeleteFails_CompletesWithTheDeletedIndexes()
+    {
+        // Arrange
+        int deleteCount = 0;
+        var handler = new CleanupHandler(_ => ++deleteCount is 2 ? throw new HttpRequestException("Connection refused") : Task.CompletedTask);
+        var job = new RecordingCleanupIndexesJob(CreateClient(handler, throwExceptions: false), Log);
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        AssertFailed(result);
+        Assert.Contains("logstash-2020.01.02", result.Message);
+        Assert.Equal(["logstash-2020.01.01", "logstash-2020.01.03"], job.DeletedIndexes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_WhenIndexesAreAlreadyDeleted_ReturnsSuccessWithoutLoggingFailure(bool throwExceptions)
+    {
+        // Arrange
+        var handler = new CleanupHandler(_ => Task.CompletedTask) { IndexesAreMissing = true };
+        var job = new RecordingCleanupIndexesJob(CreateClient(handler, throwExceptions), Log);
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Equal(3, handler.DeleteCount);
+        Assert.Empty(job.DeletedIndexes!);
+        Assert.DoesNotContain(Log.LogEntries, IsDeleteFailure);
+    }
+
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    [InlineData(12, false)]
+    [InlineData(12, true)]
+    public async Task RunAsync_WhenOneSnapshotIsAlreadyDeleted_DeletesTheOthers(int snapshotCount, bool throwExceptions)
+    {
+        // Arrange
+        var handler = new SnapshotRepositoryHandler(snapshotCount, missingSnapshot: "snapshot-2");
+        var job = CreateJob(cleanupSnapshots: true, handler, throwExceptions, "data");
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Empty(handler.RemainingSnapshots);
+        Assert.DoesNotContain(Log.LogEntries, IsDeleteFailure);
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenSnapshotDeleteFailureStopsCleanup_ReturnsFailed()
+    {
+        // Arrange
+        var handler = new CleanupHandler(_ => throw new HttpRequestException("Connection refused"));
+        var job = new StoppingCleanupSnapshotJob(CreateClient(handler, throwExceptions: false), Log);
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        AssertFailed(result);
+        Assert.Equal(1, handler.DeleteCount);
+    }
+
+    private IJob CreateJob(bool cleanupSnapshots, HttpMessageHandler handler, bool throwExceptions, params string[] repositories)
     {
         var client = CreateClient(handler, throwExceptions);
         if (cleanupSnapshots)
-            return new CleanupSnapshotJob(client, Log);
+        {
+            var job = new CleanupSnapshotJob(client, Log);
+            foreach (string repository in repositories)
+                job.AddRepository(repository, TimeSpan.FromDays(1));
+
+            return job;
+        }
 
         var lockProvider = new CacheLockProvider(new InMemoryCacheClient(), new InMemoryMessageBus(), Log);
         return new CleanupIndexesJob(client, lockProvider, TimeProvider.System, Log);
@@ -156,6 +277,13 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         return new ElasticsearchClient(new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://localhost")), invoker).ThrowExceptions(throwExceptions));
     }
 
+    private static void AssertFailed(JobResult result)
+    {
+        Assert.False(result.IsSuccess);
+        Assert.False(result.IsCancelled);
+        Assert.NotEmpty(result.Message);
+    }
+
     private void AssertEveryDeleteFailureLogged(string namePrefix)
     {
         for (int i = 1; i <= 3; i++)
@@ -164,9 +292,72 @@ public sealed class CleanupJobTests : TestWithLoggingBase
 
     private static bool IsDeleteFailure(LogEntry entry) => entry.Message.StartsWith("Failed to delete", StringComparison.Ordinal);
 
+    private sealed class RecordingCleanupIndexesJob(ElasticsearchClient client, ILoggerFactory loggerFactory)
+        : CleanupIndexesJob(client, new CacheLockProvider(new InMemoryCacheClient(), new InMemoryMessageBus(), loggerFactory), TimeProvider.System, loggerFactory)
+    {
+        public IReadOnlyCollection<string>? DeletedIndexes { get; private set; }
+
+        public override Task OnCompleted(IReadOnlyCollection<string> deletedIndexes, TimeSpan duration)
+        {
+            DeletedIndexes = deletedIndexes;
+            return base.OnCompleted(deletedIndexes, duration);
+        }
+    }
+
+    private sealed class StoppingCleanupSnapshotJob(ElasticsearchClient client, ILoggerFactory loggerFactory) : CleanupSnapshotJob(client, loggerFactory)
+    {
+        public override async Task<bool> OnSnapshotDeleteFailure(string snapshotName, TimeSpan duration, DeleteSnapshotResponse? response, Exception? ex)
+        {
+            await base.OnSnapshotDeleteFailure(snapshotName, duration, response, ex);
+            return false;
+        }
+    }
+
+    /// <summary>Lists one snapshot that no longer exists. Like Elasticsearch, it deletes nothing if any name in a request is missing.</summary>
+    private sealed class SnapshotRepositoryHandler(int snapshotCount, string missingSnapshot) : HttpMessageHandler
+    {
+        private readonly string[] _snapshots = Enumerable.Range(1, snapshotCount).Select(i => $"snapshot-{i}").ToArray();
+        private HashSet<string>? _remainingSnapshots;
+
+        public HashSet<string> RemainingSnapshots => _remainingSnapshots ??= _snapshots.Where(s => s != missingSnapshot).ToHashSet();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var statusCode = HttpStatusCode.OK;
+            string content = """{"acknowledged":true}""";
+            if (request.Method == HttpMethod.Delete)
+            {
+                string[] names = Uri.UnescapeDataString(request.RequestUri!.Segments[^1]).Split(',');
+                if (names.All(RemainingSnapshots.Contains))
+                {
+                    RemainingSnapshots.ExceptWith(names);
+                }
+                else
+                {
+                    statusCode = HttpStatusCode.NotFound;
+                    content = """{"error":{"type":"snapshot_missing_exception","reason":"[data:snapshot-2] is missing"},"status":404}""";
+                }
+            }
+            else
+            {
+                var snapshots = _snapshots.Select(s => $$"""{"snapshot":"{{s}}","uuid":"{{s}}","state":"PARTIAL","indices":[],"data_streams":[],"end_time":"2020-01-01T00:00:00.000Z"}""");
+                content = $$"""{"snapshots":[{{String.Join(',', snapshots)}}],"total":{{snapshotCount}},"remaining":0}""";
+            }
+
+            var response = new HttpResponseMessage(statusCode)
+            {
+                RequestMessage = request,
+                Content = new StringContent(content, Encoding.UTF8, "application/json")
+            };
+            response.Headers.Add("X-Elastic-Product", "Elasticsearch");
+            return Task.FromResult(response);
+        }
+    }
+
     private sealed class CleanupHandler(Func<CancellationToken, Task> onDelete, Func<CancellationToken, Task>? onList = null) : HttpMessageHandler
     {
         public int DeleteCount { get; private set; }
+        public bool IndexesAreMissing { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -181,7 +372,11 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             }
 
             string content = request.RequestUri!.AbsolutePath.StartsWith("/_snapshot", StringComparison.Ordinal) ? Snapshots : Indexes;
-            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            bool isMissing = request.Method == HttpMethod.Delete && IndexesAreMissing;
+            if (isMissing)
+                content = """{"error":{"type":"index_not_found_exception","reason":"no such index"},"status":404}""";
+
+            var response = new HttpResponseMessage(isMissing ? HttpStatusCode.NotFound : HttpStatusCode.OK)
             {
                 RequestMessage = request,
                 Content = new StringContent(content, Encoding.UTF8, "application/json")

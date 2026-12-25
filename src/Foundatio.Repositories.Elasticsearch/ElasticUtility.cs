@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Foundatio.Repositories.Elasticsearch.Extensions;
@@ -156,13 +157,24 @@ public class ElasticUtility
                 return false;
 
             if (getTaskResponse.Completed)
-                return true;
+                return getTaskResponse.Error is null && !HasFailuresOrWasCanceled(getTaskResponse.Response);
 
             await Task.Delay(interval, _timeProvider).AnyContext();
         }
 
         _logger.LogWarning("Timed out waiting for task {TaskId} after {MaxWaitTime}", taskId, maxWait);
         return false;
+    }
+
+    private static bool HasFailuresOrWasCanceled(object? taskResponse)
+    {
+        // Deserialized as JsonElement or IDictionary<string, object> depending on serializer config.
+        var response = taskResponse as JsonElement? ?? JsonSerializer.SerializeToElement(taskResponse);
+        if (response.ValueKind is not JsonValueKind.Object)
+            return false;
+
+        return response.TryGetProperty("canceled", out _)
+            || response.TryGetProperty("failures", out var failures) && failures.ValueKind is JsonValueKind.Array && failures.GetArrayLength() > 0;
     }
 
     /// <summary>
@@ -219,8 +231,26 @@ public class ElasticUtility
             return false;
         }
 
-        // Wait for the snapshot to complete by polling until it's no longer IN_PROGRESS
-        return await WaitForSafeToSnapshotAsync(options.Repository, maxWaitTime: TimeSpan.FromHours(2)).AnyContext();
+        string? state = null;
+        var started = _timeProvider.GetUtcNow();
+        while (state is null or "IN_PROGRESS" && _timeProvider.GetUtcNow() - started < TimeSpan.FromHours(2))
+        {
+            var statusResponse = await _client.Snapshot.GetAsync(options.Repository, options.Name, d => d.RequestConfiguration(r => r.ThrowExceptions(false))).AnyContext();
+            _logger.LogRequest(statusResponse);
+            if (statusResponse.IsValidResponse)
+                state = statusResponse.Snapshots?.FirstOrDefault()?.State;
+            else if (statusResponse.ApiCallDetails.HttpStatusCode is 404)
+                state = "MISSING";
+
+            if (state is null or "IN_PROGRESS")
+                await Task.Delay(TimeSpan.FromSeconds(5), _timeProvider).AnyContext();
+        }
+
+        if (state is "SUCCESS")
+            return true;
+
+        _logger.LogError("Snapshot '{SnapshotName}' in repository '{Repository}' did not succeed, last known state: {State}", options.Name, options.Repository, state ?? "unknown");
+        return false;
     }
 
     /// <summary>

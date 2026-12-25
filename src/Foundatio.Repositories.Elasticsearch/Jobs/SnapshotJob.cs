@@ -48,6 +48,8 @@ public class SnapshotJob : IJob
         _logger.LogRequest(hasSnapshotRepositoryResponse);
         if (!hasSnapshotRepositoryResponse.IsValidResponse)
         {
+            // The client reports a request canceled by a shutdown as a failed response.
+            cancellationToken.ThrowIfCancellationRequested();
             if (hasSnapshotRepositoryResponse.ApiCallDetails.HttpStatusCode == 404)
                 return JobResult.CancelledWithMessage($"Snapshot repository {Repository} has not been configured.");
 
@@ -57,10 +59,13 @@ public class SnapshotJob : IJob
         string snapshotName = _timeProvider.GetUtcNow().UtcDateTime.ToString("'" + Repository + "-'yyyy-MM-dd-HH-mm");
         _logger.LogInformation("Starting {Repository} snapshot {SnapshotName}...", Repository, snapshotName);
 
-        await _lockProvider.TryUsingAsync("es-snapshot", async lockCancellationToken =>
+        string? state = null;
+        using var lockCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lockCancellationTokenSource.CancelAfter(TimeSpan.FromMinutes(30));
+        bool gotLock = await _lockProvider.TryUsingAsync("es-snapshot", async _ =>
         {
             var sw = Stopwatch.StartNew();
-            using var linkedCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lockCancellationToken);
+            var started = _timeProvider.GetUtcNow();
             var result = await _resiliencePolicy.ExecuteAsync(async ct =>
             {
                 var response = await _client.Snapshot.CreateAsync(
@@ -73,52 +78,51 @@ public class SnapshotJob : IJob
                         .WaitForCompletion(false)
                     , ct).AnyContext();
                 _logger.LogRequest(response);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // 400 means the snapshot already exists
                 if (!response.IsValidResponse && response.ApiCallDetails.HttpStatusCode != 400)
                     throw new RepositoryException(response.GetErrorMessage("Snapshot failed"), response.OriginalException());
 
                 return response;
-            }, linkedCancellationTokenSource.Token).AnyContext();
+            }, cancellationToken).AnyContext();
 
             _logger.LogTrace("Started snapshot {SnapshotName} in {Repository}: httpstatus={StatusCode}", snapshotName, Repository, result.ApiCallDetails?.HttpStatusCode);
 
-            bool success = false;
-            do
+            while (true)
             {
-                await Task.Delay(TimeSpan.FromSeconds(10), linkedCancellationTokenSource.Token).AnyContext();
+                await Task.Delay(TimeSpan.FromSeconds(10), _timeProvider, cancellationToken).AnyContext();
 
-                var status = await _client.Snapshot.StatusAsync(s => s.Snapshot(snapshotName).Repository(Repository), linkedCancellationTokenSource.Token).AnyContext();
-                _logger.LogRequest(status);
-                if (status.IsValidResponse && status.Snapshots.Count > 0)
-                {
-                    string state = status.Snapshots.First().State;
-                    if (state.Equals("SUCCESS", StringComparison.OrdinalIgnoreCase))
-                    {
-                        success = true;
-                        break;
-                    }
+                // The status API reports a partial snapshot as SUCCESS, so get the snapshot itself.
+                var snapshot = await _client.Snapshot.GetAsync(Repository, snapshotName, d => d.RequestConfiguration(r => r.ThrowExceptions(false)), cancellationToken).AnyContext();
+                _logger.LogRequest(snapshot);
+                if (snapshot.IsValidResponse)
+                    state = snapshot.Snapshots?.FirstOrDefault()?.State;
+                else if (snapshot.ApiCallDetails.HttpStatusCode is 404)
+                    state = "MISSING";
 
-                    if (state.Equals("FAILED", StringComparison.OrdinalIgnoreCase) || state.Equals("ABORTED", StringComparison.OrdinalIgnoreCase) || state.Equals("MISSING", StringComparison.OrdinalIgnoreCase))
-                        break;
-                }
+                if (state is not null and not "IN_PROGRESS")
+                    break;
 
                 // max time to wait for a snapshot to complete
-                if (sw.Elapsed > TimeSpan.FromHours(1))
+                if (_timeProvider.GetUtcNow() - started > TimeSpan.FromHours(1))
                 {
                     _logger.LogError("Timed out waiting for snapshot {SnapshotName} in {Repository}", snapshotName, Repository);
                     break;
                 }
-            } while (!linkedCancellationTokenSource.IsCancellationRequested);
+            }
             sw.Stop();
 
-            if (success)
+            if (state is "SUCCESS")
                 await OnSuccess(snapshotName, sw.Elapsed).AnyContext();
             else
                 await OnFailure(snapshotName, result, sw.Elapsed).AnyContext();
-        }, TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(30)).AnyContext();
+        }, TimeSpan.FromHours(1), lockCancellationTokenSource.Token).AnyContext();
 
-        return JobResult.Success;
+        if (!gotLock)
+            return JobResult.CancelledWithMessage($"Unable to acquire the lock to create snapshot {snapshotName} in {Repository}.");
+
+        return state is "SUCCESS" ? JobResult.Success : JobResult.FailedWithMessage($"Snapshot {snapshotName} in {Repository} did not succeed, last known state: {state ?? "unknown"}.");
     }
 
     public virtual Task OnSuccess(string snapshotName, TimeSpan duration)
