@@ -322,8 +322,18 @@ public class Index : IIndexCompatibility, IHaveLogger
                 var getResponse = await Configuration.Client.Indices.GetAsync(Indices.Parse(name), d => d.LimitToNamesAndAliases().IgnoreUnavailable()).AnyContext();
                 if (getResponse.IsValidResponse && getResponse.Indices is not null)
                 {
-                    foreach (var kvp in getResponse.Indices)
-                        indexNames.Add(kvp.Key);
+                    var skippedNames = new List<string>();
+                    foreach (var (index, state) in getResponse.Indices)
+                    {
+                        // Any other pattern was chosen by a derived class and means exactly what it matches.
+                        if (name == PhysicalIndexPattern && !OwnsIndex(index, state.Aliases?.Keys))
+                            skippedNames.Add(index);
+                        else
+                            indexNames.Add(index);
+                    }
+
+                    if (skippedNames.Count > 0)
+                        _logger.LogWarning("Not deleting indexes that match {Pattern} but do not belong to {Name}: {Indexes}", name, Name, String.Join(", ", skippedNames));
                 }
                 else if (getResponse.ElasticsearchServerError?.Status is not 404)
                 {
@@ -404,6 +414,25 @@ public class Index : IIndexCompatibility, IHaveLogger
     internal virtual string PhysicalIndexPattern => Name;
 
     internal virtual bool IsPhysicalIndexName(string name) => String.Equals(name, Name, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Whether an index that a wildcard matched belongs to this index. The pattern "logs-v*" also matches "logs-video", and
+    /// "logs-v2-v1-2024.01.15" reads as version 2 of "logs" even when it belongs to another configured index named "logs-v2".
+    /// </summary>
+    /// <param name="name">The physical index name.</param>
+    /// <param name="aliases">
+    /// The aliases of the index, to recognize a renamed copy that uses the original name as an alias, such as one created by
+    /// Elastic's Upgrade Assistant. They only count when no configured index uses the name itself.
+    /// </param>
+    internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
+    {
+        var configuredIndexes = Configuration.Indexes.OfType<Index>().ToList();
+        bool isNameInUse = IsPhysicalIndexName(name) || configuredIndexes.Any(i => i.IsPhysicalIndexName(name));
+        string[] names = isNameInUse ? [name] : [.. aliases ?? []];
+
+        return names.Any(IsPhysicalIndexName) && !configuredIndexes.Any(other =>
+            other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) && names.Any(n => n == other.Name || other.IsPhysicalIndexName(n)));
+    }
 
     protected virtual string? GetTimeStampField()
     {

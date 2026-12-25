@@ -1149,6 +1149,17 @@ await configuration.DeleteIndexesAsync();
 await index.DeleteAsync();
 ```
 
+Deleting a `DailyIndex` or `MonthlyIndex` removes the open partitions of every schema version, including `-error` indexes. The pattern it uses, such as `logs-v*`, can match indexes that belong to something else. Those are kept, and a warning lists them:
+
+- Indexes without a version number after `logs-v`, such as `logs-video-v1-2024.01.15`.
+- Indexes of another configured index with a longer name. If `logs-v2` is configured too, `logs-v2-v1-2024.01.15` belongs to it and is not version 2 of `logs`.
+
+Maintenance, reindexing, and mapping lookup leave the same indexes alone.
+
+An index that is not configured but reads as a version, such as `logs-v2-backup`, still counts as part of a `DailyIndex` or `MonthlyIndex` named `logs` and is deleted with it. Don't use the `{name}-v{number}` prefix for anything else. A `VersionedIndex` only owns `{name}-v{number}` and its `-error` index. If you derive from `VersionedIndex` and add a suffix to the index names, set `HasMultipleIndexes = true`, or `DeleteIndexAsync($"{Name}-v*")` keeps them.
+
+Maintenance and reindexing also skip an index that was renamed and keeps its original name as an alias, such as `reindexed-v9-logs-v1-2024.01.15` with the alias `logs-v1-2024.01.15`, which Elastic's Upgrade Assistant creates. Its documents are not copied to a new schema version and its retention does not run. A warning in the log names the skipped indexes. While the alias of a `VersionedIndex` points only to a renamed index, `GetCurrentVersionAsync` returns `-1`.
+
 ### Reindex
 
 ```csharp
@@ -1181,7 +1192,7 @@ foreach (var index in configuration.Indexes.OfType<IIndexCompatibility>())
 }
 ```
 
-The check only reads, and runs only when you call it. It sends two requests per configured index, however many partitions exist. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant. Every index that has the configured name as an alias is included too, whatever it is called, because the repository reads and writes it.
+The check only reads, and runs only when you call it. It sends two requests per configured index, however many partitions exist. `RequiresReindex` only compares versions, so it stays `true` for an index that you made read-only instead of reindexing it. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant. Every index that has the configured name as an alias is included too, whatever it is called, because the repository reads and writes it.
 
 Raising the schema version does not recreate an index in use whose name the library did not choose, such as `employees-restored` behind the alias `employees`. Recreate it with the Upgrade Assistant, or reindex it into `employees-v{version}` yourself and move the alias.
 

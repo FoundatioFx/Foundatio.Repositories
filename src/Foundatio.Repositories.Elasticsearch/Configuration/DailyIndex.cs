@@ -237,7 +237,7 @@ public class DailyIndex : VersionedIndex
 
     public override Task DeleteAsync()
     {
-        return DeleteIndexAsync($"{Name}-v*");
+        return DeleteIndexAsync(PhysicalIndexPattern);
     }
 
     public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
@@ -264,6 +264,10 @@ public class DailyIndex : VersionedIndex
                 continue;
 
             if (index.CurrentVersion > Version)
+                continue;
+
+            // This older version is outdated, so reindexing it would add old documents to the alias.
+            if (index.CurrentVersion < 0 && await IsAnotherVersionCurrentAsync(index.DateUtc).AnyContext())
                 continue;
 
             var reindexWorkItem = new ReindexWorkItem
@@ -305,6 +309,12 @@ public class DailyIndex : VersionedIndex
 
         if (includeOptionalTasks && DiscardExpiredIndexes && MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero)
             await DeleteOldIndexesAsync(indexes).AnyContext();
+    }
+
+    private async Task<bool> IsAnotherVersionCurrentAsync(DateTime utcDate)
+    {
+        string alias = GetIndexByDate(utcDate);
+        return await AliasExistsAsync(alias).AnyContext() && await GetVersionFromAliasAsync(alias).AnyContext() != Version;
     }
 
     protected virtual async Task UpdateAliasesAsync(IList<IndexInfo> indexes)
@@ -463,12 +473,13 @@ public class DailyIndex : VersionedIndex
         }
 
         var latestIndex = indicesResponse.Indices.Keys
-            .Where(i => GetIndexVersion(i.ToString()) == Version)
+            .Where(i => OwnsIndex(i) && GetIndexVersion(i) == Version)
             .Select(i =>
             {
                 string indexName = i.ToString();
                 return new IndexInfo { DateUtc = GetIndexDate(indexName), Index = indexName, Version = GetIndexVersion(indexName) };
             })
+            .Where(i => i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".
             .OrderByDescending(i => i.DateUtc)
             .FirstOrDefault();
 
