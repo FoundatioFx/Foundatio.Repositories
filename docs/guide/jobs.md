@@ -334,10 +334,9 @@ public class ReindexMigration : MigrationBase
     public ReindexMigration(IElasticConfiguration configuration)
     {
         _configuration = configuration;
+        MigrationType = MigrationType.VersionedAndResumable;
+        Version = 15;
     }
-
-    public override MigrationType MigrationType => MigrationType.VersionedAndResumable;
-    public override int? Version => 15;
 
     public override async Task RunAsync(MigrationContext context)
     {
