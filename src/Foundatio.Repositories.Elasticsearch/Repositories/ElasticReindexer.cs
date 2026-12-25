@@ -869,7 +869,7 @@ public class ElasticReindexer
     }
 
     /// <summary>
-    /// Returns true if the new index already has the alias, or if the old index is gone and another index has it.
+    /// Returns true if only the new index has the alias, or if the old index is gone and another index has it. Before the reindex both have it if the new version declares it.
     /// </summary>
     private async Task<bool> HasAliasMovedAsync(ReindexWorkItem workItem)
     {
@@ -878,7 +878,7 @@ public class ElasticReindexer
 
         var indexes = await GetAliasesAsync(workItem, $"_alias/{Uri.EscapeDataString(workItem.Alias)}").AnyContext();
         if (indexes.ContainsKey(workItem.NewIndex))
-            return true;
+            return !indexes.ContainsKey(workItem.OldIndex);
 
         if (indexes.Count is 0 || (await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext()).Count > 0)
             return false;

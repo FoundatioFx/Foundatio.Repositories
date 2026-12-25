@@ -508,6 +508,25 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WhenTheNewVersionDeclaresTheAlias_StillCopiesTheDocuments(bool deleteOld)
+    {
+        // Arrange - both indexes have the alias until the reindex removes it from the old one
+        await _client.Indices.DeleteAsync(NewIndex, TestCancellationToken);
+        await CreateIndexAsync(NewIndex, d => d.Aliases(a => a.Add(Alias, _ => { })));
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+
+        // Act
+        await _reindexer.ReindexAsync(CreateWorkItem() with { DeleteOld = deleteOld });
+
+        // Assert
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        Assert.Equal(1, await CountAsync(NewIndex));
+        Assert.Equal(deleteOld, !await ExistsAsync(OldIndex));
+    }
+
+    [Theory]
     [InlineData(NewIndex)]
     [InlineData("employees-raw-v3")]
     public async Task ReindexAsync_WhenTheAliasHasAlreadyMoved_DoesNotCopyAgain(string aliasedIndex)

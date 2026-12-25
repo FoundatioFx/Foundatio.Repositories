@@ -1021,6 +1021,27 @@ public sealed class ElasticReindexerTests
         Assert.Single(elasticsearch.Requests, "POST /_reindex");
     }
 
+    [Fact]
+    public async Task ReindexAsync_WhenOverloadedAndTheNewVersionDeclaresTheAlias_CopiesAgain()
+    {
+        // Arrange - both indexes have the alias until the reindex removes it from the old one
+        var elasticsearch = new StubElasticsearch { ["GET /_alias/alias"] = (200, """{ "old": { "aliases": { "alias": {} } }, "new": { "aliases": { "alias": {} } } }""") };
+        var completed = elasticsearch["GET /_tasks/node:1"];
+        elasticsearch["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk);
+        elasticsearch.OnRequest = _ =>
+        {
+            if (elasticsearch.Delays.Count > 0)
+                elasticsearch["GET /_tasks/node:1"] = completed;
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Equal(2, elasticsearch.Requests.Count(r => r is "POST /_reindex"));
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+    }
+
     [Theory]
     [InlineData(201)]
     [InlineData(403)]
