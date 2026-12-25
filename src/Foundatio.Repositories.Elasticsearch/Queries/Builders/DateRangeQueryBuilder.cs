@@ -81,6 +81,15 @@ namespace Foundatio.Repositories
                 TimeZone = timeZone
             });
         }
+
+        /// <summary>
+        /// Matches documents whose date is in the range, including both ends. Leave out one end for an open range.
+        /// This doesn't select the indexes to search: use <c>Index(start, end)</c> for daily and monthly indexes.
+        /// </summary>
+        public static IRepositoryQuery<T> DateRange<T>(this IRepositoryQuery<T> query, DateTime? utcStart, DateTime? utcEnd, Expression<Func<T, object?>> objectPath, string? timeZone = null) where T : class
+        {
+            return query.DateRange<IRepositoryQuery<T>, T>(utcStart, utcEnd, objectPath, timeZone);
+        }
     }
 }
 
