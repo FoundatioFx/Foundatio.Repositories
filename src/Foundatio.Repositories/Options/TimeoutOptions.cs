@@ -20,7 +20,8 @@ namespace Foundatio.Repositories
         /// <remarks>
         /// Adds, saves, removes and patches by ID retry documents that Elasticsearch rejected because of load (429 or 503), as long
         /// as the retry starts within 30 seconds of the first request. Only patches retry a version conflict, because the document
-        /// has to be read again first.
+        /// has to be read again first. One ID with a JSON, action or pipeline partial patch follows the repository's resilience policy
+        /// instead, which can also try again after a lost response.
         /// </remarks>
         public static T Retry<T>(this T options, int retryCount) where T : ICommandOptions
         {

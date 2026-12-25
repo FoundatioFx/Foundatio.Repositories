@@ -110,8 +110,10 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <remarks>
     /// <para>A document that fails does not stop the others. The exception is thrown after they are patched, invalidated in the
     /// cache and notified. An ID that is listed twice is patched once. If the patch itself throws, nothing in its batch is written
-    /// and the call stops.</para>
-    /// <para>The documents are read by ID, so <c>BeforeQuery</c> handlers do not filter them.</para>
+    /// and the call stops. It also stops when Elasticsearch still rejects documents after the retries.</para>
+    /// <para>With several IDs, <see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> only patch documents that the repository's
+    /// query filters, such as <c>BeforeQuery</c> handlers, let through, and report the others as not found. Other patches by ID do
+    /// not apply the filters.</para>
     /// <para>With several IDs, <see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> skip soft-deleted documents unless the options
     /// include them.</para>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and bulk <see cref="JsonPatch"/> use
