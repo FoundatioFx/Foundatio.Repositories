@@ -419,6 +419,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         // don't use caching with paged modes.
         bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal;
 
+        query = query.Clone<RepositoryQuery<T>>();
         await OnBeforeQueryAsync(query, options, typeof(TResult)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
@@ -582,6 +583,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (result != null)
             return result.FirstOrDefault() ?? FindHit<T>.Empty;
 
+        query = query.Clone<RepositoryQuery<T>>();
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
@@ -624,6 +626,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 return result;
         }
 
+        query = query.Clone<RepositoryQuery<T>>();
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
@@ -687,6 +690,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             throw new NotSupportedException("ExistsAsync requires the model type to implement IIdentity.");
 
         options = ConfigureOptions(options?.As<T>());
+        query = query.Clone<RepositoryQuery<T>>();
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();

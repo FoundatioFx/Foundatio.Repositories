@@ -1964,6 +1964,81 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.All(results.Documents, e => Assert.Equal(19, e.Age));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WithoutCache_OnlyChangeDocumentsThatASearchFinds(bool useHandler)
+    {
+        // Arrange
+        var repository = new IdentityWithNoCachingRepository(_configuration);
+        var identities = IdentityGenerator.GenerateIdentities(3);
+        await repository.AddAsync(identities, o => o.ImmediateConsistency());
+        if (useHandler)
+        {
+            repository.BeforeQuery.AddHandler((_, args) =>
+            {
+                args.Query.Id(identities[0].Id);
+                return Task.CompletedTask;
+            });
+        }
+
+        RepositoryQueryDescriptor<Identity> query = q => useHandler ? q : q.SystemFilter((ISystemFilter)new RepositoryQuery<Identity>().Id(identities[0].Id));
+
+        // Act
+        long patched = await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+        long removed = await repository.RemoveAllAsync(query, o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        Assert.Equal(1, removed);
+        var remaining = await new IdentityWithNoCachingRepository(_configuration).GetAllAsync();
+        Assert.Equal(identities.Skip(1).Select(i => i.Id).Order(), remaining.Documents.Select(i => i.Id).Order());
+    }
+
+    [Fact]
+    public async Task FindAsync_WithSystemFilterAndReusedQuery_AppliesTheNewCondition()
+    {
+        // Arrange
+        var (both, onlyFilter, _) = await AddSystemFilterEmployeesAsync();
+        var query = new RepositoryQuery<Employee>().FilterExpression("age:19").SystemFilter((ISystemFilter)new RepositoryQuery<Employee>().FilterExpression("age:(19 OR 20)"));
+
+        // Act
+        var first = await _employeeRepository.FindAsync(query);
+        query.FilterExpression("age:20");
+        var second = await _employeeRepository.FindAsync(query);
+        long count = await _employeeRepository.CountAsync(query.FilterExpression("age:21"));
+
+        // Assert
+        Assert.Equal(both.Id, Assert.Single(first.Documents).Id);
+        Assert.Equal(onlyFilter.Id, Assert.Single(second.Documents).Id);
+        Assert.Equal(0, count);
+    }
+
+    [Theory]
+    [InlineData("field")]
+    [InlineData("excludedId")]
+    public async Task FindAsync_WithSharedSystemFilterAndBeforeQueryHandler_DoesNotKeepTheConditionOfAnotherCall(string condition)
+    {
+        // Arrange
+        var (both, onlyFilter, onlySystemFilter) = await AddSystemFilterEmployeesAsync();
+        var sharedFilter = (ISystemFilter)AddCondition(new RepositoryQuery<Employee>(), condition, [both, onlyFilter], onlySystemFilter);
+        var (current, other) = (both, onlyFilter);
+        using var handler = _employeeRepository.BeforeQuery.AddHandler((_, args) =>
+        {
+            AddCondition(args.Query.As<Employee>(), condition, [current, current], other);
+            return Task.CompletedTask;
+        });
+
+        // Act
+        var first = await _employeeRepository.FindAsync(q => q.SystemFilter(sharedFilter));
+        (current, other) = (other, current);
+        var second = await _employeeRepository.FindAsync(q => q.SystemFilter(sharedFilter));
+
+        // Assert
+        Assert.Equal(both.Id, Assert.Single(first.Documents).Id);
+        Assert.Equal(onlyFilter.Id, Assert.Single(second.Documents).Id);
+    }
+
     private async Task<(Employee Both, Employee OnlyFilter, Employee OnlySystemFilter)> AddSystemFilterEmployeesAsync()
     {
         var utcNow = DateTime.UtcNow;
