@@ -10,6 +10,7 @@ using Elastic.Clients.Elasticsearch.Core.MGet;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Foundatio.Caching;
+using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
@@ -993,24 +994,25 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     /// </summary>
     private async Task ResolveSourceFieldsAsync(ICommandOptions options)
     {
-        var (fields, excludes, requiredFields) = GetSourceFields(null, options);
-        fields.UnionWith(excludes);
-        fields.UnionWith(requiredFields);
+        var (includes, excludes, requiredFields) = GetSourceFields(null, options);
+        var resolver = ElasticIndex.MappingResolver;
 
-        var resolvedFields = new Dictionary<Field, Field>(fields.Count);
-        foreach (var field in fields)
-            resolvedFields[field] = await ElasticIndex.MappingResolver.ResolveFieldNameAsync(field).AnyContext();
+        // Repositories of other indexes can share these options, and Field compares captured variables by name instead of value.
+        var resolvedFields = new Dictionary<(ElasticMappingResolver, string), Field>();
+        foreach (var field in includes.Concat(excludes).Concat(requiredFields))
+            resolvedFields[(resolver, Infer.Field(field))] = await resolver.ResolveFieldNameAsync(field).AnyContext();
 
         options.Values.Set(ResolvedSourceFieldsKey, resolvedFields);
     }
 
     private Field[] GetResolvedSourceFields(ICollection<Field> fields, ICommandOptions options)
     {
-        var resolvedFields = options.SafeGetOption<Dictionary<Field, Field>>(ResolvedSourceFieldsKey);
+        var resolver = ElasticIndex.MappingResolver;
+        var resolvedFields = options.SafeGetOption<Dictionary<(ElasticMappingResolver, string), Field>>(ResolvedSourceFieldsKey);
 
         // An override of ConfigureGetRequest or ConfigureMultiGetRequest can add fields that are not resolved yet.
         return fields
-            .Select(f => resolvedFields?.GetValueOrDefault(f) ?? ElasticIndex.MappingResolver.ResolveFieldName(f))
+            .Select(f => resolvedFields?.GetValueOrDefault((resolver, Infer.Field(f))) ?? resolver.ResolveFieldName(f))
             .ToArray();
     }
 

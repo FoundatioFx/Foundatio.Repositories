@@ -111,6 +111,36 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
     }
 
     [Theory]
+    [InlineData("filter")]
+    [InlineData("search")]
+    [InlineData("sort")]
+    public async Task BuildAsync_WithPendingFieldResolver_ReturnsWithoutBlockingCaller(string expression)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07");
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        var query = new RepositoryQuery<MappingDocument>();
+        if (expression is "filter")
+            query.FilterExpression("alias:value");
+        else if (expression is "search")
+            query.SearchExpression("alias:value");
+        else
+            query.SortExpression("alias");
+
+        var context = new QueryBuilderContext<MappingDocument>(query, new CommandOptions<MappingDocument>().ElasticIndex(index));
+        var builder = new FieldResolverQueryBuilder(async (_, _) =>
+        {
+            invoker.BlockedRequestStarted.TrySetResult();
+            await invoker.ReleaseBlockedRequest.Task;
+            return "dynamic";
+        });
+
+        // Act & Assert
+        await AssertCallerIsNotBlockedAsync(invoker, () => builder.BuildAsync(context));
+    }
+
+    [Theory]
     [InlineData(false, "include")]
     [InlineData(false, "exclude")]
     [InlineData(false, "default-exclude")]
@@ -205,6 +235,51 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         Assert.Contains("_source_includes=id,dynamic", Uri.UnescapeDataString(invoker.Requests[^1].Query));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithExpressionsThatDifferOnlyByVariableValue_KeepsIncludeAndExclude(bool multiple)
+    {
+        // Arrange: both expressions capture a variable named key, so the client considers the two fields equal.
+        static Field DataField(string key) => Infer.Field<MappingDocument>(d => d.Data[key]);
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07");
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        using var repository = new MappingRepository(index);
+        var options = new CommandOptions<MappingDocument>().Include(DataField("address")).Exclude(DataField("address.zip"));
+
+        // Act
+        await GetDocumentAsync(repository, options, multiple);
+
+        // Assert
+        Assert.Contains("_source_includes=data.address&", invoker.Requests[^1].Query);
+        Assert.Contains("_source_excludes=data.address.zip", invoker.Requests[^1].Query);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithOptionsUsedByAnotherRepositoryMeanwhile_ResolvesFieldFromOwnIndex(bool multiple)
+    {
+        // Arrange: before the first repository builds its request, the second one uses the same options with another mapping.
+        var options = new CommandOptions<MappingDocument>().Include("DYNAMIC");
+        using var otherInvoker = new MappingRequestInvoker("others-v1-2026.09.07") { DynamicField = "Dynamic" };
+        using var otherConfiguration = new MappingConfiguration(otherInvoker, Log);
+        using var otherIndex = new DailyIndex(otherConfiguration, "others");
+        using var otherRepository = new MappingRepository(otherIndex);
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07");
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new DailyIndex(configuration, "events");
+        using var repository = new MappingRepository(index) { BeforeConfigureRequest = () => GetDocumentAsync(otherRepository, options, multiple).GetAwaiter().GetResult() };
+
+        // Act
+        await GetDocumentAsync(repository, options, multiple);
+
+        // Assert
+        Assert.Contains("_source_includes=Dynamic", otherInvoker.Requests[^1].Query);
+        Assert.Contains("_source_includes=dynamic", invoker.Requests[^1].Query);
+    }
+
     [Fact]
     public async Task GetMappingAsync_WhenOneCallerCancels_OtherCallersShareTheLoad()
     {
@@ -269,6 +344,23 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
 
         // Assert
         Assert.IsType<KeywordProperty>(mapping?.Property);
+        Assert.Equal(2, invoker.Requests.Count);
+    }
+
+    [Fact]
+    public void GetMapping_WithSynchronousLoaderOverride_LoadsMappingOnCallingThread()
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker("events-v1-2026.09.07");
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new SynchronousMappingIndex(configuration);
+
+        // Act
+        var mapping = index.MappingResolver.GetMapping("dynamic");
+
+        // Assert
+        Assert.IsType<KeywordProperty>(mapping?.Property);
+        Assert.Equal(2, invoker.SyncRequests);
         Assert.Equal(2, invoker.Requests.Count);
     }
 
@@ -446,16 +538,27 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         }
     }
 
+    private sealed class SynchronousMappingIndex(IElasticConfiguration configuration) : DailyIndex<MappingDocument>(configuration, "events")
+    {
+        protected override ElasticMappingResolver CreateMappingResolver()
+        {
+            return ElasticMappingResolver.Create<MappingDocument>(ConfigureIndexMapping, Configuration.Client.Infer, GetLatestIndexMapping, _logger);
+        }
+    }
+
     private sealed class MappingDocument : IIdentity
     {
         public const string ExistingId = "68bcc8800000000000000001";
 
         public string Id { get; set; } = null!;
+        public IDictionary<string, object> Data { get; set; } = null!;
     }
 
     private sealed class MappingRepository : ElasticReadOnlyRepositoryBase<MappingDocument>
     {
         private readonly string? _includeAddedByOverride;
+
+        public Action? BeforeConfigureRequest { get; init; }
 
         public MappingRepository(IIndex index, string? defaultExclude = null, string? requiredField = null, string? includeAddedByOverride = null) : base(index)
         {
@@ -468,11 +571,13 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
 
         protected override void ConfigureGetRequest(GetRequest request, ICommandOptions options)
         {
+            BeforeConfigureRequest?.Invoke();
             base.ConfigureGetRequest(request, AddInclude(options));
         }
 
         protected override void ConfigureMultiGetRequest(MultiGetRequestDescriptor request, ICommandOptions options)
         {
+            BeforeConfigureRequest?.Invoke();
             base.ConfigureMultiGetRequest(request, AddInclude(options));
         }
 
@@ -497,6 +602,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
         public bool BlockDiscovery { get; init; }
         public bool BlockMapping { get; init; }
         public int RequestsBeforeBlocking { get; init; }
+        public string DynamicField { get; init; } = "dynamic";
         public int SyncRequests { get; private set; }
         public List<Uri> Requests { get; } = [];
         public TaskCompletionSource BlockedRequestStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -544,7 +650,7 @@ public class DailyIndexMappingTests(ITestOutputHelper output) : TestWithLoggingB
                 return (Encoding.UTF8.GetBytes($$"""{"error":{"type":"test_failure","reason":"test failure"},"status":{{statusCode}}}"""), statusCode);
 
             string[] names = IsMappingRequest(uri) ? [uri.AbsolutePath.Split('/')[1]] : indexNames;
-            string index = IsMappingRequest(uri) ? """{"mappings":{"properties":{"id":{"type":"keyword"},"dynamic":{"type":"keyword"}}}}""" : """{"aliases":{}}""";
+            string index = IsMappingRequest(uri) ? $$"""{"mappings":{"properties":{"id":{"type":"keyword"},"{{DynamicField}}":{"type":"keyword"} } } }""" : """{"aliases":{}}""";
             return (Encoding.UTF8.GetBytes($"{{{String.Join(',', names.Select(name => $"\"{name}\":{index}"))}}}"), statusCode);
         }
 
