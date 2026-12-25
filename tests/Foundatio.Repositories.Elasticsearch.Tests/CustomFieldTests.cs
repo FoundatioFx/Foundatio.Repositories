@@ -225,6 +225,54 @@ public sealed class CustomFieldTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveByTenantAsync_WithSoftDeletedDefinition_FreesItsSlot()
+    {
+        // Arrange
+        var customField = await _customFieldDefinitionRepository.AddFieldAsync(nameof(EmployeeWithCustomFields), "1", "MyField1", StringFieldType.IndexType);
+        customField.IsDeleted = true;
+        await _customFieldDefinitionRepository.SaveAsync(customField);
+        await _customFieldDefinitionRepository.AddFieldAsync(nameof(EmployeeWithCustomFields), "1", "MyField2", StringFieldType.IndexType);
+        var otherTenantField = await _customFieldDefinitionRepository.AddFieldAsync(nameof(EmployeeWithCustomFields), "2", "MyField1", StringFieldType.IndexType);
+
+        // Act
+        var repository = Assert.IsType<CustomFieldDefinitionRepository>(_customFieldDefinitionRepository);
+        long removed = await repository.RemoveByTenantAsync(nameof(EmployeeWithCustomFields), "1");
+
+        // Assert
+        Assert.Equal(2, removed);
+        Assert.NotNull(await _customFieldDefinitionRepository.GetByIdAsync(otherTenantField.Id));
+
+        var newField = await _customFieldDefinitionRepository.AddFieldAsync(nameof(EmployeeWithCustomFields), "1", "MyField3", StringFieldType.IndexType);
+        Assert.Equal(1, newField.IndexSlot);
+    }
+
+    [Theory]
+    [InlineData(nameof(CustomFieldDefinition.EntityType))]
+    [InlineData(nameof(CustomFieldDefinition.TenantKey))]
+    [InlineData(nameof(CustomFieldDefinition.IndexSlot))]
+    public async Task SaveAsync_WhenImmutablePropertyChanged_ThrowsWithoutStoringTheChange(string propertyName)
+    {
+        // Arrange
+        var customField = await _customFieldDefinitionRepository.AddFieldAsync(nameof(EmployeeWithCustomFields), "1", "MyField1", StringFieldType.IndexType);
+        var changed = propertyName switch
+        {
+            nameof(CustomFieldDefinition.EntityType) => customField with { EntityType = "Other" },
+            nameof(CustomFieldDefinition.TenantKey) => customField with { TenantKey = "2" },
+            _ => customField with { IndexSlot = 5 }
+        };
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => _customFieldDefinitionRepository.SaveAsync(changed));
+
+        // Assert
+        var stored = await _customFieldDefinitionRepository.GetByIdAsync(customField.Id);
+        Assert.NotNull(stored);
+        Assert.Equal(customField.EntityType, stored.EntityType);
+        Assert.Equal(customField.TenantKey, stored.TenantKey);
+        Assert.Equal(customField.IndexSlot, stored.IndexSlot);
+    }
+
+    [Fact]
     public async Task CanAddNewFieldsAndReserveSlotsConcurrently()
     {
         Log.SetLogLevel<CustomFieldDefinitionRepository>(LogLevel.Trace);
