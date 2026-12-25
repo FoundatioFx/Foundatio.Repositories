@@ -7,11 +7,13 @@ using BenchmarkDotNet.Attributes;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.MGet;
 using Elastic.Clients.Elasticsearch.IndexManagement;
+using Elastic.Clients.Elasticsearch.Serialization;
 using Elastic.Transport;
 using Foundatio.Repositories.Elasticsearch;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Serialization;
 using Foundatio.Repositories.Utility;
 
 namespace Foundatio.Repositories.Benchmarks;
@@ -26,12 +28,16 @@ namespace Foundatio.Repositories.Benchmarks;
 /// <para>Before the first bulk write of each operation a concurrent writer bumps every document with update-by-query, so
 /// every document conflicts exactly once in both benchmarks. The documents are reset before each iteration. Untimed
 /// cleanup verifies the injection, request count, returned count, and preserved concurrent changes.</para>
-/// <para>Requires Elasticsearch. Set <c>ELASTICSEARCH_URL</c> (defaults to <c>http://localhost:9200</c>). Run with
-/// <c>dotnet run -c Release --project benchmarks/Foundatio.Repositories.Benchmarks -- --filter *ConflictRetry* --job short</c>.</para>
+/// <para>Requires a disposable Elasticsearch started with <c>cluster.name=foundatio-repositories-tests</c>. Each run creates
+/// its own index and deletes only that one. Set <c>ELASTICSEARCH_URL</c> (defaults to <c>http://localhost:9200</c>). Run with
+/// <c>dotnet run -c Release -p:ReferenceFoundatioSource=false -p:ReferenceFoundatioRepositoriesSource=false
+/// --project benchmarks/Foundatio.Repositories.Benchmarks -- --filter *ConflictRetry* --job short -i</c>.</para>
 /// </remarks>
 [MemoryDiagnoser]
 public class ConflictRetryBenchmarks
 {
+    private const string TestClusterName = "foundatio-repositories-tests";
+
     private BenchmarkConfiguration _configuration = null!;
     private BenchmarkRepository _repository = null!;
     private List<BenchmarkDocument> _documents = null!;
@@ -49,10 +55,18 @@ public class ConflictRetryBenchmarks
     public async Task GlobalSetupAsync()
     {
         _configuration = new BenchmarkConfiguration();
-        await _configuration.Index.DeleteAsync();
+        await EnsureTestClusterAsync(_configuration.Client);
         await _configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
         _repository = new BenchmarkRepository(_configuration.Index);
         _documents = Enumerable.Range(0, ConflictingDocuments).Select(_ => new BenchmarkDocument { Id = ObjectId.GenerateNewId().ToString() }).ToList();
+    }
+
+    /// <summary>Only a cluster with the <c>cluster.name</c> of the integration tests is safe to write to.</summary>
+    private static async Task EnsureTestClusterAsync(ElasticsearchClient client)
+    {
+        var response = await client.InfoAsync();
+        if (!response.IsValidResponse || !String.Equals(response.ClusterName, TestClusterName, StringComparison.Ordinal))
+            throw new InvalidOperationException($"The benchmark only runs against a disposable Elasticsearch cluster started with 'cluster.name={TestClusterName}', but found '{response.ClusterName}'.");
     }
 
     [IterationSetup]
@@ -174,12 +188,12 @@ public class ConflictRetryBenchmarks
 public sealed class BenchmarkDocument : IIdentity, IVersioned
 {
     public string Id { get; set; } = null!;
-    public string? Version { get; set; }
+    public string Version { get; set; } = null!;
     public string Name { get; set; } = null!;
     public int Counter { get; set; }
 }
 
-public sealed class BenchmarkIndex(IElasticConfiguration configuration) : Index<BenchmarkDocument>(configuration, "benchmark-conflict-retry")
+public sealed class BenchmarkIndex(IElasticConfiguration configuration) : Index<BenchmarkDocument>(configuration, $"benchmark-conflict-retry-{ObjectId.GenerateNewId()}")
 {
     public override void ConfigureIndex(Elastic.Clients.Elasticsearch.IndexManagement.CreateIndexRequestDescriptor idx)
     {
@@ -199,12 +213,16 @@ public sealed class BenchmarkConfiguration : ElasticConfiguration
     public BenchmarkIndex Index { get; }
     public BulkHookRequestInvoker Invoker { get; } = new(new HttpRequestInvoker());
 
-    protected override NodePool CreateConnectionPool()
+    protected override ElasticsearchClient CreateElasticClient()
     {
-        return new SingleNodePool(new Uri(Environment.GetEnvironmentVariable("ELASTICSEARCH_URL") ?? "http://localhost:9200"));
-    }
+        var pool = new SingleNodePool(new Uri(Environment.GetEnvironmentVariable("ELASTICSEARCH_URL") ?? "http://localhost:9200"));
+        var settings = new ElasticsearchClientSettings(pool, Invoker,
+            (_, clientSettings) => new DefaultSourceSerializer(clientSettings, options => options.ConfigureFoundatioRepositoryDefaults()));
+        ConfigureSettings(settings);
+        Index.ConfigureSettings(settings);
 
-    protected override IRequestInvoker CreateRequestInvoker() => Invoker;
+        return new ElasticsearchClient(settings);
+    }
 }
 
 /// <summary>Runs a callback right before the next bulk request, to inject a concurrent write between read and write.</summary>
