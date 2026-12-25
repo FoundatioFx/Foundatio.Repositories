@@ -113,8 +113,8 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// cache and notified. An ID that is listed twice is patched once. If the patch itself throws, nothing in its batch is written
     /// and the call stops. It also stops when Elasticsearch still rejects documents after the retries.</para>
     /// <para>With several IDs, <see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> only patch documents that the repository's
-    /// query filters, such as <c>BeforeQuery</c> handlers, let through, and report the others as not found. Other patches by ID do
-    /// not apply the filters.</para>
+    /// query filters, such as <c>BeforeQuery</c> handlers, let through, and report the others as not found. Other patches by ID only
+    /// apply the filters when they have to search for the document, for example for a child ID without its routing.</para>
     /// <para>With several IDs, <see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> skip soft-deleted documents unless the options
     /// include them.</para>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and bulk <see cref="JsonPatch"/> use

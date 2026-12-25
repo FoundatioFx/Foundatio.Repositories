@@ -158,8 +158,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (docs.Count == 0)
             return;
 
-        string[] ids = docs.Where(d => !String.IsNullOrEmpty(d.Id)).Select(d => d.Id).ToArray();
-        if (ids.Length < docs.Count)
+        var ids = new Ids(docs.Where(d => !String.IsNullOrEmpty(d.Id)).Select(d => new Id(d.Id, GetParentIdFunc?.Invoke(d))));
+        if (ids.Count < docs.Count)
             throw new ArgumentException("Id must be set when calling Save.");
 
         options = ConfigureOptions(options?.As<T>());
@@ -333,6 +333,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             return (targets, results);
 
         var located = await LocateDocumentsAsync(missingIds, ids, options.Clone().IncludeSoftDeletes()).AnyContext();
+
+        // Without its routing, a child that was just added is only found after a refresh.
+        if (HasParent && missingIds.Any(id => id.Routing is null))
+            located.AddRange(await LocateDocumentsAsync(missingIds, ids, options.Clone().IncludeSoftDeletes().ImmediateConsistency()).AnyContext());
+
         var locatedResults = located.Count > 0 ? await patchAsync(located).AnyContext() : [];
 
         var allTargets = targets.Where((_, i) => results[i].Status is not WriteStatus.NotFound)
@@ -513,6 +518,19 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         await InvalidateCacheByQueryAsync(NewQuery().Id(targets.Select(t => t.Id.Value).Distinct())).AnyContext();
     }
 
+    private async Task InvalidateFailedPatchesAsync(IReadOnlyCollection<PatchTarget> targets)
+    {
+        try
+        {
+            await InvalidatePatchedDocumentsAsync(targets).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            // The caller has to see why the patch failed.
+            _logger.LogError(ex, "Error removing {FailedCount} {EntityType} documents from the cache after a failed patch: {Message}", targets.Count, EntityTypeName, ex.Message);
+        }
+    }
+
     /// <summary>Makes one attempt to patch the documents. Returns one result per document, in order.</summary>
     private async Task<WriteResult[]> SendPatchAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options, bool isBulk, CancellationToken cancellationToken = default)
     {
@@ -524,7 +542,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         else
             results = await ReadPatchAndIndexAsync(targets, operation, options, isBulk, cancellationToken).AnyContext();
 
-        await InvalidatePatchedDocumentsAsync(targets.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList()).AnyContext();
+        await InvalidateFailedPatchesAsync(targets.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList()).AnyContext();
         return results;
     }
 
@@ -601,7 +619,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // Each ID is its own request, so don't wait for a timeout per ID when Elasticsearch doesn't answer.
         if (response.ApiCallDetails.HttpStatusCode is null)
         {
-            await InvalidatePatchedDocumentsAsync([target]).AnyContext();
+            await InvalidateFailedPatchesAsync([target]).AnyContext();
             throw new DocumentException(response.GetErrorMessage($"Error patching document {target.Index}/{target.Id.Value}"), response.OriginalException());
         }
 
@@ -2006,7 +2024,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         foreach (var original in originals)
             ids.RemoveAll(id => id.Value == original.Id);
 
-        originals.AddRange(await GetByIdsAsync(ids, o => options.Clone().ReadCache().As<T>()).AnyContext());
+        var stored = await GetByIdsAsync(ids, o => options.Clone().ReadCache().As<T>()).AnyContext();
+        originals.AddRange(stored);
+
+        // A child that moved to another parent is still stored under its old route.
+        if (HasParent && stored.Count < ids.Count)
+        {
+            var missingIds = new Ids(ids.Select(id => id.Value).Except(stored.Select(d => d.Id)));
+            originals.AddRange(await GetByIdsAsync(missingIds, o => options.Clone().ReadCache().As<T>()).AnyContext());
+        }
 
         return originals.AsReadOnly();
     }
