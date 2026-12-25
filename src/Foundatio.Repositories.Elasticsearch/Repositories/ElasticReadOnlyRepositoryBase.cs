@@ -10,7 +10,6 @@ using Elastic.Clients.Elasticsearch.Core.MGet;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Foundatio.Caching;
-using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
@@ -39,7 +38,6 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     protected static readonly bool HasCustomFields = typeof(IHaveCustomFields).IsAssignableFrom(typeof(T)) || typeof(IHaveVirtualCustomFields).IsAssignableFrom(typeof(T));
     protected static readonly string EntityTypeName = typeof(T).Name;
     protected static readonly IReadOnlyCollection<T> EmptyList = new List<T>(0).AsReadOnly();
-    private const string ResolvedSourceFieldsKey = "@ResolvedSourceFields";
     private readonly List<Lazy<Field>> _defaultExcludes = new();
     private readonly List<Lazy<Field>> _requiredFields = new();
     protected IReadOnlyList<Lazy<Field>> RequiredFields => _requiredFields;
@@ -129,7 +127,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (id.Routing != null)
             request.Routing = id.Routing;
 
-        await ResolveSourceFieldsAsync(options).AnyContext();
+        await LoadSourceFieldMappingsAsync(options).AnyContext();
         ConfigureGetRequest(request, options);
         var response = await _client.GetAsync<T>(request).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
@@ -188,7 +186,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             var multiGet = new MultiGetRequestDescriptor().Docs(docOperations);
 
-            await ResolveSourceFieldsAsync(options).AnyContext();
+            await LoadSourceFieldMappingsAsync(options).AnyContext();
             ConfigureMultiGetRequest(multiGet, options);
             var multiGetResults = await _client.MultiGetAsync<T>(multiGet).AnyContext();
             _logger.LogRequest(multiGetResults, options.GetQueryLogLevel());
@@ -974,14 +972,14 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     {
         var (includes, excludes, requiredFields) = GetSourceFields(query, options);
 
-        var resolvedIncludes = GetResolvedSourceFields(includes, options);
-        var resolvedExcludes = GetResolvedSourceFields(excludes, options)
+        var resolvedIncludes = ElasticIndex.MappingResolver.GetResolvedFields(includes).ToArray();
+        var resolvedExcludes = ElasticIndex.MappingResolver.GetResolvedFields(excludes)
             .Where(f => !resolvedIncludes.Contains(f))
             .ToArray();
 
         if (requiredFields.Count > 0 && resolvedIncludes.Length is 0)
         {
-            var resolvedRequiredFields = GetResolvedSourceFields(requiredFields, options);
+            var resolvedRequiredFields = ElasticIndex.MappingResolver.GetResolvedFields(requiredFields);
             resolvedExcludes = resolvedExcludes.Where(f => !resolvedRequiredFields.Contains(f)).ToArray();
         }
 
@@ -989,31 +987,19 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     }
 
     /// <summary>
-    /// Resolves the include, exclude, and required fields of a get request, so that the synchronous
-    /// <see cref="GetResolvedIncludesAndExcludes(ICommandOptions)"/> does not block while a mapping loads.
+    /// Loads the mapping that a get request needs, so that the synchronous lookups in
+    /// <see cref="GetResolvedIncludesAndExcludes(ICommandOptions)"/> do not block the caller while it loads.
     /// </summary>
-    private async Task ResolveSourceFieldsAsync(ICommandOptions options)
+    private async Task LoadSourceFieldMappingsAsync(ICommandOptions options)
     {
         var (includes, excludes, requiredFields) = GetSourceFields(null, options);
-        var resolver = ElasticIndex.MappingResolver;
+        Field[] fields = [.. includes, .. excludes, .. requiredFields];
+        if (fields.Length is 0)
+            return;
 
-        // Repositories of other indexes can share these options, and Field compares captured variables by name instead of value.
-        var resolvedFields = new Dictionary<(ElasticMappingResolver, string), Field>();
-        foreach (var field in includes.Concat(excludes).Concat(requiredFields))
-            resolvedFields[(resolver, Infer.Field(field))] = await resolver.ResolveFieldNameAsync(field).AnyContext();
-
-        options.Values.Set(ResolvedSourceFieldsKey, resolvedFields);
-    }
-
-    private Field[] GetResolvedSourceFields(ICollection<Field> fields, ICommandOptions options)
-    {
-        var resolver = ElasticIndex.MappingResolver;
-        var resolvedFields = options.SafeGetOption<Dictionary<(ElasticMappingResolver, string), Field>>(ResolvedSourceFieldsKey);
-
-        // An override of ConfigureGetRequest or ConfigureMultiGetRequest can add fields that are not resolved yet.
-        return fields
-            .Select(f => resolvedFields?.GetValueOrDefault((resolver, Infer.Field(f))) ?? resolver.ResolveFieldName(f))
-            .ToArray();
+        // An unmapped field reloads the mapping only if it was already loaded, so look the first field up twice.
+        foreach (var field in fields.Prepend(fields[0]))
+            await ElasticIndex.MappingResolver.GetResolvedFieldAsync(field).AnyContext();
     }
 
     private (HashSet<Field> Includes, HashSet<Field> Excludes, ICollection<Field> RequiredFields) GetSourceFields(IRepositoryQuery? query, ICommandOptions options)

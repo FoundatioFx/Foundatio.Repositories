@@ -32,7 +32,6 @@ public class Index : IIndex, IHaveLogger
     private readonly Lazy<IElasticQueryBuilder> _queryBuilder;
     private readonly Lazy<ElasticQueryParser> _queryParser;
     private readonly Lazy<ElasticMappingResolver> _mappingResolver;
-    private ElasticMappingResolver? _ownedMappingResolver;
     private readonly Lazy<QueryFieldResolver?> _fieldResolver;
     private readonly ConcurrentDictionary<string, ICustomFieldType> _customFieldTypes = new();
     private readonly AsyncLock _lock = new();
@@ -48,7 +47,7 @@ public class Index : IIndex, IHaveLogger
         Configuration = configuration;
         _queryBuilder = new Lazy<IElasticQueryBuilder>(CreateQueryBuilder);
         _queryParser = new Lazy<ElasticQueryParser>(CreateQueryParser);
-        _mappingResolver = new Lazy<ElasticMappingResolver>(CreateOwnedMappingResolver);
+        _mappingResolver = new Lazy<ElasticMappingResolver>(CreateMappingResolver);
         _fieldResolver = new Lazy<QueryFieldResolver?>(CreateQueryFieldResolver);
         _logger = configuration.LoggerFactory?.CreateLogger(GetType()) ?? NullLogger.Instance;
     }
@@ -90,19 +89,6 @@ public class Index : IIndex, IHaveLogger
 
     protected virtual void ConfigureQueryBuilder(ElasticQueryBuilder builder) { }
 
-    private ElasticMappingResolver CreateOwnedMappingResolver()
-    {
-        var resolver = CreateMappingResolver();
-        Interlocked.Exchange(ref _ownedMappingResolver, resolver);
-
-        // Dispose only sees a published resolver, so one created while the index was being disposed is disposed here.
-        if (Volatile.Read(ref _disposed) is not 0)
-            resolver.Dispose();
-
-        return resolver;
-    }
-
-    /// <summary>Creates the resolver returned by <see cref="MappingResolver"/>. The index owns it and disposes it with itself, so do not share one resolver between indexes.</summary>
     protected virtual ElasticMappingResolver CreateMappingResolver()
     {
         return ElasticMappingResolver.Create(Configuration.Client, Name, _logger);
@@ -429,7 +415,6 @@ public class Index : IIndex, IHaveLogger
 
         _disposedCancellationTokenSource.Cancel();
         _disposedCancellationTokenSource.Dispose();
-        Volatile.Read(ref _ownedMappingResolver)?.Dispose();
     }
 }
 

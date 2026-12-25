@@ -889,18 +889,9 @@ This clears the cached server mapping and forces the next `GetMapping()` call to
 
 #### Mapping loads in asynchronous queries
 
-Daily and monthly indexes load the server mapping asynchronously from their newest partition. Concurrent lookups share one load: cancelling a caller only stops that caller's wait, while disposing the index cancels the load. A failed load is retried by a later lookup.
+The built-in query builders, `GetByIdAsync` and `GetByIdsAsync` await field resolution, so they do not block a request thread while a mapping loads. Concurrent lookups share one load.
 
-The built-in sort, field condition, include/exclude, date range, and paging query builders await field resolution, as do `GetByIdAsync` and `GetByIdsAsync`. In custom query builders, await `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, `ResolveFieldSortAsync`, or the resolver's own `*Async` methods. Fields that you add in an override of `ConfigureGetRequest` or `ConfigureMultiGetRequest` are still resolved synchronously.
-
-The synchronous versions still work, but block the calling thread while a mapping loads. Avoid them in request code on daily and monthly indexes: many threads that wait for the same load can exhaust the thread pool and stall for seconds, and a thread that waits longer than `MappingRefreshWaitTimeout` (30 seconds) continues with the unresolved field name. If you can't avoid them, load the mapping before you take traffic with `await index.MappingResolver.GetMappingAsync("id")`. You can also keep the synchronous loader in your own index class, but then queries on that index block a thread while a mapping loads:
-
-```csharp
-protected override ElasticMappingResolver CreateMappingResolver()
-{
-    return ElasticMappingResolver.Create<LogEvent>(ConfigureIndexMapping, Configuration.Client.Infer, GetLatestIndexMapping, _logger);
-}
-```
+In custom query builders, await `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, `ResolveFieldSortAsync`, or the resolver's own `*Async` methods. The synchronous versions still work, but block the calling thread while a mapping loads. This includes fields that you add in an override of `ConfigureGetRequest` or `ConfigureMultiGetRequest`.
 
 #### Cache lifetime summary
 
