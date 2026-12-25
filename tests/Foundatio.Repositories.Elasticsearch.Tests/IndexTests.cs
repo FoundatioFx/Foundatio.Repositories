@@ -606,6 +606,40 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ConfigureAsync_WhenIndexesShareDocumentType_UpdatesMappingOfConfiguredIndexOnly()
+    {
+        // Arrange — the last index registered for a type becomes the client's default index for that type
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var firstIndex = new CustomMappingEmployeeIndex(configuration, "employees-first", m => m.Properties(p => p.Keyword(e => e.EmailAddress)));
+        var secondIndex = new CustomMappingEmployeeIndex(configuration, "employees-second", m => m.Properties(p => p.Keyword(e => e.EmailAddress)));
+        configuration.AddIndex(firstIndex);
+        configuration.AddIndex(secondIndex);
+
+        await using AsyncDisposableAction _ = new(async () =>
+        {
+            await firstIndex.DeleteAsync();
+            await secondIndex.DeleteAsync();
+        });
+        await firstIndex.ConfigureAsync();
+        await secondIndex.ConfigureAsync();
+        Assert.Equal(secondIndex.Name, configuration.Client.Infer.IndexName<Employee>());
+
+        // Act
+        var updatedFirstIndex = new CustomMappingEmployeeIndex(configuration, firstIndex.Name, m => m.Properties(p => p.Keyword(e => e.EmailAddress).IntegerNumber(e => e.Age)));
+        await updatedFirstIndex.ConfigureAsync();
+
+        // Assert
+        var fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("age"), d => d.Indices(firstIndex.Name), cancellationToken: TestCancellationToken);
+        Assert.True(fieldMapping.IsValidResponse);
+        Assert.True(fieldMapping.FieldMappings.TryGetValue(firstIndex.Name, out var indexMapping));
+        Assert.True(indexMapping.Mappings.ContainsKey("age"));
+
+        fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("age"), d => d.Indices(secondIndex.Name), cancellationToken: TestCancellationToken);
+        Assert.True(fieldMapping.IsValidResponse);
+        Assert.False(fieldMapping.FieldMappings.TryGetValue(secondIndex.Name, out indexMapping) && indexMapping.Mappings.ContainsKey("age"));
+    }
+
+    [Fact]
     public async Task WillWarnWhenAttemptingToChangeFieldMappingType()
     {
         var index1 = new VersionedEmployeeIndex(_configuration, 1, null, m => m.Properties(p => p.Keyword(e => e.EmailAddress)));
