@@ -105,6 +105,73 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal(retries * 3, Log.LogEntries.Count(l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"of {retries} in ")));
     }
 
+    [Theory]
+    [InlineData(ChangeType.Added, 1)]
+    [InlineData(ChangeType.Saved, 1)]
+    [InlineData(ChangeType.Removed, 1)]
+    [InlineData(ChangeType.Added, 2)]
+    [InlineData(ChangeType.Saved, 2)]
+    [InlineData(ChangeType.Removed, 2)]
+    public async Task WriteAsync_WhenIndexIsBlockedForAMoment_Succeeds(ChangeType changeType, int count)
+    {
+        // Arrange
+        var employees = Enumerable.Range(0, count).Select(_ => NewEmployee("one")).ToList();
+        if (changeType is not ChangeType.Added)
+            await _repository.AddAsync(employees);
+        await BlockWritesAsync(true);
+
+        // Act
+        var write = changeType switch
+        {
+            ChangeType.Added => _repository.AddAsync(employees),
+            ChangeType.Saved => _repository.SaveAsync(employees),
+            _ => _repository.RemoveAsync(employees)
+        };
+        await Task.Delay(500, TestCancellationToken);
+        Assert.False(write.IsCompleted);
+        await BlockWritesAsync(false);
+        await write;
+
+        // Assert
+        Assert.Equal(changeType is ChangeType.Removed ? 0 : count, (await _repository.GetByIdsAsync(new Ids(employees.Select(e => e.Id)), o => o.Cache(false))).Count);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task SaveAsync_WhenIndexStaysBlocked_ThrowsAfterRetries(int count)
+    {
+        // Arrange
+        var employees = Enumerable.Range(0, count).Select(_ => NewEmployee("one")).ToList();
+        await _repository.AddAsync(employees);
+        await BlockWritesAsync(true);
+        string path = count is 1 ? "/_doc/" : "/_bulk";
+        var method = count is 1 ? HttpMethod.PUT : HttpMethod.POST;
+        int requests = _invoker.CountRequests(method, path);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employees, o => o.Retry(2)));
+
+        // Assert
+        Assert.Contains("index write (api)", exception.Message);
+        Assert.Equal(3, _invoker.CountRequests(method, path) - requests);
+    }
+
+    [Theory]
+    [InlineData("security_exception", "action [indices:data/write/index] is unauthorized for user [app]")]
+    [InlineData("cluster_block_exception", "index [employees] blocked by: [FORBIDDEN/5/index read-only (api)];")]
+    public async Task SaveAsync_WhenForbidden_DoesNotRetry(string type, string reason)
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 403, $$"""{"error":{"type":"{{type}}","reason":"{{reason}}"},"status":403}""");
+        int requests = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employee));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - requests);
+    }
+
     [Fact]
     public async Task SaveAsync_WhenGatewayReturns503_DoesNotRetry()
     {
@@ -706,6 +773,12 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     {
         var changed = EmployeeGenerator.Generate(employee.Id, name);
         var response = await _client.IndexAsync(changed, i => i.Index(_configuration.Employees.Name).Id(changed.Id), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+    }
+
+    private async Task BlockWritesAsync(bool isBlocked)
+    {
+        var response = await _client.Indices.PutSettingsAsync(_configuration.Employees.Name, r => r.Settings(s => s.Blocks(b => b.Write(isBlocked))), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 

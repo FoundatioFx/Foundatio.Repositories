@@ -486,9 +486,10 @@ catch (DuplicateDocumentException ex)
 
 ### Automatic Retry Behavior
 
-`AddAsync`, `SaveAsync` and `RemoveAsync` send a document again when Elasticsearch rejects it because of load, for one document or many:
+`AddAsync`, `SaveAsync` and `RemoveAsync` send a document again when Elasticsearch rejects it because of load or a write block, for one document or many:
 
 - **HTTP 429**, and **HTTP 503** reported by Elasticsearch itself, are retried up to 10 times. In a batch, only the rejected documents are sent again.
+- **An index that is blocked for writes** (`index.blocks.write`) is retried the same way, because the block can end at any moment, for example when a reindex finishes. If the block stays, the write fails after the retries, several seconds later, instead of at once. Other blocks and missing permissions fail at once.
 - The wait doubles from 50 ms up to 2 seconds, partly random so that writers don't all retry together. With the default, the waits add up to about 6 to 11 seconds. The time each request takes comes on top.
 - The first retry is always sent. The others only start within **30 seconds** of the first request, even if retries are left. Elasticsearch can hold a request for a minute before it reports unavailable shards, so after such a request there is one more attempt.
 - `o.Retry(n)` changes the number of retries, not the time limit. `o.Retry(0)` fails right away.

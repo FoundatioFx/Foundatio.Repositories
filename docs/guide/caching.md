@@ -185,7 +185,7 @@ When a write fails for some or all of its documents, each one is handled by what
 |-----------------|--------------|
 | Succeeded | Added to cache (freshest data available) |
 | Conflict (409) | Cache entry **removed**, because Elasticsearch has a different version than the one you wrote |
-| Rejected because of load (429, or 503 from Elasticsearch) | Cache entry **unchanged**, because nothing was written |
+| Rejected because of load (429, or 503 from Elasticsearch) or a write block | Cache entry **unchanged**, because nothing was written |
 | Any other failure, such as a timeout | Cache entry **removed**, because Elasticsearch may have applied the write before the response was lost |
 
 Entries are removed through `InvalidateCacheAsync(documents)`, so an override clears its custom keys too. If that fails, the error is logged, and you still get the exception for the failed write. No events or notifications are sent for documents that failed, so other processes with a local cache can keep a stale copy of a timed-out write until it expires.

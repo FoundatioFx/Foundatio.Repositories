@@ -14,7 +14,7 @@ internal enum WriteStatus
     /// <summary>Any failure not listed below. The write may have been applied, for example when the request timed out.</summary>
     Failed,
 
-    /// <summary>Elasticsearch turned the write away because of load, so it is safe to send again.</summary>
+    /// <summary>Elasticsearch turned the write away because of load or a write block, so it is safe to send again.</summary>
     Rejected,
 
     /// <summary>The ID is taken (create), or the stored document is not the version the write was based on.</summary>
@@ -80,6 +80,8 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
         var status = httpStatus switch
         {
             400 when errorType is "o_c_c_not_supported_exception" or "occ_not_supported_exception" => WriteStatus.VersioningNotSupported,
+            // A reindex blocks the old index for a moment, until the alias points to the new one.
+            403 when errorType is "cluster_block_exception" && reason?.Contains("index write (api)") is true => WriteStatus.Rejected,
             409 => WriteStatus.Conflict,
             429 => WriteStatus.Rejected,
             // A gateway can also answer 503, after Elasticsearch may have applied the write.

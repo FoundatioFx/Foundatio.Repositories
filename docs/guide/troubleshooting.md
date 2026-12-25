@@ -498,7 +498,7 @@ curl http://localhost:9200/employees/_stats
 | `version_conflict_engine_exception` | Concurrent modification | Implement retry or skip version check |
 | `search_phase_execution_exception` | Query error | Check query syntax |
 | `circuit_breaking_exception` | Memory limit | Reduce batch size |
-| `cluster_block_exception` | Cluster read-only | Check disk space |
+| `cluster_block_exception` | Cluster read-only, or the index is blocked for writes | Check disk space and the `index.blocks` settings |
 | `es_rejected_execution_exception` ("rejected execution of coordinating operation") | Indexing pressure limit exceeded, often during reindex of large documents | Lower `ReindexBatchSize`/`ReindexRequestsPerSecond`, see [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) |
 
 ## Repository Exception Types
@@ -518,7 +518,7 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 
 When `AddAsync`, `SaveAsync` or `RemoveAsync` is called with multiple documents, some may succeed and others may fail. The repository:
 
-1. **Removes conflicting and failed documents from the cache** — the stored document may differ from the cached one, because someone else wrote it or because a write that timed out was applied anyway. Documents rejected because of load were never written, so their entries stay.
+1. **Removes conflicting and failed documents from the cache** — the stored document may differ from the cached one, because someone else wrote it or because a write that timed out was applied anyway. Documents rejected because of load or a write block were never written, so their entries stay.
 2. **Processes all successes** — fires events, populates cache, sends notifications.
 3. **Throws a typed exception** — `DuplicateDocumentException` for an add where every failure is a duplicate, `VersionConflictDocumentException` for a save or remove with a conflict, otherwise usually `DocumentException`. The message counts the failures of each kind.
 
@@ -544,6 +544,7 @@ catch (VersionConflictDocumentException ex)
 
 - **HTTP 429** (Too Many Requests) — retried with exponential backoff
 - **HTTP 503** (Service Unavailable) — retried with exponential backoff if Elasticsearch reported it. The repository doesn't retry a 503 from a gateway or proxy, because the write may have been applied. The Elasticsearch client does send it to the next node when it is configured with several nodes
+- **HTTP 403** (Forbidden) — retried with exponential backoff only if the index is blocked for writes (`index.blocks.write`). Missing permissions and other blocks are **not** retried
 - **HTTP 409** (Version Conflict) — **not** retried; the caller must handle conflict resolution
 - `DuplicateDocumentException` — **not** retried
 

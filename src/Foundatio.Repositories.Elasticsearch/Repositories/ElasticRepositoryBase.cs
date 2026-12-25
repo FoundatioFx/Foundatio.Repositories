@@ -2004,7 +2004,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     }
 
     /// <summary>
-    /// Sends the documents, then resends the ones Elasticsearch rejected because of load, up to <paramref name="retries"/> times
+    /// Sends the documents, then resends the ones Elasticsearch rejected, up to <paramref name="retries"/> times
     /// and for as long as <see cref="_maxWriteRetryTime"/> allows. The first retry is always sent, because Elasticsearch can take
     /// a minute to report that a shard is unavailable.
     /// Conflicts are never retried: the caller has to read the document again. Returns one result per document, in order.
