@@ -10,6 +10,7 @@ using Elastic.Clients.Elasticsearch.IndexManagement;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Jobs;
 using Foundatio.Lock;
+using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Extensions;
 using Microsoft.Extensions.Logging;
@@ -78,6 +79,7 @@ public class CleanupIndexesJob : IJob
             // The client reports a request canceled by a shutdown as a failed response.
             cancellationToken.ThrowIfCancellationRequested();
             _logger.LogErrorRequest(result, "Failed to retrieve list of indexes");
+            return JobResult.FromException(result.OriginalException()!, result.GetErrorMessage("Failed to retrieve list of indexes"));
         }
 
         var indexes = new List<IndexDate>();
@@ -104,6 +106,9 @@ public class CleanupIndexesJob : IJob
         _logger.LogInformation("Selected {IndexCount} indexes for deletion", indexesToDelete.Count);
 
         bool shouldContinue = true;
+        bool gotEveryLock = true;
+        var deletedIndexes = new List<string>();
+        var failedIndexes = new List<string>();
         foreach (var oldIndex in indexesToDelete)
         {
             if (!shouldContinue)
@@ -125,30 +130,43 @@ public class CleanupIndexesJob : IJob
 
                     if (response.IsValidResponse)
                     {
+                        deletedIndexes.Add(oldIndex.Index);
                         await OnIndexDeleted(oldIndex.Index, sw.Elapsed).AnyContext();
+                    }
+                    else if (response.ApiCallDetails.HttpStatusCode is 404)
+                    {
+                        // Another instance can delete the index while this one waits for the lock.
+                        _logger.LogInformation("Index {OldIndex} was already deleted", oldIndex.Index);
                     }
                     else
                     {
                         // The client reports a request canceled by a shutdown as a failed response.
                         cancellationToken.ThrowIfCancellationRequested();
                         shouldContinue = await OnIndexDeleteFailure(oldIndex.Index, sw.Elapsed, response, null).AnyContext();
+                        failedIndexes.Add(oldIndex.Index);
                     }
                 }, TimeSpan.FromMinutes(30), cancellationToken).AnyContext();
 
                 if (!gotLock)
                     cancellationToken.ThrowIfCancellationRequested();
+
+                gotEveryLock &= gotLock;
             }
             catch (Exception ex)
             {
                 sw.Stop();
                 cancellationToken.ThrowIfCancellationRequested();
+                failedIndexes.Add(oldIndex.Index);
                 shouldContinue = await OnIndexDeleteFailure(oldIndex.Index, sw.Elapsed, null, ex).AnyContext();
             }
         }
 
-        await OnCompleted(indexesToDelete.Select(i => i.Index).ToList(), sw.Elapsed).AnyContext();
+        await OnCompleted(deletedIndexes, sw.Elapsed).AnyContext();
 
-        return JobResult.Success;
+        if (failedIndexes.Count > 0)
+            return JobResult.FailedWithMessage($"Failed to delete {failedIndexes.Count} of {indexesToDelete.Count} indexes: {String.Join(", ", failedIndexes)}");
+
+        return gotEveryLock ? JobResult.Success : JobResult.CancelledWithMessage("Unable to acquire the lock to delete indexes.");
     }
 
     public virtual Task OnIndexDeleted(string indexName, TimeSpan duration)

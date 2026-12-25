@@ -156,7 +156,7 @@ public class ElasticUtility
                 return false;
 
             if (getTaskResponse.Completed)
-                return true;
+                return getTaskResponse.Error is null;
 
             await Task.Delay(interval, _timeProvider).AnyContext();
         }
@@ -220,7 +220,16 @@ public class ElasticUtility
         }
 
         // Wait for the snapshot to complete by polling until it's no longer IN_PROGRESS
-        return await WaitForSafeToSnapshotAsync(options.Repository, maxWaitTime: TimeSpan.FromHours(2)).AnyContext();
+        if (!await WaitForSafeToSnapshotAsync(options.Repository, maxWaitTime: TimeSpan.FromHours(2)).AnyContext())
+            return false;
+
+        var completedResponse = await _client.Snapshot.GetAsync(options.Repository, options.Name).AnyContext();
+        _logger.LogRequest(completedResponse);
+        if (completedResponse.IsValidResponse && completedResponse.Snapshots?.FirstOrDefault()?.State is "SUCCESS")
+            return true;
+
+        _logger.LogError("Snapshot '{SnapshotName}' in repository '{Repository}' did not succeed", options.Name, options.Repository);
+        return false;
     }
 
     /// <summary>

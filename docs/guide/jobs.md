@@ -389,6 +389,10 @@ else
 }
 ```
 
+### Job Results
+
+`SnapshotJob`, `CleanupSnapshotJob`, `CleanupIndexesJob` and `MaintainIndexesJob` return **success** when the work is done or there was nothing to do. They **fail** (or throw, which the job runner also reports as failed) when Elasticsearch refuses a request, when a snapshot ends as anything but `SUCCESS` or takes longer than an hour, or when a delete fails; the cleanup jobs try the remaining deletes first. They are **cancelled** when they didn't run: another instance held the lock, the `SnapshotJob` repository isn't configured, or the host is shutting down. `MaintainIndexesJob` only logs an expired index that it couldn't delete.
+
 ### Scheduled Execution
 
 Using Foundatio's job runner:
@@ -625,8 +629,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 
     if (lockHandle == null)
     {
-        _logger.LogInformation("Could not acquire lock, another instance is running");
-        return JobResult.Success;
+        return JobResult.CancelledWithMessage("Could not acquire lock, another instance is running");
     }
 
     await DoMaintenanceAsync(cancellationToken);
@@ -665,7 +668,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 
 ```csharp
 await using var lockHandle = await _lockProvider.AcquireAsync("job-name");
-if (lockHandle == null) return JobResult.Success;
+if (lockHandle == null) return JobResult.CancelledWithMessage("Another instance is running");
 ```
 
 ### 2. Handle Cancellation

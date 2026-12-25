@@ -56,14 +56,18 @@ public class CleanupSnapshotJob : IJob
             _repositories.Add(new RepositoryMaxAge { Name = "data", MaxAge = TimeSpan.FromDays(3) });
 
         // need retries, need check for snapshot running, use cat for snapshot names
+        var failedRepositories = new List<string>();
         foreach (var repo in _repositories)
-            await DeleteOldSnapshotsAsync(repo.Name, repo.MaxAge, cancellationToken).AnyContext();
+        {
+            if (!await DeleteOldSnapshotsAsync(repo.Name, repo.MaxAge, cancellationToken).AnyContext())
+                failedRepositories.Add(repo.Name);
+        }
 
         _logger.LogInformation("Finished snapshot cleanup");
-        return JobResult.Success;
+        return failedRepositories.Count is 0 ? JobResult.Success : JobResult.FailedWithMessage($"Failed to clean up snapshots in {String.Join(", ", failedRepositories)}");
     }
 
-    private async Task DeleteOldSnapshotsAsync(string repo, TimeSpan maxAge, CancellationToken cancellationToken)
+    private async Task<bool> DeleteOldSnapshotsAsync(string repo, TimeSpan maxAge, CancellationToken cancellationToken)
     {
         var sw = Stopwatch.StartNew();
         GetSnapshotResponse result;
@@ -78,6 +82,11 @@ public class CleanupSnapshotJob : IJob
         catch (Exception) when (cancellationToken.IsCancellationRequested)
         {
             throw new OperationCanceledException(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogErrorRequest(ex, null, "Failed to retrieve list of snapshots from {Repo} in {Duration:g}", repo, sw.Elapsed);
+            return false;
         }
         sw.Stop();
         _logger.LogRequest(result);
@@ -98,15 +107,16 @@ public class CleanupSnapshotJob : IJob
             // The client reports a request canceled by a shutdown as a failed response.
             cancellationToken.ThrowIfCancellationRequested();
             _logger.LogErrorRequest(result, "Failed to retrieve list of snapshots from {Repo} in {Duration:g}", repo, sw.Elapsed);
+            return false;
         }
 
         if (snapshots.Count == 0)
-            return;
+            return true;
 
         var oldestValidSnapshot = _timeProvider.GetUtcNow().UtcDateTime.Subtract(maxAge);
         var snapshotsToDelete = snapshots.Where(r => r.Date.IsBefore(oldestValidSnapshot)).OrderBy(s => s.Date).ToList();
         if (snapshotsToDelete.Count == 0)
-            return;
+            return true;
 
         // log that we are seeing snapshots that should have been deleted already
         var oldSnapshots = snapshots.Where(s => s.Date < oldestValidSnapshot.AddDays(-1)).Select(s => s.Name).ToList();
@@ -115,6 +125,7 @@ public class CleanupSnapshotJob : IJob
 
         _logger.LogInformation("Selected {SnapshotCount} snapshots for deletion", snapshotsToDelete.Count);
 
+        bool success = true;
         bool shouldContinue = true;
         int batchSize = snapshotsToDelete.Count > 10 ? 25 : 1;
         int batch = 0;
@@ -152,6 +163,8 @@ public class CleanupSnapshotJob : IJob
                         shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, response, null).AnyContext();
                         if (shouldContinue)
                             throw response.OriginalException() ?? new ApplicationException($"Failed deleting snapshot(s) \"{snapshotNames}\"");
+
+                        success = false;
                     }
                 }, cancellationToken).AnyContext();
                 sw.Stop();
@@ -160,11 +173,13 @@ public class CleanupSnapshotJob : IJob
             {
                 sw.Stop();
                 cancellationToken.ThrowIfCancellationRequested();
+                success = false;
                 shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, null, ex).AnyContext();
             }
         }
 
         await OnCompleted().AnyContext();
+        return success;
     }
 
     public virtual Task OnSnapshotDeleted(string snapshotName, TimeSpan duration)
