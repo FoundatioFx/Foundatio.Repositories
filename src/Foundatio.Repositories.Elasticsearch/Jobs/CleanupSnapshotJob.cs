@@ -66,11 +66,19 @@ public class CleanupSnapshotJob : IJob
     private async Task DeleteOldSnapshotsAsync(string repo, TimeSpan maxAge, CancellationToken cancellationToken)
     {
         var sw = Stopwatch.StartNew();
-        var result = await _client.Snapshot.GetAsync(
-            repo,
-            "_all",
-            d => d.RequestConfiguration(r =>
-                r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
+        GetSnapshotResponse result;
+        try
+        {
+            result = await _client.Snapshot.GetAsync(
+                repo,
+                "_all",
+                d => d.RequestConfiguration(r =>
+                    r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         sw.Stop();
         _logger.LogRequest(result);
 
@@ -86,7 +94,11 @@ public class CleanupSnapshotJob : IJob
         if (result.IsValidResponse)
             _logger.LogInformation("Retrieved list of {SnapshotCount} snapshots from {Repo} in {Duration:g}", snapshots.Count, repo, sw.Elapsed);
         else
+        {
+            // The client reports a request canceled by a shutdown as a failed response.
+            cancellationToken.ThrowIfCancellationRequested();
             _logger.LogErrorRequest(result, "Failed to retrieve list of snapshots from {Repo} in {Duration:g}", repo, sw.Elapsed);
+        }
 
         if (snapshots.Count == 0)
             return;
@@ -135,6 +147,8 @@ public class CleanupSnapshotJob : IJob
                     }
                     else
                     {
+                        // The client reports a request canceled by a shutdown as a failed response. Don't check pct: a policy timeout cancels it too.
+                        cancellationToken.ThrowIfCancellationRequested();
                         shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, response, null).AnyContext();
                         if (shouldContinue)
                             throw response.OriginalException() ?? new ApplicationException($"Failed deleting snapshot(s) \"{snapshotNames}\"");
@@ -145,6 +159,7 @@ public class CleanupSnapshotJob : IJob
             catch (Exception ex)
             {
                 sw.Stop();
+                cancellationToken.ThrowIfCancellationRequested();
                 shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, null, ex).AnyContext();
             }
         }
