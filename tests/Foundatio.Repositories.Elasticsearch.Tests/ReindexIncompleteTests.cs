@@ -464,16 +464,44 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         for (int i = 0; i < 20; i++)
             await _client.IndexAsync(new Doc(i.ToString(), "existing", LongAgo), d => d.Index(OldIndex), TestCancellationToken);
         await _client.Indices.RefreshAsync(OldIndex, cancellationToken: TestCancellationToken);
-        var earlier = await _client.ReindexAsync(d => d.Source(s => s.Indices(OldIndex).Size(1)).Dest(s => s.Index(NewIndex)).RequestsPerSecond(0.1f).WaitForCompletion(false), TestCancellationToken);
-        Assert.NotNull(earlier.Task);
+        await StartSlowReindexAsync();
 
         // Act
         await _reindexer.ReindexAsync(CreateWorkItem());
 
         // Assert
         Assert.Equal(20, await CountAsync(NewIndex));
-        var tasks = await _client.Tasks.ListAsync(d => d.Actions("*reindex"), TestCancellationToken);
-        Assert.Empty(tasks.Nodes?.Values.SelectMany(n => n.Tasks.Keys) ?? []);
+        Assert.Empty(await GetReindexTasksAsync());
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAnotherReindexStartsWithoutTheLock_CancelsItsCopy()
+    {
+        // Arrange
+        for (int i = 0; i < 20; i++)
+            await AddAsync(OldIndex, new Doc(i.ToString(), "existing", LongAgo));
+
+        // Act - the other copy starts after the last one of this reindex, and would revert later updates
+        await _reindexer.ReindexAsync(CreateWorkItem() with { DeleteOld = false }, (progress, _) => progress is 91 ? StartSlowReindexAsync() : Task.CompletedTask);
+
+        // Assert
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        Assert.Empty(await GetReindexTasksAsync());
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAnotherReindexMovedTheAlias_Throws()
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem(), (progress, _) => progress is 91 ? MoveAliasAsync(NewIndex) : Task.CompletedTask));
+
+        // Assert
+        Assert.Contains($"{OldIndex} no longer has the alias {Alias}", ex.Reason);
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        Assert.True(await ExistsAsync(OldIndex));
     }
 
     [Fact]
@@ -730,6 +758,22 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
             a => a.Remove(r => r.Alias(Alias).Index(OldIndex)),
             a => a.Add(r => r.Alias(Alias).Index(index))), TestCancellationToken);
         Assert.True(response.IsValidResponse);
+    }
+
+    /// <summary>
+    /// Starts a copy that Elasticsearch throttles so much that it would run for minutes.
+    /// </summary>
+    private async Task StartSlowReindexAsync()
+    {
+        var response = await _client.ReindexAsync(d => d.Source(s => s.Indices(OldIndex).Size(1)).Dest(s => s.Index(NewIndex)).RequestsPerSecond(0.1f).WaitForCompletion(false), TestCancellationToken);
+        Assert.NotNull(response.Task);
+    }
+
+    private async Task<IEnumerable<TaskId>> GetReindexTasksAsync()
+    {
+        var response = await _client.Tasks.ListAsync(d => d.Actions("*reindex"), TestCancellationToken);
+        Assert.True(response.IsValidResponse);
+        return response.Nodes?.Values.SelectMany(n => n.Tasks.Keys) ?? [];
     }
 
     private Task LoseReindexLockAsync() => _cache.RemoveByPrefixAsync("lock:");

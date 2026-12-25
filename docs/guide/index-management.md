@@ -1312,6 +1312,10 @@ Reindexing is protected by a distributed lock keyed on the index alias to preven
 - Both direct (`VersionedIndex.ReindexAsync`) and work-item (`ReindexWorkItemHandler`) paths use the same lock
 - Only one reindex per logical index can run at a time — subsequent version transitions wait for the current one to complete
 
+::: warning The lock only covers processes that share a cache
+The lock is kept in the `ICacheClient` that you pass to `ElasticConfiguration`. Without one, or with an `InMemoryCacheClient`, it only covers one process. If you run more than one, use a distributed cache such as Redis. Otherwise two processes can reindex the same index at the same time. The one that finishes first cancels the copies of the other, which then fails with a `ReindexIncompleteException`, but a copy that starts right after that can still replace newer documents.
+:::
+
 ### Why Alias-Only Keys
 
 Using the alias as the lock key ensures that sequential version transitions (v1→v2, then v2→v3) cannot overlap. If v2→v3 started before v1→v2 completed, v3 would contain incomplete data from v2.
