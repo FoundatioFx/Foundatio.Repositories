@@ -538,6 +538,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return results;
         }
 
+        // Leave the options as they are, because the caller may retry this page or use them for another search.
+        options = options.Clone();
         if (options.HasSearchBefore())
             options.SearchBeforeToken(previousResults.GetSearchBeforeToken(), ElasticIndex.Configuration.Serializer);
         else if (options.ShouldUseSearchAfterPaging())
@@ -549,7 +551,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             options.PointInTimeId(previousResults.GetPointInTimeId()).RepoOwnedPointInTime(isRepoOwned);
         }
 
-        options.PageNumber(!options.HasPageNumber() ? 2 : options.GetPage() + 1);
+        options.PageNumber(previousResults.Page + 1);
         return await FindAsAsync<TResult>(query, options).AnyContext();
     }
 

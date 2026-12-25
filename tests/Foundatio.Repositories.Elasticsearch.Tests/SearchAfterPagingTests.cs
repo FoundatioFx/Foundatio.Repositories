@@ -112,6 +112,7 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(names.Order(), pagedNames.Order());
+        Assert.False(await ClearScrollAsync(results.GetScrollId()));
     }
 
     [Fact]
@@ -337,6 +338,90 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal(["Daniel", "Eric", "Blake", "Charlie", "Aaron"], names);
         Assert.Equal(5, processed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAllAsync_WithSearchBeforeAndTypedSort_KeepsLaterDocuments(bool scriptSort)
+    {
+        // Arrange
+        // The query hands the same sort to every page.
+        SortOptions sort = scriptSort
+            ? new ScriptSort { Type = ScriptSortType.Number, Script = new Script { Source = "doc['age'].value" } }
+            : new GeoDistanceSort { Field = "location", Location = [GeoLocation.Text("0,0")] };
+        IRepositoryQuery<Employee> CreateQuery() => new RepositoryQuery<Employee>().AddCollectionOptionValue<IRepositoryQuery<Employee>, SortOptions>(SortQueryExtensions.SortsKey, sort);
+
+        await _employeeRepository.AddAsync(Enumerable.Range(1, 8).Select(i => EmployeeGenerator.Generate(name: $"Employee {i}", age: i, location: $"0,{i}")), o => o.ImmediateConsistency());
+        var page = await _employeeRepository.FindAsync(CreateQuery(), new CommandOptions<Employee>().PageLimit(5).SearchAfterPaging());
+        Assert.True(await page.NextPageAsync());
+        Assert.Equal("Employee 6", page.Documents.First().Name);
+        string? beforeSixth = page.GetSearchBeforeToken();
+
+        // Reading the documents first, instead of deleting by query, requires a listener.
+        _employeeRepository.DocumentsRemoved.AddHandler((_, _) => Task.CompletedTask);
+
+        // Act
+        long removed = await _employeeRepository.RemoveAllAsync(CreateQuery(), new CommandOptions<Employee>().PageLimit(2).SearchBeforeToken(beforeSixth, _serializer).ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(5, removed);
+        var remaining = await _employeeRepository.GetAllAsync();
+        Assert.Equal(["Employee 6", "Employee 7", "Employee 8"], remaining.Documents.Select(d => d.Name).Order());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(SearchAfterPagingMode.Live)]
+    [InlineData(SearchAfterPagingMode.PointInTime)]
+    public async Task FindAsync_WithOptionsOfFinishedPaging_StartsAtFirstPage(SearchAfterPagingMode? mode)
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron", "Blake", "Charlie");
+        var query = new RepositoryQuery<Employee>().SortAscending(e => e.Name);
+        var options = new CommandOptions<Employee>().PageLimit(2);
+        if (mode.HasValue)
+            options.SearchAfterPaging(mode.Value);
+
+        var results = await _employeeRepository.FindAsync(query, options);
+        Assert.True(await results.NextPageAsync());
+        Assert.False(await results.NextPageAsync());
+
+        // Act
+        results = await _employeeRepository.FindAsync(query, options);
+
+        // Assert
+        Assert.Equal(["Aaron", "Blake"], results.Documents.Select(d => d.Name));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(SearchAfterPagingMode.Live)]
+    [InlineData(SearchAfterPagingMode.PointInTime)]
+    public async Task NextPageAsync_AfterFailedPage_ReturnsSamePage(SearchAfterPagingMode? mode)
+    {
+        // Arrange
+        await AddEmployeesAsync("Aaron", "Blake", "Charlie");
+        var results = await _employeeRepository.FindAsync(q => q.SortAscending(e => e.Name), o => mode.HasValue ? o.PageLimit(1).SearchAfterPaging(mode.Value) : o.PageLimit(1));
+        bool shouldFail = true;
+        _employeeRepository.BeforeQuery.AddHandler((_, _) =>
+        {
+            if (!shouldFail)
+                return Task.CompletedTask;
+
+            shouldFail = false;
+            throw new InvalidOperationException("BeforeQuery failed");
+        });
+        await Assert.ThrowsAnyAsync<Exception>(() => results.NextPageAsync());
+
+        // Act
+        Assert.True(await results.NextPageAsync());
+
+        // Assert
+        Assert.Equal("Blake", Assert.Single(results.Documents).Name);
+        Assert.Equal(2, results.Page);
+        Assert.True(await results.NextPageAsync());
+        Assert.Equal("Charlie", Assert.Single(results.Documents).Name);
     }
 
     [Fact]

@@ -1398,8 +1398,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (!ElasticIndex.HasMultipleIndexes)
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
 
-        // Paging stores its cursor in the options, so don't leave it in the caller's.
-        options = ConfigureOptions(options?.As<T>().Clone());
+        options = ConfigureOptions(options?.As<T>());
         if (!options.ShouldUseSnapshotPaging())
             options.SearchAfterPaging();
         if (!options.HasPageLimit())

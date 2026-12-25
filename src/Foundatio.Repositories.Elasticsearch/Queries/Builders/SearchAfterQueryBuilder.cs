@@ -297,7 +297,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                 // Reverse sort orders if searching before
                 if (ctx.Options.HasSearchBefore())
                 {
-                    sortFields = sortFields.Select(s => s.ReverseOrder()!).ToList();
+                    sortFields = sortFields.Select(s => CopyTypedSort(s).ReverseOrder()!).ToList();
                 }
             }
 
@@ -308,6 +308,38 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             }
 
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Resolving the field names already copied the field sorts. The other sorts still belong to the query, which later pages use again.
+        /// </summary>
+        private static SortOptions CopyTypedSort(SortOptions sort)
+        {
+            if (sort.GeoDistance is { } distance)
+            {
+                return new GeoDistanceSort
+                {
+                    DistanceType = distance.DistanceType,
+                    Field = distance.Field,
+                    IgnoreUnmapped = distance.IgnoreUnmapped,
+                    Location = distance.Location,
+                    Mode = distance.Mode,
+                    Nested = distance.Nested,
+                    Order = distance.Order,
+                    Unit = distance.Unit
+                };
+            }
+
+            if (sort.Script is { } script)
+                return new ScriptSort { Mode = script.Mode, Nested = script.Nested, Order = script.Order, Script = script.Script, Type = script.Type };
+
+            if (sort.Score is { } score)
+                return new SortOptions { Score = new ScoreSort { Order = score.Order } };
+
+            if (sort.Doc is { } doc)
+                return new SortOptions { Doc = new ScoreSort { Order = doc.Order } };
+
+            return sort;
         }
     }
 }

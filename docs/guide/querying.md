@@ -376,7 +376,7 @@ do
 ```
 
 To continue from another request or process, pass the scroll id instead of calling `NextPageAsync`. Elasticsearch keeps the
-page size of the first request. Stop at the first page without documents:
+page size of the first request. Stop at the first page without documents, which also closes the snapshot:
 
 ```csharp
 var nextResults = await repository.FindAsync(query, o => o.SnapshotPagingScrollId(scrollId));
