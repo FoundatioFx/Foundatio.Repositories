@@ -467,7 +467,9 @@ BeforeQuery.AddHandler((sender, args) =>
 });
 ```
 
-Operations by ID, such as `GetByIdAsync` and `PatchAsync`, read the documents directly and don't apply this filter. Check the tenant yourself before you use an ID that came from a user.
+::: warning
+This is not an access check for operations by ID. `GetByIdAsync`, `SaveAsync`, `RemoveAsync` and most patches by ID go straight to the document and don't run `BeforeQuery` handlers. Check the tenant yourself before you use an ID that came from a user. See [Patch by IDs](/guide/patch-operations#patch-by-ids) for the few patches that do run them.
+:::
 
 ## Next Steps
 

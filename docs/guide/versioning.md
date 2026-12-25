@@ -125,8 +125,8 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 - **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID that don't use the resilience policy**: documents rejected with 429 or 503, or because the index is blocked for writes and no version is checked. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
-- **Several IDs with JsonPatch, ActionPatch or pipeline Partial**: version conflicts. The documents that conflicted are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds.
-- **ScriptPatch with a default pipeline**: version conflicts, with the same default and delay. The index is refreshed first, because update-by-query finds the document by searching.
+- **Several IDs with JsonPatch, ActionPatch or pipeline Partial**: version conflicts. The documents that conflicted are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
+- **ScriptPatch with a default pipeline**: version conflicts, with the same default, delay and time limit. The index is refreshed first, because update-by-query finds the document by searching.
 - **Resilience policy** (one ID with JsonPatch, ActionPatch or pipeline Partial): the whole fetch, change and write, after a conflict, a rejection or another error. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
 - **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
 
