@@ -29,10 +29,10 @@ namespace Foundatio.Repositories
         /// the document is omitted, which looks the same as a document that does not exist.
         /// </summary>
         /// <remarks>
-        /// Documents that do not exist are still omitted. For time-series and parent/child repositories the error is thrown
-        /// only when the fallback search does not find the document. The fallback search must also be complete: an unavailable
-        /// index, a failed shard or a timeout throws. If it is, a daily or monthly index that does not exist counts as a
-        /// missing document, not as an error. Documents already in the cache are returned without a read.
+        /// Documents that do not exist are still omitted, and so are IDs whose index does not exist. For time-series and
+        /// parent/child repositories the error is thrown only when the fallback search does not find the document. The fallback
+        /// search must also be complete: an unavailable index, a failed shard or a timeout throws. Documents already in the
+        /// cache are returned without a read. Removing documents by ID always behaves as if this option is on.
         /// </remarks>
         public static T ThrowOnMultiGetErrors<T>(this T options, bool enabled = true) where T : ICommandOptions
         {
@@ -52,7 +52,7 @@ namespace Foundatio.Repositories
 
         /// <summary>
         /// Starts at the first page and pages by offset, so the search leaves nothing open on the server. Clears the paging mode
-        /// and position that the caller set or that a previous search left in the options, and turns off async search.
+        /// and position that the caller set or that a previous search left in the options, and doesn't start an async search.
         /// </summary>
         internal static T PlainPaging<T>(this T options) where T : ICommandOptions
         {

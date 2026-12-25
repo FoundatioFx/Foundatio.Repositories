@@ -2198,6 +2198,96 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Duplicate add took {sw.Elapsed}, suggesting it was retried");
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    public async Task RemoveAsync_WithSoftDeletedDocuments_RemovesThemAndTheirCacheEntries(int count, bool isCached)
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(count);
+        employees.ForEach(e => e.IsDeleted = true);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var ids = new Ids(employees.Select(e => e.Id));
+        if (isCached)
+            await _employeeRepository.GetByIdsAsync(ids, o => o.Cache().IncludeSoftDeletes());
+
+        var events = new List<string>();
+        _employeeRepository.DocumentsRemoving.AddSyncHandler((_, args) => events.AddRange(args.Documents.Select(d => $"removing {d.Id}")));
+        _employeeRepository.DocumentsRemoved.AddSyncHandler((_, args) => events.AddRange(args.Documents.Select(d => $"removed {d.Id}")));
+        _messageBus.ResetMessagesSent();
+
+        // Act
+        await _employeeRepository.RemoveAsync(ids);
+
+        // Assert
+        Assert.Empty(await _employeeRepository.GetByIdsAsync(ids, o => o.IncludeSoftDeletes()));
+        Assert.Empty(await _employeeRepository.GetByIdsAsync(ids, o => o.ReadCache().IncludeSoftDeletes()));
+        Assert.Equal(employees.SelectMany(e => new[] { $"removing {e.Id}", $"removed {e.Id}" }).Order(), events.Order());
+        Assert.Equal(count, _messageBus.MessagesSent);
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithDeletedOnlyMode_KeepsActiveDocuments()
+    {
+        // Arrange
+        var active = EmployeeGenerator.Generate();
+        var restored = EmployeeGenerator.Generate();
+        var deleted = EmployeeGenerator.Generate();
+        restored.IsDeleted = deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync([active, restored, deleted], o => o.ImmediateConsistency());
+        var ids = new Ids(active.Id, restored.Id, deleted.Id);
+
+        // Restore a document behind the repository's back, so its cache entry still says that it is deleted.
+        await _employeeRepository.GetByIdsAsync(ids, o => o.Cache().IncludeSoftDeletes());
+        var response = await _client.UpdateAsync<Employee, object>(_configuration.Employees.Name, restored.Id, u => u.Doc(new { isDeleted = false }), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Act
+        await _employeeRepository.RemoveAsync(ids, o => o.SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
+
+        // Assert
+        var remaining = await _employeeRepository.GetByIdsAsync(ids, o => o.IncludeSoftDeletes());
+        Assert.Equal(new[] { active.Id, restored.Id }.Order(), remaining.Select(e => e.Id).Order());
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithUnreadableDocument_ThrowsWithoutRemovingAnything()
+    {
+        // Arrange: no node matches the allocation rule, so the shard stays unassigned and its documents can't be read.
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var unreadableDate = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        string unreadableId = ObjectId.GenerateNewId(unreadableDate).ToString();
+        var response = await _client.Indices.CreateAsync("daily-logevents-v1-2001.01.01", i => i
+            .Settings(s => s.NumberOfShards(1).NumberOfReplicas(0).AddOtherSetting("index.routing.allocation.require._name", "none"))
+            .Aliases(a => a.Add("daily-logevents-2001.01.01", _ => { }))
+            .WaitForActiveShards(0), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        bool isRemoving = false;
+        _dailyRepository.DocumentsRemoving.AddSyncHandler((_, _) => isRemoving = true);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.RemoveAsync(new Ids(log.Id, unreadableId)));
+
+        // Assert
+        Assert.Contains(unreadableId, exception.Message);
+        Assert.False(isRemoving);
+        Assert.Equal(log, await _dailyRepository.GetByIdAsync(log.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithMissingIndex_Succeeds()
+    {
+        // Arrange: daily indexes are only created when a document is added.
+        var response = await _client.Indices.DeleteAsync(_configuration.Identities.Name, TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Act & Assert
+        await _identityRepository.RemoveAsync(ObjectId.GenerateNewId().ToString());
+        await _dailyRepository.RemoveAsync(ObjectId.GenerateNewId().ToString());
+    }
+
     [Fact]
     public async Task RemoveAsync_WithSomeNonExistentIds_HandlesGracefully()
     {

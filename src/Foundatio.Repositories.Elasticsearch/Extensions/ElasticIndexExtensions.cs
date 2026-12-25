@@ -461,7 +461,7 @@ public static class ElasticIndexExtensions
     }
 
     /// <summary>
-    /// Gets the items Elasticsearch could not read, or <c>null</c> when there are none. A missing document is not an error.
+    /// Gets the items Elasticsearch could not read, or <c>null</c> when there are none. A missing document or index is not an error.
     /// </summary>
     internal static List<MultiGetError>? GetItemErrors<T>(this MultiGetResponse<T> response) where T : class
     {
@@ -469,7 +469,7 @@ public static class ElasticIndexExtensions
         foreach (var doc in response.Docs)
         {
             var error = doc.Match<MultiGetError?>(static _ => null, static e => e);
-            if (error is not null)
+            if (error is not null && error.Error?.Type is not "index_not_found_exception")
                 (errors ??= []).Add(error);
         }
 

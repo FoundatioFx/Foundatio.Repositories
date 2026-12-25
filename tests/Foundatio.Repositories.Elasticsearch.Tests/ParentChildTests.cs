@@ -368,11 +368,34 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
 
         var closeResponse = await _client.Indices.CloseAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
         Assert.True(closeResponse.IsValidResponse, closeResponse.DebugInformation);
-        Assert.Empty(await repository.GetByIdsAsync([child.Id]));
+        Assert.Empty(await repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors(false)));
         await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+        await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAsync(child.Id));
 
-        await _client.Indices.DeleteAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
-        await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+        // Without an index there are no documents.
+        var deleteResponse = await _client.Indices.DeleteAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
+        Assert.True(deleteResponse.IsValidResponse, deleteResponse.DebugInformation);
+        Assert.Empty(await repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+        await repository.RemoveAsync(child.Id);
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithSoftDeletedParentAndChildAndNoRouting_RemovesChild()
+    {
+        // Arrange: without routing, only a search can find the child.
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        var parent = ParentGenerator.Default;
+        parent.IsDeleted = true;
+        await _parentRepository.AddAsync(parent, o => o.ImmediateConsistency());
+        var child = ChildGenerator.Default;
+        child.IsDeleted = true;
+        await repository.AddAsync(child, o => o.ImmediateConsistency());
+
+        // Act
+        await repository.RemoveAsync(child.Id);
+
+        // Assert
+        Assert.Null(await repository.GetByIdAsync(new Id(child.Id, parent.Id), o => o.IncludeSoftDeletes()));
     }
 
     [Fact]

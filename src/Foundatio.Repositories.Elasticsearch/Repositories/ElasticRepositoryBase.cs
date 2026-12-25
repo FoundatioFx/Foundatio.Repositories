@@ -682,12 +682,18 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             throw new ArgumentNullException(nameof(ids));
 
         options = ConfigureOptions(options?.As<T>());
-        if (IsCacheEnabled)
-            options = options.ReadCache();
+
+        // Only the documents that this read returns are removed, so by default it includes soft-deleted ones and it never skips any silently.
+        // If the caller chose a mode, an outdated cache entry could select the wrong document, so the cache isn't used.
+        var softDeleteMode = options.GetSoftDeleteMode(SoftDeleteQueryMode.All);
+        var readOptions = options.Clone()
+            .SoftDeleteMode(softDeleteMode)
+            .ReadCache(softDeleteMode is SoftDeleteQueryMode.All)
+            .ThrowOnMultiGetErrors();
 
         // TODO: If not OriginalsEnabled then just delete by id
         // TODO: Delete by id using GetIndexById and id.Routing if its a child doc
-        var documents = await GetByIdsAsync(ids, options).AnyContext();
+        var documents = await GetByIdsAsync(ids, readOptions).AnyContext();
         if (documents == null)
             return;
 

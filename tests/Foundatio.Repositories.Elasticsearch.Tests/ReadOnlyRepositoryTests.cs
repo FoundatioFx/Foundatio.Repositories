@@ -914,7 +914,7 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         await CloseIndexAsync(_configuration.Identities.Name);
 
         // The custom key misses, so the ID is read from the closed index.
-        Assert.Empty(await _identityRepository.GetByIdsAsync([identity.Id], o => o.Cache("custom")));
+        Assert.Empty(await _identityRepository.GetByIdsAsync([identity.Id], o => o.Cache("custom").ThrowOnMultiGetErrors(false)));
 
         // The document cached by ID before the failure is still there.
         Assert.Equal(identity, await _identityRepository.GetByIdAsync(identity.Id, o => o.Cache()));
@@ -961,6 +961,28 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetByIdsAsync_WithMissingIndexAndThrowOnMultiGetErrors_ReturnsNoDocuments()
+    {
+        // Daily indexes are only created when a document is added.
+        var response = await _client.Indices.DeleteAsync(_configuration.Identities.Name, TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        Assert.Empty(await _identityRepository.GetByIdsAsync([GenerateLogId(2000)], o => o.ThrowOnMultiGetErrors()));
+        Assert.Empty(await _dailyRepository.GetByIdsAsync([GenerateLogId(2000)], o => o.ThrowOnMultiGetErrors()));
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithFallbackSearchOfMissingAndExistingIndexesAndThrowOnMultiGetErrors_Throws()
+    {
+        var log = await AddOutOfSyncLogAsync(2000);
+        _dailyRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Index(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow));
+
+        // Elasticsearch rejects the whole search because yesterday has no index, so the document in today's index isn't found.
+        await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors()));
+        Assert.Equal(log, Assert.Single(await _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors(false))));
+    }
+
+    [Fact]
     public async Task GetByIdsAsync_WithUnreadableDailyIndexAndThrowOnMultiGetErrors_ThrowsOnlyWhenFallbackMissesDocument()
     {
         var outOfSyncLog = await AddOutOfSyncLogAsync(2000);
@@ -984,7 +1006,7 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         var log = await AddOutOfSyncLogAsync(2000);
         await CreateUnavailableIndexAsync("daily-logevents-v1-2001.01.01", _configuration.DailyLogEvents.Name);
 
-        Assert.Equal(log, Assert.Single(await _dailyRepository.GetByIdsAsync([log.Id])));
+        Assert.Equal(log, Assert.Single(await _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors(false))));
     }
 
     [Fact]

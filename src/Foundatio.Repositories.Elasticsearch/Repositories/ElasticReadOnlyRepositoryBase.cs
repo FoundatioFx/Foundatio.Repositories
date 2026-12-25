@@ -9,6 +9,7 @@ using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.MGet;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.QueryDsl;
+using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Caching;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
@@ -222,13 +223,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         IRepositoryQuery? searchQuery = null;
         ICommandOptions? searchOptions = null;
         if (itemsToFind.Count > 0 && (HasParent || ElasticIndex.HasMultipleIndexes))
-        {
             (searchQuery, searchOptions) = await FindRemainingItemsAsync(itemsToFind, hits, options).AnyContext();
-
-            // The search was complete, so a document that it didn't find isn't in another index and doesn't exist.
-            if (options.ShouldThrowOnMultiGetErrors())
-                itemErrors?.RemoveAll(e => e.Error?.Type is "index_not_found_exception");
-        }
 
         if (itemErrors is { Count: > 0 })
         {
@@ -297,6 +292,14 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         // A document with routing can also be requested by its ID alone.
         itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
         itemsToFind.Remove(new Id(hit.Id!));
+    }
+
+    /// <summary>
+    /// A missing index has no documents. When a search of several indexes fails because one is missing, the others weren't searched either.
+    /// </summary>
+    private bool IsOnlyIndexMissing(ElasticsearchResponse response, IRepositoryQuery query)
+    {
+        return response.ElasticsearchServerError?.Error?.Type is "index_not_found_exception" && ElasticIndex.GetIndexesByQuery(query).Length is 1;
     }
 
     private static string GetMultiGetErrorMessage(IReadOnlyCollection<MultiGetError> errors)
@@ -567,7 +570,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             {
                 var response = await _client.SearchAsync<TResult>(searchDescriptor).AnyContext();
                 _logger.LogRequest(response, options.GetQueryLogLevel());
-                result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+                result = IsOnlyIndexMissing(response, query)
+                    ? new FindResults<TResult>()
+                    : response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
             }
         }
 
