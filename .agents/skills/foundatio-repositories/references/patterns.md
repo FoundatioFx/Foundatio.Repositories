@@ -290,7 +290,7 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 After adding a mapping for a previously unmapped field, only **newly saved/indexed documents** will be searchable on that field. To make existing documents searchable:
 
 - **Foundatio migration** -- create a `MigrationBase` subclass that uses `PatchAllAsync` or `BatchProcessAsync` to touch all affected documents (recommended for production).
-- **`PatchAllAsync`** with a script that leaves field values unchanged but still writes (for example, `ctx._source.id = ctx._source.id`). Do not set `ctx.op = 'noop'`, which skips reindexing.
+- **`PatchAllAsync`** with a script that leaves field values unchanged but still writes (for example, `ctx._source.id = ctx._source.id;`). Do not set `ctx.op = 'noop'`, which skips reindexing.
 - **Elasticsearch Update By Query API** with no script: `POST /{index}/_update_by_query` re-indexes every document in place.
 
 For `DailyIndex`/`MonthlyIndex`, you must also apply the mapping to existing physical indexes before the update-by-query will help.
