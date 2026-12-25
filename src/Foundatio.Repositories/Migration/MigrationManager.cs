@@ -44,21 +44,23 @@ public class MigrationManager
     }
 
     /// <summary>
-    /// Adds every migration in the loaded assemblies. Each one must be registered in dependency injection by its own type.
+    /// Adds every public migration in the loaded assemblies. Each one must be registered in dependency injection by its own type.
     /// </summary>
     /// <exception cref="ReflectionTypeLoadException">Some types can't be loaded in an assembly that has migrations, so one could be missed.</exception>
     public void AddMigrationsFromLoadedAssemblies()
     {
-        AddMigration(GetCandidateAssemblies().SelectMany(GetMigrationTypes).ToList());
+        AddMigration(GetCandidateAssemblies().SelectMany(GetMigrationTypesOrSkipAssembly).ToList());
     }
 
     /// <summary>
-    /// Adds every migration in the assembly. Each one must be registered in dependency injection by its own type.
+    /// Adds every public migration in the assembly. Each one must be registered in dependency injection by its own type.
     /// </summary>
     /// <exception cref="ReflectionTypeLoadException">Some types in the assembly can't be loaded, so a migration could be missed.</exception>
     public void AddMigrationsFromAssembly(Assembly assembly)
     {
-        AddMigration(assembly.GetTypes().Where(IsPublicMigration));
+        ArgumentNullException.ThrowIfNull(assembly);
+
+        AddMigration(GetMigrationTypes(assembly));
     }
 
     public void AddMigrationsFromAssembly<T>() where T : IMigration
@@ -98,6 +100,8 @@ public class MigrationManager
     /// </summary>
     public void AddMigration(IEnumerable<Type> migrationTypes)
     {
+        ArgumentNullException.ThrowIfNull(migrationTypes);
+
         lock (_migrations)
         {
             int count = _migrations.Count;
@@ -128,7 +132,7 @@ public class MigrationManager
     /// <remarks>
     /// Loaded assemblies are scanned for migrations only if none were added to this manager or registered in
     /// dependency injection as <see cref="IMigration"/>. On a store with no migration history, the highest version is
-    /// recorded as completed without running any versioned migrations.
+    /// recorded as completed without running any versioned migrations. Both log a warning.
     /// </remarks>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
@@ -141,6 +145,7 @@ public class MigrationManager
             var migrations = GetMigrations();
             if (migrations.Count == 0)
             {
+                _logger.LogWarning("No migrations were added or registered as IMigration, so the loaded assemblies are scanned for public ones. A migration in an assembly that isn't loaded yet will not run. Register migrations with services.AddMigrationsFromAssembly(...) instead.");
                 AddMigrationsFromLoadedAssemblies();
                 migrations = GetMigrations();
             }
@@ -148,7 +153,7 @@ public class MigrationManager
             var migrationStatus = await GetMigrationStatusAsync(migrations).AnyContext();
             if (migrationStatus.Baseline is not null)
             {
-                await _migrationStatusRepository.SaveAsync(migrationStatus.Baseline).AnyContext();
+                await SaveBaselineAsync(migrationStatus.Baseline, migrations).AnyContext();
 
                 // repeatable migrations are pending once a version is recorded
                 migrationStatus = await GetMigrationStatusAsync(migrations).AnyContext();
@@ -185,6 +190,14 @@ public class MigrationManager
         }
 
         return MigrationResult.Success;
+    }
+
+    private async Task SaveBaselineAsync(MigrationState baseline, IEnumerable<IMigration> migrations)
+    {
+        await _migrationStatusRepository.SaveAsync(baseline).AnyContext();
+
+        var versions = migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue).Select(m => m.Version).Order();
+        _logger.LogWarning("No migration history was found, so version {Version} was recorded as completed without running these versions: {SkippedVersions}. This is expected on a new store, but a store that already has data may need them.", baseline.Version, String.Join(", ", versions));
     }
 
     /// <remarks>
@@ -382,7 +395,7 @@ public class MigrationManager
             .GroupBy(m => m.GetId(), m => m.GetType())
             .FirstOrDefault(g => g.Count() > 1);
         if (duplicates is not null)
-            throw new InvalidOperationException($"Duplicate migration {duplicates.Key} detected for {GetNames(duplicates)}");
+            throw new ArgumentException($"Duplicate migration {duplicates.Key} detected for {GetNames(duplicates)}");
     }
 
     private void CheckForSkippedMigrations(IEnumerable<IMigration> migrations)
@@ -450,11 +463,16 @@ public class MigrationManager
         return found;
     }
 
-    private IEnumerable<Type> GetMigrationTypes(Assembly assembly)
+    internal static IEnumerable<Type> GetMigrationTypes(Assembly assembly)
+    {
+        return assembly.GetTypes().Where(IsPublicMigration);
+    }
+
+    private IEnumerable<Type> GetMigrationTypesOrSkipAssembly(Assembly assembly)
     {
         try
         {
-            return assembly.GetTypes().Where(IsPublicMigration);
+            return GetMigrationTypes(assembly);
         }
         catch (ReflectionTypeLoadException ex) when (!ex.Types.OfType<Type>().Any(IsPublicMigration))
         {
@@ -475,14 +493,14 @@ public class MigrationManager
         }
     }
 
-    internal static bool IsMigration(Type type)
+    private static bool IsMigration(Type type)
     {
         return type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters && typeof(IMigration).IsAssignableFrom(type);
     }
 
     private static bool IsPublicMigration(Type type)
     {
-        return !type.IsNotPublic && IsMigration(type);
+        return type.IsVisible && IsMigration(type);
     }
 
     private static bool IsEnabled(IMigration migration)

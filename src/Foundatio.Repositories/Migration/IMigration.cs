@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Diagnostics.CodeAnalysis;
-using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -95,7 +94,7 @@ public static class MigrationExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(assembly);
 
-        foreach (var migrationType in assembly.GetTypes().Where(t => t.IsVisible && MigrationManager.IsMigration(t)))
+        foreach (var migrationType in MigrationManager.GetMigrationTypes(assembly))
             services.TryAddEnumerable(ServiceDescriptor.Singleton(typeof(IMigration), migrationType));
 
         return services;

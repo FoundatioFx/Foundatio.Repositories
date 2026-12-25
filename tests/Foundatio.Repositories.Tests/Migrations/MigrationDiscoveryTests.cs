@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -64,7 +65,7 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
             .AddSingleton<IMigration, OtherFirstMigration>());
 
         // Act
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.GetMigrationStatus());
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => manager.GetMigrationStatus());
 
         // Assert
         Assert.Contains(nameof(OtherFirstMigration), exception.Message);
@@ -81,7 +82,7 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
             .AddSingleton<IMigration>(new InternalMigration(type)));
 
         // Act
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.GetMigrationStatus());
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => manager.GetMigrationStatus());
 
         // Assert
         Assert.Contains(nameof(InternalMigration), exception.Message);
@@ -100,6 +101,19 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
 
         // Assert
         Assert.Equal(2, manager.Migrations.Count);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WithoutRegisteredMigrations_WarnsAboutTheScan()
+    {
+        // Arrange
+        var manager = CreateManager(new ServiceCollection());
+
+        // Act
+        await Assert.ThrowsAsync<ArgumentException>(() => manager.RunMigrationsAsync(TestCancellationToken));
+
+        // Assert
+        Assert.Single(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains("services.AddMigrationsFromAssembly"));
     }
 
     [Fact]
@@ -172,15 +186,35 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
     }
 
     [Fact]
-    public void AddMigrationsFromAssembly_WithOpenGenericMigration_IgnoresIt()
+    public void AddMigrations_WithNull_Throws()
     {
         // Arrange
+        var services = new ServiceCollection();
+        var manager = CreateManager(services);
+
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>("assembly", () => manager.AddMigrationsFromAssembly(null!));
+        Assert.Throws<ArgumentNullException>("assembly", () => services.AddMigrationsFromAssembly(null!));
+        Assert.Throws<ArgumentNullException>("migrationTypes", () => manager.AddMigration((IEnumerable<Type>)null!));
+    }
+
+    [Theory]
+    [InlineData(typeof(GenericMigration<>))]
+    [InlineData(typeof(InternalMigration))]
+    [InlineData(typeof(NestedInternalMigration))]
+    public void AddMigrationsFromAssembly_WithTypeThatIsNotAPublicMigration_IgnoresIt(Type ignoredType)
+    {
+        // Arrange
+        var assembly = new StubAssembly(typeof(FirstMigration), ignoredType);
+        var services = new ServiceCollection();
         var manager = CreateManager(new ServiceCollection().AddSingleton<FirstMigration>());
 
         // Act
-        manager.AddMigrationsFromAssembly(new StubAssembly(typeof(FirstMigration), typeof(GenericMigration<>)));
+        services.AddMigrationsFromAssembly(assembly);
+        manager.AddMigrationsFromAssembly(assembly);
 
         // Assert
+        Assert.Equal(typeof(FirstMigration), Assert.Single(services).ImplementationType);
         Assert.IsType<FirstMigration>(Assert.Single(manager.Migrations));
     }
 
