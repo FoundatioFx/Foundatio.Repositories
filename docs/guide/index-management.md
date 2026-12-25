@@ -169,7 +169,7 @@ If a document's date is older than `MaxIndexAge`, `EnsureDateIndexAsync` throws 
 
 Reads resolve differently depending on whether you look up a single document or run a query:
 
-- **Single-document lookups** (`GetByIdAsync`, `ExistsAsync`, and id-based `PatchAsync` / `RemoveAsync`) route directly to **one** dated alias by parsing the ObjectId in the id back into its creation date. This avoids scanning every period. If the document is not found there and the index has multiple partitions, the repository falls back to a query across the umbrella alias.
+- **Single-document lookups** (`GetByIdAsync`, `ExistsAsync`, and id-based `PatchAsync` / `RemoveAsync`) route directly to **one** dated alias by parsing the ObjectId in the id back into its creation date. This avoids scanning every period. `GetByIdAsync` and `ExistsAsync(id)` look nowhere else, so they don't find a document that was stored under another date. `GetByIdsAsync` and `RemoveAsync(id)` then search the umbrella alias.
 - **Queries** (`FindAsync`, `CountAsync`, `PatchAllAsync`, `RemoveAllAsync`) resolve their target indexes via `GetIndexesByQuery`:
   - `.Index("name")` targets explicit index/alias names.
   - `.Index(start, end)` expands to the list of dated aliases in that range (partition pruning).
@@ -182,7 +182,7 @@ flowchart TD
         Parse --> Route["Route to dated alias\nlogs-2024.01.15"]
         Route --> Found{"Found?"}
         Found -->|Yes| Return["Return document"]
-        Found -->|"No + multiple indexes"| Umbrella1["Fallback: query umbrella alias logs"]
+        Found -->|No| Null["Return null"]
     end
 
     subgraph Query["Query (FindAsync / CountAsync)"]
@@ -321,8 +321,8 @@ public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
             // Nested objects
             .Nested(e => e.Addresses, n => n
                 .Properties(ap => ap
-                    .Keyword(a => a.City)
-                    .Keyword(a => a.Country)
+                    .Keyword("city")
+                    .Keyword("country")
                 ))
         );
 }
@@ -337,11 +337,11 @@ The `SetupDefaults()` extension configures common fields:
 ```
 
 This configures:
-- `Id` as keyword
-- `CreatedUtc` as date
-- `UpdatedUtc` as date
-- `IsDeleted` as boolean (if `ISupportSoftDeletes`)
-- `Version` as keyword (if `IVersioned`)
+- `Id`, `CreatedUtc`, `UpdatedUtc` and `IsDeleted`, for the interfaces the model implements
+- The aliases `created`, `updated` and `deleted`
+- The `idx` object for [custom fields](/guide/custom-fields)
+
+See [Elasticsearch Setup](/guide/elasticsearch-setup#setupdefaults-extension) for the types.
 
 ## Schema Versioning
 
@@ -415,7 +415,7 @@ Trigger a time-series version upgrade explicitly with `configuration.ReindexAsyn
 
 ```csharp
 // After bumping the index version (e.g. new MonthlyIndex<AuditLog>(configuration, version: 2)):
-await configuration.ReindexAsync((progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: (progress, message) =>
 {
     logger.LogInformation("Reindex {Progress:F0}%: {Message}", progress, message);
     return Task.CompletedTask;
@@ -669,7 +669,7 @@ public EmployeeIndex(IElasticConfiguration configuration)
     RenameFieldScript(2, "dept", "department");
 
     // v3 scripts (run when upgrading from v1 or v2)
-    AddReindexScript(3, "ctx._source.version = 3;");
+    AddReindexScript(3, "ctx._source.isActive = true;");
 }
 ```
 
@@ -732,7 +732,7 @@ Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when t
 Monitor reindex progress with a callback:
 
 ```csharp
-await configuration.ReindexAsync(async (progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
 {
     _logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
 
@@ -740,6 +740,8 @@ await configuration.ReindexAsync(async (progress, message) =>
     await UpdateProgressAsync(progress, message);
 });
 ```
+
+`configuration.ReindexAsync()` logs failures instead of throwing them. See [Handling Reindex Failures](/guide/jobs#handling-reindex-failures) for how to check the result.
 
 ### Throttling Reindex Load
 
@@ -837,7 +839,7 @@ When you add a new field to `ConfigureIndexMapping` on a `DailyIndex` or `Monthl
 | **Roll forward** (do nothing to old partitions) | Zero cost; new partitions pick up the mapping on creation | Feature can wait until enough data has naturally accumulated (e.g., after 7/30/90 days of retention). Best for non-critical analytics fields or gradual rollouts. |
 | **PutMapping + update-by-query on all partitions** | High I/O cost proportional to total data volume; re-indexes every document in every partition | Need the field searchable across all historical data immediately. Can saturate cluster I/O for hours. |
 | **Targeted backfill** (PutMapping + update-by-query on recent partitions only) | Moderate cost; only touches last N days/months | Need the field on recent data but older data will age out via retention anyway. |
-| **Bump version** (full reindex to new partitions) | Roughly same I/O cost as update-by-query but also doubles disk temporarily | Need a type change on an existing field, or you want a clean slate. |
+| **Bump version** (full reindex to new partitions) | Roughly same I/O cost as update-by-query, plus disk space for the partition being copied | Need a type change on an existing field, or you want a clean slate. |
 
 ::: tip Plan ahead to avoid backfill costs
 Add field mappings to `ConfigureIndexMapping` **early** — even before you write data to them. There is no cost to mapping a field you don't populate yet. This ensures all future partitions are ready when you start writing the field.
@@ -851,7 +853,7 @@ Add field mappings to `ConfigureIndexMapping` **early** — even before you writ
 
 3. **Factor retention into the decision.** If `MaxIndexAge` is 30 days and you can wait 30 days, you get full coverage for free without any backfill.
 
-4. **Update-by-query is rarely worth it at scale.** For a `DailyIndex` with 90 days retention and millions of documents per day, an update-by-query touches the same total volume as a version bump reindex. The only advantage is no temporary disk doubling — but you still pay the full I/O cost. If you're paying that cost, consider whether a version bump gives you a cleaner outcome.
+4. **Update-by-query is rarely worth it at scale.** For a `DailyIndex` with 90 days retention and millions of documents per day, an update-by-query touches the same total volume as a version bump reindex. The only advantage is that it needs no extra disk space for the partition being copied, but you still pay the full I/O cost. If you're paying that cost, consider whether a version bump gives you a cleaner outcome.
 
 5. **Targeted backfill as a middle ground.** Apply PutMapping + update-by-query to only the last N days rather than full history. Example:
 
@@ -893,7 +895,7 @@ This clears the cached server mapping and forces the next `GetMapping()` call to
 |---|---|---|
 | `ElasticMappingResolver` field cache | Until refreshed; a field that cannot be resolved triggers a reload, at most every 5 seconds | `index.MappingResolver.RefreshMapping()` |
 | `_isEnsured` flag (`Index<T>` / `VersionedIndex<T>`) | Process lifetime (one-time flag) | Deleting the index resets it; otherwise persists until app restart |
-| `_ensuredDates` (`DailyIndex<T>`) | Process lifetime per-date | Cleared on `DeleteAsync(name)` or `Dispose()`; otherwise persists until app restart |
+| `_ensuredDates` (`DailyIndex<T>`) | Process lifetime per-date | Cleared on `DeleteAsync()` or `Dispose()`; otherwise persists until app restart |
 | `ConfigureIndexesAsync` cache marker | 5 minutes (distributed via `ICacheClient`) | Automatically expires; passing the indexes explicitly (`ConfigureIndexesAsync([myIndex])`) bypasses it and the distributed lock |
 
 #### No cluster-side action needed
@@ -969,36 +971,20 @@ public sealed class LogEventIndex : DailyIndex<LogEvent>
 ```csharp
 // Index: logs-v1-2024.01.15
 // MaxIndexAge: 90 days
-// Expiration: 2024.01.15 + 90 days = 2024.04.15
+// Expiration: end of 2024.01.15 + 90 days = end of 2024.04.14
 
-// After 2024.04.15, this index is eligible for deletion
+// From 2024.04.15, this index is eligible for deletion
 ```
 
 ### Running Maintenance
 
-Call `MaintainIndexesAsync()` regularly (e.g., via a scheduled job):
+Schedule the built-in `MaintainIndexesJob`. It updates the aliases of time-series indexes and deletes expired indexes if `DiscardExpiredIndexes` is `true`:
 
 ```csharp
-// In a background job
-public class IndexMaintenanceJob : IJob
-{
-    private readonly MyElasticConfiguration _configuration;
-
-    public async Task RunAsync(CancellationToken cancellationToken)
-    {
-        // This will:
-        // 1. Update aliases for time-series indexes
-        // 2. Delete expired indexes (if DiscardExpiredIndexes = true)
-        await _configuration.MaintainIndexesAsync();
-    }
-}
+services.AddCronJob<MaintainIndexesJob>("0 * * * *");  // Every hour
 ```
 
-Or use the built-in `MaintainIndexesJob`:
-
-```csharp
-services.AddJob<MaintainIndexesJob>(o => o.ApplyDefaults<MaintainIndexesJob>());
-```
+See [Jobs](/guide/jobs) for the services it needs. Without the job, call `configuration.MaintainIndexesAsync()` regularly yourself.
 
 ### Preventing Writes to Expired Indexes
 
@@ -1111,6 +1097,8 @@ When multiple distributed processes (pods, workers, migration runners) call `Con
 4. **Configure**: The full configure and maintain pass runs on all indexes in parallel.
 5. **Set cache marker**: A 5-minute TTL marker is set in the distributed cache so subsequent callers skip.
 
+A caller waits up to one minute for the lock and then gets a `LockAcquisitionTimeoutException`.
+
 The cache marker key includes a stable hash of all index names and versions, so deploying a new configuration (adding indexes, changing versions) automatically bypasses stale markers from a previous configuration. Old markers expire naturally after 5 minutes.
 
 The marker is explicitly cleared by `DeleteIndexesAsync` and `ReindexAsync` so the next configure call re-validates after any structural change. `MaintainIndexesAsync` does not clear the marker because it does not change index structure (names or versions).
@@ -1137,7 +1125,7 @@ await configuration.MaintainIndexesAsync();
 Tasks:
 - Update aliases for time-series indexes
 - Delete expired indexes
-- Ensure index consistency
+- Create the alias of a versioned index if it is missing
 
 ### Delete Indexes
 
@@ -1152,11 +1140,11 @@ await index.DeleteAsync();
 ### Reindex
 
 ```csharp
-// Reindex all indexes
+// Reindex all outdated versioned indexes
 await configuration.ReindexAsync();
 
 // Reindex with progress callback
-await configuration.ReindexAsync(async (progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
 {
     Console.WriteLine($"{progress}%: {message}");
 });
@@ -1167,29 +1155,6 @@ await index.ReindexAsync();
 
 ## Index Properties
 
-### IIndex Interface
-
-```csharp
-public interface IIndex : IDisposable
-{
-    string Name { get; }
-    bool HasMultipleIndexes { get; }
-    IElasticQueryBuilder QueryBuilder { get; }
-    ElasticMappingResolver MappingResolver { get; }
-    ElasticQueryParser QueryParser { get; }
-    IElasticConfiguration Configuration { get; }
-
-    Task ConfigureAsync();
-    Task EnsureIndexAsync(object target);
-    Task MaintainAsync(bool includeOptionalTasks = true);
-    Task DeleteAsync();
-    Task ReindexAsync(Func<int, string, Task> progressCallbackAsync = null);
-    string CreateDocumentId(object document);
-    string[] GetIndexesByQuery(IRepositoryQuery query);
-    string GetIndex(object target);
-}
-```
-
 ### Index Properties
 
 ```csharp
@@ -1197,16 +1162,14 @@ public class Index<T>
 {
     public string Name { get; }
     public bool HasMultipleIndexes { get; }
-    public int BulkBatchSize { get; set; } = 1000;
     public int? ReindexBatchSize { get; set; }
     public float? ReindexRequestsPerSecond { get; set; }
-
-    // Query field restrictions
-    public ISet<string> AllowedQueryFields { get; }
-    public ISet<string> AllowedAggregationFields { get; }
-    public ISet<string> AllowedSortFields { get; }
 }
 ```
+
+::: warning
+`AllowedQueryFields`, `AllowedAggregationFields` and `AllowedSortFields` have no effect yet. They don't stop anyone from querying a field. `BulkBatchSize` has no effect yet either.
+:::
 
 ### VersionedIndex Properties
 

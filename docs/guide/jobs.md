@@ -272,6 +272,18 @@ public class ReindexMigration : MigrationBase
 
 ### Handling Reindex Failures
 
+`configuration.ReindexAsync()` doesn't throw when an index can't be upgraded. After its retries it logs the error and goes on with the next index. Check the result, especially in a migration, which is recorded as completed otherwise:
+
+```csharp
+await configuration.ReindexAsync();
+
+foreach (var index in configuration.Indexes.OfType<IVersionedIndex>())
+{
+    if (await index.GetCurrentVersionAsync() < index.Version)
+        throw new InvalidOperationException($"Reindex of {index.Name} did not finish.");
+}
+```
+
 Failed documents are stored in an error index for investigation:
 
 ```csharp
