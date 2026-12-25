@@ -451,8 +451,8 @@ When adding, saving or removing multiple documents in a single call, some docume
 ### How It Works
 
 1. **Successful documents are fully processed** — events are fired, cache is populated, and change notifications are sent.
-2. **Failed documents leave cache unchanged** — failed writes don't mutate Elasticsearch, so existing cache entries remain valid. Cache consistency for concurrent writes is handled by message bus notifications.
-3. **A typed exception is thrown** after all successes are processed. Its message has the number of failed documents, the IDs of the first ten and Elasticsearch's reason.
+2. **Failed documents are removed from the cache** if the stored document may differ from the cached one: after a conflict, or after a failure such as a timeout, which Elasticsearch may have applied anyway. See [Cache Behavior on Partial Failure](/guide/caching#cache-behavior-on-partial-failure).
+3. **A typed exception is thrown** after all successes are processed. Its message has the number of failed documents, the IDs of the first ten, how many failed in which way (for example `1 Conflict, 2 Failed`) and Elasticsearch's reason.
 
 Results are tracked per document, so if the same ID appears twice in one call, only the copy that was written is cached and notified.
 
@@ -460,8 +460,9 @@ Results are tracked per document, so if the same ID appears twice in one call, o
 
 | Operation | Failure Cause | Exception |
 |-----------|---------------|-----------|
-| `AddAsync` | Document ID already exists | `DuplicateDocumentException` |
-| `SaveAsync`, `RemoveAsync` | Version conflict | `VersionConflictDocumentException` |
+| `AddAsync` | Every document that failed has an ID that already exists | `DuplicateDocumentException` |
+| `AddAsync` | At least one document failed for another reason | `DocumentException` |
+| `SaveAsync`, `RemoveAsync` | At least one version conflict | `VersionConflictDocumentException` |
 | `SaveAsync`, `RemoveAsync` | The index has sequence numbers disabled, so the version can't be checked | `DocumentVersioningNotSupportedException` |
 | `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
@@ -476,8 +477,8 @@ try
 }
 catch (DuplicateDocumentException ex)
 {
-    // Some documents were added successfully (events fired, cached, notified).
-    // Duplicate documents preserve their existing cache entries (nothing was mutated).
+    // Every document that isn't a duplicate was added (events fired, cached, notified).
+    // If any had failed for another reason, this would be a DocumentException instead.
     // ex.Message contains details about which documents failed.
     _logger.LogWarning(ex, "Some documents already existed");
 }
@@ -488,8 +489,9 @@ catch (DuplicateDocumentException ex)
 `AddAsync`, `SaveAsync` and `RemoveAsync` send a document again when Elasticsearch rejects it because of load, for one document or many:
 
 - **HTTP 429**, and **HTTP 503** reported by Elasticsearch itself, are retried up to 10 times. In a batch, only the rejected documents are sent again.
-- The wait doubles from 50 ms up to 2 seconds, partly random so that writers don't all retry together. With the default, a write that keeps being rejected fails after about 6 to 11 seconds.
-- `o.Retry(n)` changes the number of retries. `o.Retry(0)` fails right away.
+- The wait doubles from 50 ms up to 2 seconds, partly random so that writers don't all retry together. With the default, the waits add up to about 6 to 11 seconds. The time each request takes comes on top.
+- No retry starts more than **30 seconds** after the first request, even if retries are left. Elasticsearch can hold a request for a minute before it reports unavailable shards, so one such request can use up the whole limit.
+- `o.Retry(n)` changes the number of retries, not the time limit. `o.Retry(0)` fails right away.
 - **Version conflicts and duplicates (409)** are **never** retried; the caller has to re-read and re-apply.
 - Timeouts and a 503 from a gateway or proxy are **not** retried here, because the write may have been applied.
 

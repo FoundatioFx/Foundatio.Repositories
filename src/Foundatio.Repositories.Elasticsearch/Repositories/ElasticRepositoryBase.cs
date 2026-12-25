@@ -31,6 +31,9 @@ namespace Foundatio.Repositories.Elasticsearch;
 
 public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T>, ISearchableRepository<T> where T : class, IIdentity, new()
 {
+    /// <summary>No retry starts later than this after the first request, because Elasticsearch can hold a request for a minute before it rejects it.</summary>
+    private static readonly TimeSpan _maxWriteRetryTime = TimeSpan.FromSeconds(30);
+
     protected readonly IMessagePublisher? _messagePublisher;
 
     protected ElasticRepositoryBase(IIndex index) : base(index)
@@ -103,6 +106,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         var results = await IndexDocumentsAsync(docs, true, options, options.GetRetryCount()).AnyContext();
 
+        await InvalidateFailedWritesAsync(docs, results).AnyContext();
+
         var successDocs = GetSuccessfulDocuments(docs, results);
         if (successDocs.Count > 0)
         {
@@ -158,6 +163,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 await ValidateAndThrowAsync(doc).AnyContext();
 
         var results = await IndexDocumentsAsync(docs, false, options, options.GetRetryCount()).AnyContext();
+
+        await InvalidateFailedWritesAsync(docs, results, originalDocuments).AnyContext();
 
         var successDocs = GetSuccessfulDocuments(docs, results);
         if (successDocs.Count > 0)
@@ -736,6 +743,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         await OnDocumentsRemovingAsync(docs, options).AnyContext();
 
         var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(), pending => DeleteDocumentsAsync(pending, options)).AnyContext();
+
+        await InvalidateFailedWritesAsync(docs, results).AnyContext();
 
         var removedDocs = GetSuccessfulDocuments(docs, results);
         if (removedDocs.Count > 0)
@@ -1895,7 +1904,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             i.Index(ElasticIndex.GetIndex(document));
 
-            if (!isCreateOperation && GetVersionToSave(document, options) is { } version)
+            if (!isCreateOperation && GetVersionToCheck(document, options) is { } version)
             {
                 i.IfPrimaryTerm(version.PrimaryTerm);
                 i.IfSeqNo(version.SequenceNumber);
@@ -1929,7 +1938,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (routing != null)
                 indexOperation.Routing = routing;
             indexOperation.Index = index;
-            if (GetVersionToSave(d, options) is { } version)
+            if (GetVersionToCheck(d, options) is { } version)
             {
                 indexOperation.IfSequenceNumber = version.SequenceNumber;
                 indexOperation.IfPrimaryTerm = version.PrimaryTerm;
@@ -1948,31 +1957,26 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return results;
     }
 
-    private static ElasticDocumentVersion? GetVersionToSave(T document, ICommandOptions options)
+    private static ElasticDocumentVersion? GetVersionToCheck(T document, ICommandOptions options)
     {
         if (!HasVersion || options.ShouldSkipVersionCheck())
             return null;
 
         var version = ((IVersioned)document).GetElasticVersion();
 
-        // An index with sequence numbers disabled returns -2, and Elasticsearch accepts that value back as an unchecked overwrite.
+        // An index with sequence numbers disabled returns -2, and Elasticsearch accepts that value back as an unchecked write.
         if (version.SequenceNumber < 0)
-            throw new DocumentVersioningNotSupportedException($"Can't check the version of document {document.Id} because its index has sequence numbers disabled. Use SkipVersionCheck() to overwrite it.");
+            throw new DocumentVersioningNotSupportedException($"Can't check the version of document {document.Id} because its index has sequence numbers disabled. Use SkipVersionCheck() to write it without a check.");
 
         return version;
     }
 
     private static ElasticDocumentVersion? GetVersionToRemove(T document, ICommandOptions options)
     {
-        if (!HasVersion || options.ShouldSkipVersionCheck())
-            return null;
+        var version = GetVersionToCheck(document, options);
 
         // A document that was never read or saved has no version to check.
-        var version = ((IVersioned)document).GetElasticVersion();
-        if (version.IsEmpty)
-            return null;
-
-        return version;
+        return version is { IsEmpty: true } ? null : version;
     }
 
     private static void SetVersionIfWritten(T document, in WriteResult result)
@@ -1982,11 +1986,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     }
 
     /// <summary>
-    /// Sends the documents, then resends the ones Elasticsearch rejected because of load, up to <paramref name="retries"/> times.
+    /// Sends the documents, then resends the ones Elasticsearch rejected because of load, up to <paramref name="retries"/> times
+    /// and for as long as <see cref="_maxWriteRetryTime"/> allows.
     /// Conflicts are never retried: the caller has to read the document again. Returns one result per document, in order.
     /// </summary>
     private async Task<WriteResult[]> WriteWithRetriesAsync(IReadOnlyList<T> documents, string action, int retries, Func<IReadOnlyList<T>, Task<WriteResult[]>> sendAsync)
     {
+        var timeProvider = ElasticIndex.Configuration.TimeProvider;
+        long startTimestamp = timeProvider.GetTimestamp();
         var results = await sendAsync(documents).AnyContext();
 
         for (int retry = 1; retry <= retries; retry++)
@@ -1996,10 +2003,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             int[] rejected = Enumerable.Range(0, results.Length).Where(i => results[i].Status is WriteStatus.Rejected).ToArray();
             var delay = GetWriteRetryDelay(retry);
+            if (timeProvider.GetElapsedTime(startTimestamp) + delay > _maxWriteRetryTime)
+                break;
+
             _logger.LogWarning("Elasticsearch rejected {RejectedCount} of {DocumentCount} documents while {Action} {EntityType}, retry {Retry} of {Retries} in {Delay:g}: {Error}",
                 rejected.Length, documents.Count, action, EntityTypeName, retry, retries, delay, results[rejected[0]].Error);
 
-            await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
+            await timeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
             if (DisposedCancellationToken.IsCancellationRequested)
                 break;
 
@@ -2026,14 +2036,28 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return documents.Where((_, i) => results[i].Status is WriteStatus.Succeeded).ToList();
     }
 
+    private Task InvalidateFailedWritesAsync(IReadOnlyList<T> documents, WriteResult[] results, IReadOnlyCollection<T>? originalDocuments = null)
+    {
+        var failed = documents.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList();
+        if (failed.Count is 0)
+            return Task.CompletedTask;
+
+        var originals = (originalDocuments ?? []).ToLookup(o => o.Id);
+        return InvalidateCacheAsync(failed.Select(d => new ModifiedDocument<T>(d, originals[d.Id].FirstOrDefault())).ToList());
+    }
+
     private void ThrowForFailedWrites(IReadOnlyList<T> documents, WriteResult[] results, string action, bool isCreateOperation = false)
     {
         if (Array.TrueForAll(results, r => r.Status is WriteStatus.Succeeded))
             return;
 
+        var failures = results.Where(r => r.Status is not WriteStatus.Succeeded).ToList();
+        string counts = String.Join(", ", failures.CountBy(r => r.Status).Select(c => $"{c.Value} {c.Key}"));
+
+        // Callers often ignore duplicates, so an add only reports them when nothing else failed.
+        var failure = failures.MaxBy(r => isCreateOperation && r.Status is WriteStatus.Conflict ? WriteStatus.Succeeded : r.Status);
+
         const int maxReportedIds = 10;
-        var failure = new WriteResult(WriteStatus.Succeeded);
-        int failureCount = 0;
         var ids = new List<string>(maxReportedIds);
 
         for (int i = 0; i < results.Length; i++)
@@ -2043,17 +2067,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 continue;
 
             var document = documents[i];
-            if (++failureCount <= maxReportedIds)
+            if (ids.Count < maxReportedIds)
                 ids.Add(document.Id);
-
-            if (result.Status > failure.Status)
-                failure = result;
 
             if (result.Status is WriteStatus.Conflict && !isCreateOperation)
                 _logger.LogWarning("Version conflict while {Action} {Index}/{Id} at version {ExpectedVersion}: {Error}", action, ElasticIndex.GetIndex(document), document.Id, (document as IVersioned)?.Version, result.Error);
         }
 
-        string message = $"Error {action} {failureCount} of {results.Length} documents (ids: {String.Join(", ", ids)}{(failureCount > maxReportedIds ? ", ..." : "")}): {failure.Error}";
+        string message = $"Error {action} {failures.Count} of {results.Length} documents (ids: {String.Join(", ", ids)}{(failures.Count > maxReportedIds ? ", ..." : "")}): {counts}. {failure.Error}";
         throw failure.Status switch
         {
             WriteStatus.VersioningNotSupported => new DocumentVersioningNotSupportedException(message, failure.Exception),

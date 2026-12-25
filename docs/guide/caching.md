@@ -177,14 +177,16 @@ await repository.SaveAsync(employee);
 
 ## Cache Behavior on Partial Failure
 
-When a bulk write operation partially fails (some documents succeed, others fail), the cache is updated only for successful documents:
+When a write fails for some or all of its documents, each one is handled by what happened to it:
 
 | Document Status | Cache Action |
 |-----------------|--------------|
 | Succeeded | Added to cache (freshest data available) |
-| Failed (any error) | Cache entry **unchanged** (failed writes don't mutate Elasticsearch) |
+| Conflict (409) | Cache entry **removed**, because Elasticsearch has a different version than the one you wrote |
+| Rejected because of load (429, or 503 from Elasticsearch) | Cache entry **unchanged**, because nothing was written |
+| Any other failure, such as a timeout | Cache entry **removed**, because Elasticsearch may have applied the write before the response was lost |
 
-Failed writes (409 conflicts, 429/503 rate limits, or other errors) do not mutate the document in Elasticsearch, so the existing cache entry (if any) remains valid. Cache consistency for concurrent writes is handled by the message bus `EntityChanged` notifications — the writer that successfully mutated the document is responsible for updating or invalidating the cache.
+Entries are removed through `InvalidateCacheAsync(documents)`, so an override clears its custom keys too. No events or notifications are sent for documents that failed, so other processes with a local cache can keep a stale copy of a timed-out write until it expires.
 
 ```csharp
 try
@@ -194,7 +196,7 @@ try
 catch (VersionConflictDocumentException)
 {
     // Successful docs: cached with latest data
-    // Conflicting docs: cache unchanged (the successful concurrent writer handles its own cache update)
+    // Conflicting docs: removed from the cache, so the next read gets the stored version
 }
 ```
 

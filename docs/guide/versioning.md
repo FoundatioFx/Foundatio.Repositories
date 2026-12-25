@@ -125,10 +125,14 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503. Default **10**. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503. Default **10**, within a time limit of 30 seconds. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
 - **Resilience policy** (JsonPatch, ActionPatch, pipeline Partial): the whole fetch, change and write. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
 - **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
+
+::: warning Changed behavior
+On the resilience policy paths, `Retry(n)` used to be the total number of attempts. `Retry(3)` now makes up to four attempts instead of three, and `Retry(1)` retries once instead of not at all. Use `Retry(0)` for a single attempt.
+:::
 
 A `ScriptPatch` with a default pipeline ignores `Retry(n)`, tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 
@@ -190,10 +194,36 @@ await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 `o.VersionCheck(false)` does the same.
 
 ::: warning Changed behavior
-Earlier versions had `VersionCheck(bool)` inverted: `VersionCheck(true)` skipped the check. If you passed `true` to skip it, use `SkipVersionCheck()` instead.
+Earlier versions had `VersionCheck(bool)` inverted, so search your code for it when you upgrade:
+
+- `VersionCheck(false)` used to keep the check. It now **overwrites the stored document without checking**. Remove it if you want the check, which is on by default.
+- `VersionCheck(true)` used to skip the check. It now checks. Use `SkipVersionCheck()` instead.
 :::
 
 `SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to the single-document JsonPatch, ActionPatch and pipeline Partial patches. The bulk patch paths ignore it today.
+
+### Removing a document you read earlier
+
+::: warning Changed behavior
+`RemoveAsync(document)` used to delete whatever was stored. It now throws `VersionConflictDocumentException` when the stored document changed after you read your copy, including when you changed it yourself with a patch.
+:::
+
+This is the case to look for when you upgrade:
+
+```csharp
+var employee = await repository.GetByIdAsync(id);
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.status = 'closed'"));
+
+// The patch changed the stored version, but not the one in your copy
+await repository.RemoveAsync(employee); // throws VersionConflictDocumentException
+
+// Remove it whatever its version is
+await repository.RemoveAsync(employee.Id);
+```
+
+`SaveAsync` sets the new version on the document you pass, so saving and then removing the same instance works.
+
+### When to skip it
 
 Skip the check only when lost updates are acceptable: trusted imports, migrations, or genuine last-write-wins data.
 
@@ -202,7 +232,7 @@ Skip the check only when lost updates are acceptable: trusted imports, migration
 When saving or removing several versioned documents in one call, some may succeed while others conflict:
 
 1. **Successful documents** are fully processed: versions updated, events fired, cache populated, notifications sent.
-2. **Conflicting documents** are left untouched in Elasticsearch and in the cache.
+2. **Conflicting documents** are left untouched in Elasticsearch and removed from the cache, so the next read gets the stored version.
 3. A `VersionConflictDocumentException` is thrown after the successes are processed.
 
 ```csharp
@@ -226,7 +256,7 @@ Elasticsearch 9.4 disables sequence numbers by default (`index.disable_sequence_
 - The Update API fails with HTTP 400 (`update_not_supported_exception`).
 - Update-by-query and delete-by-query run with no conflict detection.
 
-Saving a document with those sentinel values throws `DocumentVersioningNotSupportedException`, because Elasticsearch would accept them as an overwrite without any check.
+Saving or removing a document with those sentinel values throws `DocumentVersioningNotSupportedException`, because Elasticsearch would accept them as a write without any check. It is never retried.
 
 **`IVersioned` repositories aren't supported on such indexes.** Either don't implement `IVersioned` for time-series data, or set `index.disable_sequence_numbers: false` in the index template. Standard and logsdb indexes keep sequence numbers. They may use `index.seq_no.index_options=doc_values_only` (9.1+), where OCC still works.
 

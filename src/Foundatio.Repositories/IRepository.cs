@@ -37,8 +37,8 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="documents">The documents to add.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
-    /// <exception cref="Exceptions.DuplicateDocumentException">Thrown when any document ID already exists. Successfully added documents are still cached and notified.</exception>
-    /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails.</exception>
+    /// <exception cref="Exceptions.DuplicateDocumentException">Thrown when every document that failed has an ID that already exists. Successfully added documents are still cached and notified.</exception>
+    /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails, or when at least one document failed for a reason other than its ID.</exception>
     Task AddAsync(IEnumerable<T> documents, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="AddAsync(IEnumerable{T}, CommandOptionsDescriptor{T})"/>
