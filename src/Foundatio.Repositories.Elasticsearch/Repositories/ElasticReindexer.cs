@@ -79,8 +79,8 @@ public class ElasticReindexer
     /// <remarks>
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
     /// if it is set. While the last changes are copied and the aliases move, Elasticsearch refuses writes to the old index with the
-    /// status 403. The old index is kept and a warning is logged if the number of documents doesn't match, the script skipped some,
-    /// or a start time is set. It still refuses writes then, because they would be missing from the new index. An exception thrown by
+    /// status 403. The old index is kept and a warning is logged if the new one holds more documents, the script skipped some, or a
+    /// start time is set. It still refuses writes then, because they would be missing from the new index. An exception thrown by
     /// <paramref name="progressCallbackAsync"/> stops the reindex.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
@@ -182,6 +182,9 @@ public class ElasticReindexer
             // A reindex that doesn't share a lock with this one may have removed the block, and set it again, so that later writes were not copied.
             if (!await RefusesWritesAsync(workItem).AnyContext() || !(await GetWriteStateAsync(workItem).AnyContext()).HasSameWritesAs(blockedState))
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} were allowed again too early. Another reindex may be running");
+
+            if (!workItem.StartUtc.HasValue && newCount + skippedCount < oldCount)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"only {newCount:N0} of {oldCount:N0} documents are in the new index, and the script skipped {skippedCount:N0}. Check if documents replace each other because they get the same id. If the new index was deleted during the copy, delete it again, because Elasticsearch created it without its mappings");
 
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
         }

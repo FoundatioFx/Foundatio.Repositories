@@ -774,7 +774,7 @@ public sealed class ElasticReindexerTests
 
     [Theory]
     [InlineData("POST /old/_count", 503, "{}")]
-    [InlineData("POST /new/_count", 200, """{ "count": 9, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""")]
+    [InlineData("POST /new/_count", 200, """{ "count": 11, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""")]
     public async Task ReindexAsync_WhenTheCountsDoNotMatch_KeepsTheOldIndex(string request, int statusCode, string body)
     {
         // Arrange
@@ -786,6 +786,25 @@ public sealed class ElasticReindexerTests
         // Assert
         Assert.Contains("POST /_aliases", elasticsearch.Requests);
         Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReindexAsync_WhenTheNewIndexHoldsFewerDocuments_OnlyMovesTheAliasWithAStartTime(bool hasStartTime)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["POST /new/_count"] = (200, """{ "count": 9, "_shards": { "total": 1, "successful": 1, "failed": 0 } }""") };
+        var workItem = StubElasticsearch.WorkItem with { StartUtc = hasStartTime ? DateTime.UnixEpoch : null };
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => elasticsearch.CreateReindexer().ReindexAsync(workItem));
+
+        // Assert
+        Assert.Equal(!hasStartTime, ex is ReindexIncompleteException);
+        Assert.Equal(hasStartTime, elasticsearch.Requests.Contains("POST /_aliases"));
+        Assert.Equal(!hasStartTime, elasticsearch.Requests.Contains("PUT /old/_settings"));
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 

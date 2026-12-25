@@ -425,6 +425,45 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheNewIndexIsDeletedDuringTheCopy_KeepsTheAlias()
+    {
+        // Arrange
+        for (int i = 0; i < 3; i++)
+            await AddAsync(OldIndex, new Doc(i.ToString(), "existing", LongAgo));
+
+        // Act - copying the last change creates the index again
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
+        {
+            if (progress is not 91)
+                return;
+
+            await _client.Indices.DeleteAsync(NewIndex, cancellationToken: TestCancellationToken);
+            await AddAsync(OldIndex, new Doc("2", "changed", LongAgo));
+        }));
+
+        // Assert
+        Assert.Contains("only 1 of 3 documents", ex.Reason);
+        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
+        await AddAsync(Alias, new Doc("3", "allowed", LongAgo));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenDocumentsWithTheSameIdReplaceEachOther_KeepsTheAlias()
+    {
+        // Arrange - these routings are stored in different shards, and the new index only has one
+        await RecreateOldIndexAsync(shards: 2);
+        await AddAsync(OldIndex, new Doc("1", "first", LongAgo), routing: "7");
+        await AddAsync(OldIndex, new Doc("1", "second", LongAgo), routing: "4");
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem()));
+
+        // Assert
+        Assert.Contains("only 1 of 2 documents", ex.Reason);
+        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
+    }
+
+    [Fact]
     public async Task VersionedIndexReindexAsync_WhenTheNewIndexWasDeleted_CreatesItWithItsMappings()
     {
         // Arrange - the documentation says to delete an incomplete new index and to run the reindex again

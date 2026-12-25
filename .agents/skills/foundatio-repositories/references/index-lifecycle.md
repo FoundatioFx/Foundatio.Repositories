@@ -402,6 +402,8 @@ If an instance crashes mid-reindex, the lock is never explicitly released — it
 
 `ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again (`ReindexAsync` creates a deleted new index with its mappings, a queued work item fails without it; delete it with the Elasticsearch API, because `DeleteAsync()` of the index class also deletes the old index), unless the message says that the aliases may have moved. Then the old index also keeps refusing writes. Check where the aliases point: if it is the new index, everything was copied before they moved. If it is the old one, writes fail until the reindex runs again. Rejected documents are recorded in `{newIndex}-error`.
 
+It also throws if the new index holds fewer docs than the old one, apart from those a script skipped (not with `StartUtc`). Check if docs replace each other because they share an id or a script changes `ctx._id`. If the new index was deleted during the copy, delete it again before the next run, because Elasticsearch created it with guessed mappings.
+
 ### Catch-Up
 
 One pass copies what was added or updated during the first. Then `PUT /{old}/_block/write` makes the old index **refuse writes with a 403** (`cluster_block_exception`) and waits for those in progress, one more pass copies the rest, and the alias moves. Usually less than a second. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
@@ -410,7 +412,7 @@ One pass copies what was added or updated during the first. Then `PUT /{old}/_bl
 - Once the alias moved, an old index that is kept **still refuses writes**, because they would be missing from the new index. To go back to it, allow writes by hand as above, then move the aliases back. An app with the old version still works: it writes through the alias.
 - `PatchAllAsync` with a `ScriptPatch` or `PartialPatch` doesn't throw when the block refuses documents, it only returns a lower count.
 - `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read from, not to the alias. One that reads before the switch and writes after it throws if the old index is kept. Run it again.
-- Deletes aren't copied: the counts differ and the old index is kept.
+- Deletes aren't copied: the new index holds more docs and the old index is kept.
 - To drop docs in a reindex script, set `ctx.op = 'delete'`, not `noop`: a doc that is copied twice would stay in the new index. The old index is always kept if a script skipped docs.
 - With `index.disable_sequence_numbers: true` changes can't be found, so the reindex throws if the old index changes meanwhile.
 
