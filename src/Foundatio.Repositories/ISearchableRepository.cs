@@ -28,6 +28,9 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and <see cref="JsonPatch"/> use
     /// document-based cache invalidation per batch. <see cref="ScriptPatch"/> and <see cref="PartialPatch"/>
     /// use ID-based invalidation only (the modified document is not available client-side).</para>
+    /// <para><b>Partial failure:</b> If an <see cref="ActionPatch{T}"/> or <see cref="JsonPatch"/> throws part way,
+    /// documents already written stay written. Their cache invalidation and change notifications run before the
+    /// exception reaches the caller.</para>
     /// </remarks>
     Task<long> PatchAllAsync(RepositoryQueryDescriptor<T> query, IPatchOperation operation, CommandOptionsDescriptor<T>? options = null);
 
