@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Foundatio.Caching;
@@ -8,6 +9,7 @@ using Foundatio.Messaging;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
+using Foundatio.Resilience;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -515,12 +517,8 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         await AddCompletedStateAsync("1", MigrationType.Versioned);
         _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, () => migrationFails ? Task.FromException(new ApplicationException("Boom")) : Task.CompletedTask));
 
-        const string indexName = "migration-job-test";
-        await DeleteWildcardIndicesAsync($"{indexName}-v*");
-        await new VersionedIndex(_configuration, indexName, 1).ConfigureAsync();
         using var configuration = new MigrationJobConfiguration(_client);
-        var index = new VersionedIndex(configuration, indexName, 2);
-        configuration.AddIndex(index);
+        var index = await AddOutdatedIndexAsync(configuration);
 
         // Act
         var result = await new TestMigrationJob(_migrationManager, configuration).RunAsync(TestCancellationToken);
@@ -528,6 +526,136 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal(!migrationFails, result.IsSuccess);
         Assert.Equal(migrationFails ? 1 : 2, await index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenCancelledBeforeMigrationRuns_DoesNotRecordItAsCompleted()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        using var subscription = _migrationStateRepository.DocumentsAdded.AddHandler((_, _) => cancellation.CancelAsync());
+        var migration = new CallbackMigration(MigrationType.VersionedAndResumable, 2, () => Task.CompletedTask);
+        _migrationManager.Migrations.Add(migration);
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(cancellation.Token);
+
+        // Assert
+        Assert.Equal(MigrationResult.Cancelled, result);
+        Assert.Equal(0, migration.Runs);
+        Assert.Null((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_WhenMigrationStopsOnCancellation_RunsItAgain(bool throwOnCancellation)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var migration = new CallbackMigration(MigrationType.VersionedAndResumable, 2, async () =>
+        {
+            if (cancellation.IsCancellationRequested)
+                return;
+
+            await cancellation.CancelAsync();
+            if (throwOnCancellation)
+                cancellation.Token.ThrowIfCancellationRequested();
+        });
+        _migrationManager.Migrations.Add(migration);
+
+        // Act
+        var cancelledResult = await _migrationManager.RunMigrationsAsync(cancellation.Token);
+        var cancelledState = await _migrationStateRepository.GetByIdAsync("2");
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Cancelled, cancelledResult);
+        Assert.NotNull(cancelledState);
+        Assert.Null(cancelledState.CompletedUtc);
+        Assert.Null(cancelledState.ErrorMessage);
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(2, migration.Runs);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenCancelledMigrationFailsWithAnotherException_ReturnsCancelled()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var services = new ServiceCollection();
+        services.AddSingleton<IResiliencePolicyProvider>(new ResiliencePolicyProvider().WithPolicy<MigrationManager>(new ResiliencePolicy { MaxAttempts = 1 }));
+        await using var serviceProvider = services.BuildServiceProvider();
+        var migrationManager = new MigrationManager(serviceProvider, _migrationStateRepository, _lockProvider, Log);
+        migrationManager.Migrations.Add(new CallbackMigration(MigrationType.VersionedAndResumable, 2, async () =>
+        {
+            await cancellation.CancelAsync();
+            throw new InvalidOperationException("The client reported the cancelled request as a failure.");
+        }));
+
+        // Act
+        var result = await migrationManager.RunMigrationsAsync(cancellation.Token);
+
+        // Assert
+        Assert.Equal(MigrationResult.Cancelled, result);
+        var state = await _migrationStateRepository.GetByIdAsync("2");
+        Assert.NotNull(state);
+        Assert.Null(state.CompletedUtc);
+        Assert.Null(state.ErrorMessage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_WhenCancelledDuringVersionedMigration_FinishesItBeforeStopping(bool throwOnCancellation)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        int batches = 0;
+        _migrationManager.Migrations.Add(new CallbackMigration(MigrationType.Versioned, 2, async context =>
+        {
+            while (batches < 3 && !context.CancellationToken.IsCancellationRequested)
+            {
+                batches++;
+                await cancellation.CancelAsync();
+                if (throwOnCancellation)
+                    context.CancellationToken.ThrowIfCancellationRequested();
+            }
+        }));
+        _migrationManager.AddMigration<Version3Migration>();
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(cancellation.Token);
+
+        // Assert
+        Assert.Equal(MigrationResult.Cancelled, result);
+        Assert.Equal(3, batches);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("3"));
+    }
+
+    [Theory]
+    [InlineData(MigrationType.Versioned)]
+    [InlineData(MigrationType.VersionedAndResumable)]
+    public async Task ElasticMigrationJob_WhenCancelledDuringMigration_ReturnsCancelledWithoutReindexing(MigrationType type)
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        _migrationManager.Migrations.Add(new CallbackMigration(type, 2, cancellation.CancelAsync));
+        using var configuration = new MigrationJobConfiguration(_client);
+        var index = await AddOutdatedIndexAsync(configuration);
+
+        // Act
+        var result = await new TestMigrationJob(_migrationManager, configuration).RunAsync(cancellation.Token);
+
+        // Assert
+        Assert.True(result.IsCancelled);
+        Assert.Equal(1, await index.GetCurrentVersionAsync());
     }
 
     private const string MigrationLockName = "migration-manager";
@@ -542,6 +670,17 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
             StartedUtc = DateTime.UtcNow,
             CompletedUtc = DateTime.UtcNow
         });
+    }
+
+    private async Task<VersionedIndex> AddOutdatedIndexAsync(MigrationJobConfiguration configuration)
+    {
+        const string indexName = "migration-job-test";
+        await DeleteWildcardIndicesAsync($"{indexName}-v*");
+        await new VersionedIndex(_configuration, indexName, 1).ConfigureAsync();
+
+        var index = new VersionedIndex(configuration, indexName, 2);
+        configuration.AddIndex(index);
+        return index;
     }
 
     private async Task<ILock> TakeLockFromRunnerAsync()

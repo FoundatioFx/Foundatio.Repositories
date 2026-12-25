@@ -151,6 +151,12 @@ public class MigrationManager
         {
             await migrationsLock.RunWithRenewalAsync(() => ExecuteMigrationAsync(info.Migration, migrationsLock, cancellationToken)).AnyContext();
         }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && info.Migration.MigrationType != MigrationType.Versioned)
+        {
+            // leave it marked as started so it runs again, whatever it threw: clients can report a cancelled request as their own error
+            _logger.LogInformation(ex, "Migration {Id} was cancelled: {Message}", info.Migration.GetId(), ex.Message);
+            return MigrationResult.Cancelled;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed running migration {Id}: {Message}", info.Migration.GetId(), ex.Message);
@@ -170,18 +176,22 @@ public class MigrationManager
 
     private async Task ExecuteMigrationAsync(IMigration migration, MigrationLock migrationsLock, CancellationToken cancellationToken)
     {
+        // a versioned migration can't be resumed, so once started it has to finish
+        if (migration.MigrationType == MigrationType.Versioned)
+            cancellationToken = CancellationToken.None;
+
         using var stopSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, migrationsLock.LostToken);
         var context = new MigrationContext(migrationsLock, _loggerFactory.CreateLogger(migration.GetType()), stopSource.Token);
 
         if (migration.MigrationType != MigrationType.Versioned)
-            await _resiliencePolicy.ExecuteAsync(async ct =>
+            await _resiliencePolicy.ExecuteAsync(async _ =>
             {
                 await migrationsLock.RenewAsync().AnyContext();
-                if (ct.IsCancellationRequested)
-                    return MigrationResult.Cancelled;
-
+                cancellationToken.ThrowIfCancellationRequested();
                 await migration.RunAsync(context).AnyContext();
-                return MigrationResult.Success;
+
+                // a migration can stop early without throwing
+                cancellationToken.ThrowIfCancellationRequested();
             }, stopSource.Token).AnyContext();
         else
             await migration.RunAsync(context).AnyContext();
