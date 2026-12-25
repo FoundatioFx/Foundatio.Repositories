@@ -1,11 +1,11 @@
 # Patch Operations
 
-Foundatio.Repositories provides flexible patch operations for partial document updates without fetching the full document. This guide covers all patch types and their use cases.
+Foundatio.Repositories provides patch operations that change part of a document. This guide covers all patch types and their use cases.
 
 ## Overview
 
 Patch operations allow you to:
-- Update specific fields without loading the entire document
+- Update specific fields without loading the document first
 - Execute atomic updates (counters, arrays)
 - Apply bulk updates efficiently
 - Reduce network traffic and conflicts
@@ -38,6 +38,8 @@ If your model uses custom date fields instead of `IHaveDates` (e.g., a nested `M
 ```csharp
 public class MyRepository : ElasticRepositoryBase<MyEntity>
 {
+    public MyRepository(MyEntityIndex index) : base(index) { }
+
     protected override bool HasDateTracking => true;
 
     protected override string GetUpdatedUtcFieldPath()
@@ -98,6 +100,8 @@ await repository.PatchAsync(id, new PartialPatch(new
 }));
 ```
 
+Every property of the object is written, including `null` values. Leave a property out to keep its stored value. Nested objects are merged with the stored object and arrays are replaced. If the repository sets `DefaultPipeline`, nested objects are replaced too, so pass all their properties.
+
 ### ScriptPatch
 
 Use Elasticsearch Painless scripts for complex updates:
@@ -141,7 +145,8 @@ await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.remove(ctx._so
 RFC 6902 JSON Patch operations:
 
 ```csharp
-using Foundatio.Repositories.JsonPatch;
+using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Utility;
 
 // Replace operation
 var patch = new PatchDocument(
@@ -165,8 +170,8 @@ await repository.PatchAsync(id, new JsonPatch(patch));
 | `AddOperation` | Add value at path | `{ Path = "tags/-", Value = "new" }` |
 | `RemoveOperation` | Remove value at path | `{ Path = "tempField" }` |
 | `ReplaceOperation` | Replace value at path | `{ Path = "name", Value = "New Name" }` |
-| `MoveOperation` | Move value from one path to another | `{ From = "oldPath", Path = "newPath" }` |
-| `CopyOperation` | Copy value from one path to another | `{ From = "source", Path = "dest" }` |
+| `MoveOperation` | Move value from one path to another | `{ FromPath = "oldPath", Path = "newPath" }` |
+| `CopyOperation` | Copy value from one path to another | `{ FromPath = "source", Path = "dest" }` |
 | `TestOperation` | Test value at path (fails if not equal) | `{ Path = "status", Value = "active" }` |
 
 ### ActionPatch
@@ -192,6 +197,10 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
     return true;
 }));
 ```
+
+::: warning Assigning a `bool` in a one-line lambda can skip the write
+`new ActionPatch<Employee>(e => e.IsActive = false)` compiles as a `Func<T, bool>` that returns `false`, so nothing is written. Use a block instead: `e => { e.IsActive = false; }`.
+:::
 
 ::: tip
 `ActionPatch` fetches the document, applies the lambda, and saves it. For true partial updates without fetching, use `PartialPatch` or `ScriptPatch`.
@@ -471,31 +480,14 @@ await repository.PatchAsync(id, new PartialPatch(new
 
 ## Cache Behavior
 
-::: warning Important
-Patch operations invalidate cache by document ID, but **custom cache keys are NOT automatically invalidated**.
-:::
+`ScriptPatch` and `PartialPatch` only remove the cache entry for the document's ID. If you also cache documents under other keys, such as an email address, remove those yourself:
 
 ```csharp
-// This invalidates cache by ID
-await repository.PatchAsync(id, patch);
-
-// But if you cached by email:
-var employee = await repository.FindOneAsync(
-    q => q.FieldEquals(e => e.Email, email),
-    o => o.Cache($"employee:email:{email}"));
-
-// And then patch the email:
-await repository.PatchAsync(id, new PartialPatch(new { Email = "new@example.com" }));
-
-// The cache key "employee:email:old@example.com" is NOT invalidated
-```
-
-**Solution:** Override `InvalidateCacheAsync` or manually invalidate:
-
-```csharp
-await repository.PatchAsync(id, patch);
+await repository.PatchAsync(id, new PartialPatch(new { Email = newEmail }));
 await repository.InvalidateCacheAsync($"employee:email:{oldEmail}");
 ```
+
+`ActionPatch` calls your `InvalidateCacheAsync(documents)` override instead. See [Cache Invalidation](#cache-invalidation) for all patch types.
 
 ## Soft Delete Behavior
 
@@ -591,7 +583,7 @@ await repository.SaveAsync(doc);  // Risk of lost updates
 ### Batch Updates with PatchAllAsync
 
 ```csharp
-// Good: Single bulk operation
+// Good: finds the documents and patches them in batches
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Department, "Sales"),
     new PartialPatch(new { Region = "West" }));
