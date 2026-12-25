@@ -13,13 +13,6 @@ namespace Foundatio.Repositories.Elasticsearch.Tests;
 
 public sealed class ElasticReindexerTests
 {
-    // Results of a reindex task as returned by Elasticsearch 9.5. A bulk or search request that is rejected as a whole is reported as an error.
-    private const string RejectedBulk = """ "error": { "type": "es_rejected_execution_exception", "reason": "rejected execution of coordinating operation" } """;
-    private const string RejectedByCircuitBreaker = """ "error": { "type": "circuit_breaking_exception", "reason": "[request] Data too large, data for [reindex_bulk_batch]" } """;
-    private const string RejectedSearch = """ "error": { "type": "search_phase_execution_exception", "reason": "all shards failed", "caused_by": { "type": "es_rejected_execution_exception", "reason": "rejected execution" } } """;
-    private const string RejectedShard = """ "error": { "type": "search_phase_execution_exception", "reason": "Partial shards failure", "failed_shards": [{ "shard": 0, "index": "old", "reason": { "type": "es_rejected_execution_exception", "reason": "rejected execution" } }] } """;
-    private const string RejectedDocuments = """ "response": { "total": 10, "updated": 8, "failures": [{ "index": "new", "id": "1", "status": 429, "cause": { "type": "es_rejected_execution_exception", "reason": "rejected execution of primary operation" } }, { "index": "new", "status": 503, "cause": { "type": "unavailable_shards_exception", "reason": "primary shard is not active" } }] } """;
-
     [Fact]
     public void GetNoProgressTimeout_WhenBatchSizeNotSpecified_UsesElasticsearchDefaultBatchSize()
     {
@@ -293,6 +286,19 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheOldIndexHasTheAlias_OnlyMovesItFromThere()
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert - Elasticsearch refuses the update if another reindex has just moved the alias
+        Assert.Equal("""{"actions":[{"remove":{"alias":"alias","index":"old","must_exist":true}},{"add":{"alias":"alias","index":"new"}}]}""", elasticsearch.AliasUpdate);
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheAliasUpdateIsRefused_DoesNotSayThatItMayHaveMoved()
     {
         // Arrange
@@ -303,6 +309,7 @@ public sealed class ElasticReindexerTests
 
         // Assert
         Assert.Contains("could not update aliases", ex.Reason);
+        Assert.Single(elasticsearch.Requests, r => r is "POST /_aliases");
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 
@@ -357,7 +364,11 @@ public sealed class ElasticReindexerTests
     [InlineData("POST /old/_refresh")]
     [InlineData("POST /old/_search")]
     [InlineData("POST /_reindex")]
-    public async Task ReindexAsync_WhenTheLastPassIsRejectedAtFirst_TriesAgain(string request)
+    [InlineData("POST /old/_count")]
+    [InlineData("POST /new/_count")]
+    [InlineData("GET /old/_alias")]
+    [InlineData("POST /_aliases")]
+    public async Task ReindexAsync_WhenARequestIsRejectedDuringTheSwitch_TriesAgain(string request)
     {
         // Arrange - the old index accepts a write until it is blocked
         var elasticsearch = new StubElasticsearch();
@@ -433,6 +444,52 @@ public sealed class ElasticReindexerTests
         // Assert
         Assert.Equal(expectedPasses, CountLastPasses(elasticsearch));
         Assert.Equal(expectedPasses is 1, ex is ReindexIncompleteException);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheCatchUpFails_DoesNotMoveTheAlias()
+    {
+        // Arrange - the old index changes during the first pass
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_reindex")
+                return;
+
+            if (elasticsearch.Requests.Count(r => r == request) > 1)
+                elasticsearch["GET /_tasks/node:1"] = (200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 10, "created": 4, "failures": [] } }""");
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("only 4 of 10", ex.Reason);
+        Assert.DoesNotContain("PUT /old/_block/write", elasticsearch.Requests);
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{ "took": 1, "timed_out": true, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [] } }""")]
+    [InlineData("""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 0, "failed": 1 }, "hits": { "hits": [] } }""")]
+    public async Task ReindexAsync_WhenTheChangesAreIncomplete_DoesNotMoveTheAlias(string changes)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["POST /old/_search"] = (200, changes) };
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "PUT /old/_block/write")
+                elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("could not read which documents of the old index changed", ex.Reason);
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
     }
 
     [Fact]
@@ -536,6 +593,56 @@ public sealed class ElasticReindexerTests
         Assert.Contains("DELETE /old", elasticsearch.Requests);
     }
 
+    // Results of a reindex task on an overloaded cluster. A bulk or search request that is rejected as a whole is reported as an error.
+    private const string RejectedBulk = """ "error": { "type": "es_rejected_execution_exception", "reason": "rejected execution of coordinating operation" } """;
+    private const string RejectedByCircuitBreaker = """ "error": { "type": "circuit_breaking_exception", "reason": "[request] Data too large, data for [reindex_bulk_batch]" } """;
+    private const string RejectedSearch = """ "error": { "type": "search_phase_execution_exception", "reason": "all shards failed", "caused_by": { "type": "es_rejected_execution_exception", "reason": "rejected execution" } } """;
+    private const string RejectedShard = """ "error": { "type": "search_phase_execution_exception", "reason": "Partial shards failure", "failed_shards": [{ "shard": 0, "index": "old", "reason": { "type": "es_rejected_execution_exception", "reason": "rejected execution" } }] } """;
+    private const string RejectedDocuments = """ "response": { "total": 10, "updated": 8, "failures": [{ "index": "new", "id": "1", "status": 429, "cause": { "type": "es_rejected_execution_exception", "reason": "rejected execution of primary operation" } }, { "index": "new", "status": 503, "cause": { "type": "unavailable_shards_exception", "reason": "primary shard is not active" } }] } """;
+
+    [Theory]
+    [InlineData(RejectedBulk, true)]
+    [InlineData(RejectedByCircuitBreaker, true)]
+    [InlineData(RejectedSearch, true)]
+    [InlineData(RejectedShard, true)]
+    [InlineData(RejectedDocuments, true)]
+    [InlineData(""" "error": { "type": "script_exception", "reason": "compile error" } """, false)]
+    [InlineData(""" "response": { "total": 10, "failures": [{ "index": "new", "id": "1", "status": 400 }] } """, false)]
+    public async Task ReindexAsync_WhenElasticsearchIsOverloaded_SaysHowToReduceTheLoad(string result, bool isOverloaded)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(result) };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Equal(isOverloaded, ex.Reason.Contains($"lower {nameof(ReindexWorkItem.ReindexBatchSize)}"));
+    }
+
+    [Theory]
+    [InlineData("HEAD /new-error")]
+    [InlineData("POST /old/_search")]
+    [InlineData("POST /new-error/_doc")]
+    public async Task ReindexAsync_WhenFailuresCannotBeRecorded_StillReportsTheIncompleteCopy(string request)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
+        elasticsearch.OnRequest = current =>
+        {
+            if (current == request)
+                throw new IOException("Unexpected end of stream");
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("2 failure(s) while copying documents", ex.Reason);
+    }
+
+    private static (int StatusCode, string Body) GetTaskResponse(string result) => (200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, {{result}} }""");
+
     private static int CountLastPasses(StubElasticsearch elasticsearch)
     {
         return elasticsearch.Requests.SkipWhile(r => r is not "PUT /old/_block/write").Count(r => r is "POST /_reindex");
@@ -555,6 +662,39 @@ public sealed class ElasticReindexerTests
         // Assert
         Assert.Contains("POST /_aliases", elasticsearch.Requests);
         Assert.Contains("PUT /old/_settings", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task ReindexAsync_WhenTheScriptSkipsADocumentInAnyPass_KeepsTheOldIndex(int skippingPass)
+    {
+        // Arrange - the old index changes during the first two passes, so that the catch-up and the last pass have something to copy
+        var elasticsearch = new StubElasticsearch();
+        var completed = elasticsearch["GET /_tasks/node:1"];
+        int passes = 0;
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_reindex")
+                return;
+
+            passes++;
+            elasticsearch["GET /_tasks/node:1"] = passes == skippingPass ? GetTaskResponse(""" "response": { "total": 1, "noops": 1, "failures": [] } """) : completed;
+            if (passes > 2)
+                return;
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(9 + passes));
+            elasticsearch["POST /old/_search"] = (200, StubElasticsearch.CreateChange(9 + passes));
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Equal(3, passes);
+        Assert.Contains("POST /_aliases", elasticsearch.Requests);
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 
@@ -589,18 +729,15 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
-    public async Task ReindexAsync_WhenElasticsearchStaysOverloaded_RecordsTheLastFailuresAndSaysSo()
+    public async Task ReindexAsync_WhenElasticsearchStaysOverloaded_OnlyRecordsTheLastFailures()
     {
         // Arrange
         var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
 
         // Act
-        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
 
         // Assert
-        Assert.Contains("throttled", ex.Reason);
-        Assert.Contains(nameof(ReindexWorkItem.ReindexBatchSize), ex.Reason);
-        Assert.Contains(nameof(ReindexWorkItem.ReindexRequestsPerSecond), ex.Reason);
         Assert.Equal(4, elasticsearch.Requests.Count(r => r is "POST /_reindex"));
         Assert.Single(elasticsearch.Requests, "POST /new-error/_doc");
         Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
@@ -617,10 +754,9 @@ public sealed class ElasticReindexerTests
         var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(result) };
 
         // Act
-        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
 
         // Assert
-        Assert.DoesNotContain("throttled", ex.Reason);
         Assert.Single(elasticsearch.Requests, "POST /_reindex");
         Assert.Empty(elasticsearch.Delays);
     }
@@ -673,7 +809,7 @@ public sealed class ElasticReindexerTests
         var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
 
         // Assert
-        Assert.Contains("throttled", ex.Reason);
+        Assert.Contains(nameof(ReindexWorkItem.ReindexBatchSize), ex.Reason);
         Assert.Equal(1, CountLastPasses(elasticsearch));
         Assert.Empty(elasticsearch.Delays);
         Assert.Single(elasticsearch.Requests, "POST /new-error/_doc");
@@ -721,25 +857,24 @@ public sealed class ElasticReindexerTests
         Assert.Single(elasticsearch.Requests, "POST /_reindex");
     }
 
-    [Theory]
-    [InlineData("HEAD /new-error")]
-    [InlineData("POST /old/_search")]
-    [InlineData("POST /new-error/_doc")]
-    public async Task ReindexAsync_WhenFailuresCannotBeRecorded_StillReportsTheIncompleteCopy(string request)
+    [Fact]
+    public async Task ReindexAsync_WhenAnotherReindexMovesTheAliasDuringTheWait_DoesNotCopyAgain()
     {
-        // Arrange
-        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
-        elasticsearch.OnRequest = current =>
-        {
-            if (current == request)
-                throw new IOException("Unexpected end of stream");
-        };
+        // Arrange - the other reindex doesn't share a lock with this one, and finds no running task to cancel
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk) };
 
         // Act
-        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem, (_, _) =>
+        {
+            if (elasticsearch.Delays.Count > 0)
+                elasticsearch["GET /_alias/alias"] = (200, """{ "new": { "aliases": { "alias": {} } } }""");
 
-        // Assert
-        Assert.Contains("2 failure(s) while copying documents", ex.Reason);
+            return Task.CompletedTask;
+        }));
+
+        // Assert - copying again would replace newer documents in the new index
+        Assert.Contains("the aliases have moved", ex.Reason);
+        Assert.Single(elasticsearch.Requests, "POST /_reindex");
     }
 
     [Theory]
@@ -759,6 +894,4 @@ public sealed class ElasticReindexerTests
         Assert.Contains(log.LogEntries, l => l.Message.Contains("/new-error/_doc"));
         Assert.DoesNotContain(log.LogEntries, l => $"{l} {l.Exception}".Contains("confidential"));
     }
-
-    private static (int StatusCode, string Body) GetTaskResponse(string result) => (200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, {{result}} }""");
 }

@@ -79,9 +79,10 @@ public class ElasticReindexer
     /// <remarks>
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
     /// if it is set. While the last changes are copied and the aliases move, Elasticsearch refuses writes to the old index with the
-    /// status 403. If the number of documents doesn't match, the old index is kept and a warning is logged. An exception thrown by
-    /// <paramref name="progressCallbackAsync"/> stops the reindex. If Elasticsearch rejects a pass only because of load, it is repeated
-    /// up to 3 times, but not while writes are refused or when the aliases already point to the new index.
+    /// status 403. The old index is kept and a warning is logged if the number of documents doesn't match, the script skipped some,
+    /// or a start time is set. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex. If Elasticsearch
+    /// rejects a pass only because of load, it is repeated up to 3 times, but not while writes are refused or when the aliases
+    /// already point to the new index.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
     /// Documents may be missing from the new index. Unless the message says that the aliases have moved or may have moved, they still point to the
@@ -123,6 +124,7 @@ public class ElasticReindexer
         });
 
         _logger.LogInformation("Received reindex work item for {OldIndex} -> {NewIndex}", workItem.OldIndex, workItem.NewIndex);
+        bool oldIndexHadAlias = (await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext()).Contains(workItem.Alias);
         bool isNewIndexInUse = await HasAliasMovedAsync(workItem).AnyContext();
 
         // With a start time the caller asks for the changes since then, which can also be copied after the alias has moved.
@@ -149,11 +151,12 @@ public class ElasticReindexer
             pass => InternalReindexAsync(workItem, progressCallbackAsync, pass, firstPassQuery)).AnyContext();
 
         // Catch up before moving the aliases so that the new index isn't missing the writes made during the first pass.
-        var catchUpState = await RepeatWhileThrottledAsync(workItem, progressCallbackAsync, new ReindexPass(85, 90, CanRepeat: !isNewIndexInUse),
+        var (catchUpState, catchUpSkippedCount) = await RepeatWhileThrottledAsync(workItem, progressCallbackAsync, new ReindexPass(85, 90, CanRepeat: !isNewIndexInUse),
             pass => CatchUpAsync(workItem, progressCallbackAsync, pass, firstPassState)).AnyContext();
+        long skippedCount = firstPassResult.Skipped + catchUpSkippedCount;
 
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
-        await SwitchToNewIndexAsync(workItem, progressCallbackAsync, catchUpState, isNewIndexInUse).AnyContext();
+        await SwitchToNewIndexAsync(workItem, progressCallbackAsync, catchUpState, skippedCount, oldIndexHadAlias).AnyContext();
         await progressCallbackAsync(100, "Reindex complete").AnyContext();
     }
 
@@ -178,6 +181,10 @@ public class ElasticReindexer
 
             // This throws if the lock was lost or the caller wants to stop.
             await progressCallbackAsync(pass.StartProgress, "Copying again because Elasticsearch was overloaded").AnyContext();
+
+            // A reindex that doesn't share a lock with this one finds no task to cancel during the wait, so it can't stop this one.
+            if (await _resiliencePolicy.ExecuteAsync(async _ => await HasAliasMovedAsync(workItem).AnyContext()).AnyContext())
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the aliases have moved while this reindex waited to copy again. Another reindex may have moved them");
         }
 
         return await copyAsync(pass with { CanRepeat = false }).AnyContext();
@@ -185,20 +192,21 @@ public class ElasticReindexer
 
     /// <summary>
     /// Copies what changed in the old index since the first pass began. Returns how far the old index had been written when the
-    /// changes were looked up. A repeated catch-up looks them up again, so that less is left to copy while the old index refuses writes.
+    /// changes were looked up, and how many documents the script skipped. A repeated catch-up looks the changes up again, so that
+    /// less is left to copy while the old index refuses writes.
     /// </summary>
-    private async Task<WriteState> CatchUpAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, WriteState firstPassState)
+    private async Task<(WriteState State, long SkippedCount)> CatchUpAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, WriteState firstPassState)
     {
         var catchUpState = await GetWriteStateAsync(workItem).AnyContext();
-        await CopyChangesAsync(workItem, progressCallbackAsync, pass, firstPassState, catchUpState).AnyContext();
-        return catchUpState;
+        long skippedCount = await CopyChangesAsync(workItem, progressCallbackAsync, pass, firstPassState, catchUpState).AnyContext();
+        return (catchUpState, skippedCount);
     }
 
     /// <summary>
     /// Copies the last changes and moves the aliases while the old index refuses writes, so that nothing can change in between.
-    /// Then deletes the old index, if requested and both indexes hold the same number of documents.
+    /// Then deletes the old index, if requested and everything in it was copied.
     /// </summary>
-    private async Task SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState catchUpState, bool isNewIndexInUse)
+    private async Task SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState catchUpState, long skippedCount, bool oldIndexHadAlias)
     {
         long? oldCount, newCount;
         List<string> aliases;
@@ -207,19 +215,24 @@ public class ElasticReindexer
         await BlockWritesAsync(workItem).AnyContext();
         try
         {
-            await CopyChangesAsync(workItem, progressCallbackAsync, new ReindexPass(92, 96), catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
+            skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, new ReindexPass(92, 96), catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
 
-            // Once the new index is in use it also holds other documents, so its count doesn't tell what was copied.
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
-            oldCount = await CountAsync(workItem.OldIndex).AnyContext();
-            newCount = isNewIndexInUse ? null : await CountAsync(workItem.NewIndex).AnyContext();
+            oldCount = await CountAsync(workItem, workItem.OldIndex).AnyContext();
+            newCount = await CountAsync(workItem, workItem.NewIndex).AnyContext();
 
-            aliases = await MoveAliasesAsync(workItem).AnyContext();
+            // A reindex that doesn't share a lock with this one may have removed the block, so that later writes were not copied.
+            if (!await RefusesWritesAsync(workItem).AnyContext())
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} were allowed again too early. Another reindex may be running");
 
-            if (oldCount is null || oldCount != newCount)
-                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}",
-                    workItem.OldIndex, workItem.NewIndex, oldCount, newCount);
+            aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
+            await StopOtherReindexesAsync(workItem).AnyContext();
+
+            // With a start time not everything is copied, or the new index is already in use and also holds other documents.
+            if (oldCount is null || oldCount != newCount || skippedCount > 0 || workItem.StartUtc.HasValue)
+                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}, Skipped by the script: {SkippedCount}, Only copied changes since: {StartUtc}",
+                    workItem.OldIndex, workItem.NewIndex, oldCount, newCount, skippedCount, workItem.StartUtc);
             else if (workItem.DeleteOld)
                 isDeleted = await DeleteOldIndexAsync(workItem).AnyContext();
         }
@@ -286,11 +299,12 @@ public class ElasticReindexer
     }
 
     /// <summary>
-    /// Copies the documents that changed in the old index between the two states.
+    /// Copies the documents that changed in the old index between the two states and returns how many of them the script skipped.
     /// Unlike timestamps and ids, sequence numbers also reveal late writes and updates, but not deletes.
     /// </summary>
-    private async Task CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, WriteState before, WriteState after)
+    private async Task<long> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, WriteState before, WriteState after)
     {
+        long skippedCount = 0;
         foreach (int shard in after.GetShardsChangedSince(before))
         {
             long copiedSequenceNumber = before.Shards[shard].GlobalCheckpoint;
@@ -301,10 +315,13 @@ public class ElasticReindexer
                     break;
 
                 var query = new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(changes.Select(c => c.Id)) };
-                await InternalReindexAsync(workItem, progressCallbackAsync, pass, query).AnyContext();
+                var result = await InternalReindexAsync(workItem, progressCallbackAsync, pass, query).AnyContext();
+                skippedCount += result.Skipped;
                 copiedSequenceNumber = changes.Last().SeqNo!.Value;
             }
         }
+
+        return skippedCount;
     }
 
     /// <summary>
@@ -363,17 +380,15 @@ public class ElasticReindexer
             throw;
         }
 
-        bool isThrottled = IsThrottled(task);
-        if (isThrottled && pass.CanRepeat)
+        if (pass.CanRepeat && IsThrottled(task))
             throw new ReindexThrottledException(task.Error?.Reason ?? task.Response?.Failures?.First().Message);
 
-        string advice = isThrottled ? $". Elasticsearch throttled the reindex. If it is overloaded, use a lower {nameof(workItem.ReindexBatchSize)} or {nameof(workItem.ReindexRequestsPerSecond)}" : String.Empty;
         if (task.Error is not null)
         {
             // If a shard can't be read, the error only says that some shards failed.
             string? cause = (task.Error.CausedBy ?? task.Error.FailedShards?.FirstOrDefault()?.Reason)?.Reason;
             _logger.LogError("Error reindex: {Type}, {Reason}, Cause: {CausedBy} Stack: {Stack}", task.Error.Type, task.Error.Reason, cause, String.Join("\r\n", task.Error.ScriptStack ?? []));
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{task.Error.Type}: {task.Error.Reason} {cause}".TrimEnd() + advice);
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{task.Error.Type}: {task.Error.Reason} {cause}".TrimEnd() + GetOverloadAdvice(task));
         }
 
         if (task.Response is null)
@@ -390,7 +405,7 @@ public class ElasticReindexer
                 _logger.LogError(ex, "Error recording the documents that could not be copied to {NewIndex}: {Message}", workItem.NewIndex, ex.Message);
             }
 
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}{advice}");
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}{GetOverloadAdvice(task)}");
         }
 
         // A canceled or timed out task also completes, without reporting an error.
@@ -416,6 +431,17 @@ public class ElasticReindexer
     }
 
     private static bool IsThrottled(string? errorType) => errorType is "es_rejected_execution_exception" or "circuit_breaking_exception";
+
+    /// <summary>
+    /// Returns how to reduce the load if Elasticsearch rejected requests of the copy because of it, otherwise an empty string.
+    /// </summary>
+    private static string GetOverloadAdvice(TaskWithReindexResponse task)
+    {
+        // A bulk or search request that is rejected as a whole fails the task and isn't listed as a failure.
+        string?[] errorTypes = [task.Error?.Type, task.Error?.CausedBy?.Type, task.Error?.FailedShards?.FirstOrDefault()?.Reason?.Type];
+        bool isOverloaded = errorTypes.Any(t => IsThrottled(t)) || task.Response?.Failures?.Any(f => f.Status is 429) is true;
+        return isOverloaded ? $". If Elasticsearch is overloaded, use a lower {nameof(ReindexWorkItem.ReindexBatchSize)} or {nameof(ReindexWorkItem.ReindexRequestsPerSecond)}" : String.Empty;
+    }
 
     /// <summary>
     /// Starts a copy. This is only tried again if Elasticsearch refused the request or never received it. Without a clear answer the
@@ -564,7 +590,7 @@ public class ElasticReindexer
     private async Task CancelRunningReindexTasksAsync(ReindexWorkItem workItem)
     {
         var taskIds = await GetRunningReindexTasksAsync(workItem).AnyContext();
-        if (taskIds.Count == 0)
+        if (taskIds.Count is 0)
             return;
 
         foreach (var taskId in taskIds)
@@ -575,6 +601,21 @@ public class ElasticReindexer
 
         if ((await GetRunningReindexTasksAsync(workItem).AnyContext()).Count > 0)
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "another reindex task still writes to the new index and could not be canceled");
+    }
+
+    /// <summary>
+    /// Cancels the copies of reindexes that don't share a lock with this one. The new index is in use now, so they would replace newer documents.
+    /// </summary>
+    private async Task StopOtherReindexesAsync(ReindexWorkItem workItem)
+    {
+        try
+        {
+            await _resiliencePolicy.ExecuteAsync(async _ => await CancelRunningReindexTasksAsync(workItem).AnyContext()).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"the aliases have moved and everything was copied, but another reindex may still replace newer documents. {ex.Message}", ex);
+        }
     }
 
     private async Task<List<TaskId>> GetRunningReindexTasksAsync(ReindexWorkItem workItem)
@@ -615,7 +656,7 @@ public class ElasticReindexer
             else
                 _logger.LogErrorRequest(response, "Error getting document {Index}/{Id}", workItem.OldIndex, group.Key);
 
-            if (!response.IsValidResponse || response.Hits.Count == 0)
+            if (!response.IsValidResponse || response.Hits.Count is 0)
             {
                 await RecordFailureAsync(workItem, group.First(), null).AnyContext();
                 continue;
@@ -710,14 +751,18 @@ public class ElasticReindexer
         }
     }
 
-    private async Task<List<string>> MoveAliasesAsync(ReindexWorkItem workItem)
+    private async Task<List<string>> MoveAliasesAsync(ReindexWorkItem workItem, bool oldIndexHadAlias)
     {
-        var aliases = await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext();
-        bool oldIndexHasAlias = aliases.Contains(workItem.Alias);
-        if (!String.IsNullOrEmpty(workItem.Alias) && !oldIndexHasAlias)
-            aliases.Add(workItem.Alias);
+        var aliases = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
+        if (!String.IsNullOrEmpty(workItem.Alias) && !aliases.Contains(workItem.Alias))
+        {
+            if (oldIndexHadAlias)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{workItem.OldIndex} no longer has the alias {workItem.Alias}. Another reindex may have moved it");
 
-        if (aliases.Count == 0)
+            aliases.Add(workItem.Alias);
+        }
+
+        if (aliases.Count is 0)
             return aliases;
 
         // Build list of actions - each action is either an Add or Remove
@@ -726,37 +771,43 @@ public class ElasticReindexer
         foreach (string alias in aliases)
         {
             // Remove from old index. MustExist fails the whole update if another process has already moved the alias.
-            aliasActions.Add(new IndexUpdateAliasesAction { Remove = new RemoveAction { Alias = alias, Index = workItem.OldIndex, MustExist = oldIndexHasAlias && alias == workItem.Alias ? true : null } });
+            aliasActions.Add(new IndexUpdateAliasesAction { Remove = new RemoveAction { Alias = alias, Index = workItem.OldIndex, MustExist = oldIndexHadAlias && alias == workItem.Alias ? true : null } });
             // Add to new index
             aliasActions.Add(new IndexUpdateAliasesAction { Add = new AddAction { Alias = alias, Index = workItem.NewIndex } });
         }
 
-        var response = await _client.Indices.UpdateAliasesAsync(x => x.Actions(aliasActions)).AnyContext();
-        if (response.IsValidResponse)
-        {
-            _logger.LogRequest(response);
-            return aliases;
-        }
-
-        _logger.LogErrorRequest(response, "Error updating aliases during reindex");
-
-        // The update may have been applied even though the response was lost.
-        List<string> newIndexAliases;
+        bool mayHaveMoved = false;
+        ReindexIncompleteException? failure = null;
         try
         {
-            newIndexAliases = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
+            await _resiliencePolicy.ExecuteAsync(async ct =>
+            {
+                failure = null;
+                var response = await _client.Indices.UpdateAliasesAsync(x => x.Actions(aliasActions), ct).AnyContext();
+                if (response.IsValidResponse)
+                {
+                    _logger.LogRequest(response);
+                    return;
+                }
+
+                _logger.LogErrorRequest(response, "Error updating aliases during reindex");
+                failure = new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not update aliases"), response.OriginalException());
+
+                // Without a clear refusal, the update may have been applied, or may still be applied later.
+                int? refusedStatus = response.ElasticsearchServerError is { Status: >= 400 and < 500 } error ? error.Status : null;
+                mayHaveMoved |= refusedStatus is null;
+                if (mayHaveMoved && !aliases.Except(await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext()).Any())
+                    failure = null;
+                else if (refusedStatus is null or 429)
+                    throw failure;
+            }).AnyContext();
+
+            if (failure is not null)
+                throw failure;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (mayHaveMoved)
         {
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"the aliases may have moved, check which index they point to. {ex.Message}", ex);
-        }
-
-        if (aliases.Except(newIndexAliases).Any())
-        {
-            // Without a clear refusal, the update may still be applied later.
-            bool isRefused = response.ElasticsearchServerError is { Status: >= 400 and < 500 };
-            string reason = isRefused ? "could not update aliases" : "the aliases may have moved, check which index they point to";
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage(reason), response.OriginalException());
         }
 
         return aliases;
@@ -860,15 +911,25 @@ public class ElasticReindexer
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not refresh {index}"), response.OriginalException());
     }
 
-    private async Task<long?> CountAsync(string index)
+    private async Task<long?> CountAsync(ReindexWorkItem workItem, string index)
     {
-        var response = await _client.CountAsync<object>(d => d.Indices(index)).AnyContext();
-        _logger.LogRequest(response);
-        if (response.IsValidResponse && response.Shards.Failed == 0)
-            return response.Count;
+        try
+        {
+            return await _resiliencePolicy.ExecuteAsync(async ct =>
+            {
+                var response = await _client.CountAsync<object>(d => d.Indices(index), ct).AnyContext();
+                _logger.LogRequest(response);
+                if (response.IsValidResponse && response.Shards.Failed is 0)
+                    return response.Count;
 
-        _logger.LogWarning("Failed to get doc count for {Index}: {Error}", index, response.ElasticsearchServerError);
-        return null;
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not count the documents of {index}"), response.OriginalException());
+            }).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to get doc count for {Index}: {Message}", index, ex.Message);
+            return null;
+        }
     }
 
     /// <summary>
@@ -885,7 +946,7 @@ public class ElasticReindexer
             _logger.LogRequest(response);
 
             // A shard that isn't available or is moving to another node can be missing from the response, without an error.
-            if (response.IsValidResponse && response.Shards.Failed == 0 && response.Indices is { Count: 1 } indices
+            if (response.IsValidResponse && response.Shards.Failed is 0 && response.Indices is { Count: 1 } indices
                 && indices.Values.First().Shards is { } shards && shards.Count == shardCount)
             {
                 var sequenceNumbers = shards.OrderBy(s => Int32.Parse(s.Key)).Select(s => s.Value.FirstOrDefault(c => c.Routing is { Primary: true })?.SeqNo).ToList();
@@ -1040,6 +1101,10 @@ public class ElasticReindexer
         public string? Canceled { get; init; }
 
         public IReadOnlyCollection<BulkIndexByScrollFailure>? Failures { get; init; }
+
+        /// <summary>The number of documents that a script didn't copy, with <c>ctx.op</c> set to <c>noop</c> or <c>delete</c>.</summary>
+        [JsonIgnore]
+        public long Skipped => Deleted + Noops;
 
         /// <summary>The number of documents that were handled, including those a script or a version conflict skipped.</summary>
         [JsonIgnore]

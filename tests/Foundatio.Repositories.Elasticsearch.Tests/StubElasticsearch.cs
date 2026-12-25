@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -62,6 +63,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
     /// <summary>How long the reindexer waited each time. The waits end immediately.</summary>
     public List<TimeSpan> Delays => _timeProvider.Delays;
 
+    /// <summary>The body of the last request to update the aliases.</summary>
+    public string? AliasUpdate { get; private set; }
+
     public ResponseFactory ResponseFactory => _responseFactory.ResponseFactory;
 
     /// <summary>The statistics of the old index after a write with this sequence number.</summary>
@@ -88,7 +92,17 @@ internal sealed class StubElasticsearch : IRequestInvoker
         string request = $"{endpoint.Method} {Uri.UnescapeDataString(endpoint.Uri.AbsolutePath)}";
         Requests.Add(request);
         var (statusCode, body) = _responses[request];
+        if (request is "PUT /old/_block/write" && statusCode is 200)
+            _responses["GET /old/_settings"] = (200, """{ "old": { "settings": { "index": { "number_of_shards": "1", "blocks": { "write": "true" } } } } }""");
+
         OnRequest?.Invoke(request);
+
+        if (request is "POST /_aliases")
+        {
+            using var stream = new MemoryStream();
+            postData!.Write(stream, boundConfiguration.ConnectionSettings, disableDirectStreaming: false);
+            AliasUpdate = Encoding.UTF8.GetString(stream.ToArray());
+        }
 
         Exception? error = null;
         if (request is "POST /_reindex" && ReindexError is not null)

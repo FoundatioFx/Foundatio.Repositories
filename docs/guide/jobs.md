@@ -227,7 +227,7 @@ public class ReindexWorkItem
     public string NewIndex { get; set; }      // The name of one index. Has to exist, otherwise the work item fails
     public string Alias { get; set; }
     public string Script { get; set; }        // Painless script for data transformation
-    public bool DeleteOld { get; set; }       // Delete old index once everything it holds was copied
+    public bool DeleteOld { get; set; }       // Delete old index once everything it holds was copied, never with StartUtc
     public string TimestampField { get; set; } // Only used with StartUtc (default: the ObjectId in the id field)
     public DateTime? StartUtc { get; set; }   // Only copy documents changed since then, see the warning below (default: all)
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
@@ -239,7 +239,7 @@ public class ReindexWorkItem
 - **Automatic Lock Renewal**: The handler sets `AutoRenewLockOnProgress = true`, which automatically renews the distributed lock whenever progress is reported
 - **Progress Reporting**: Reports progress percentage and status messages during reindex
 - **Catch-Up**: Copies documents that were added or updated during the first pass. For the last of them, Elasticsearch refuses writes to the old index with a `403` until the alias has moved. See [Catch-Up Strategy](/guide/index-management#catch-up-strategy)
-- **Error Handling**: The alias only moves after every document was copied. Otherwise the work item fails with a `ReindexIncompleteException`, and rejected documents are stored in an error index (`{newIndex}-error`). See [Error Handling During Reindex](/guide/index-management#error-handling-during-reindex)
+- **Error Handling**: The alias only moves after every document was copied. Otherwise the work item fails with a `ReindexIncompleteException`, and rejected documents are stored in an error index (`{newIndex}-error`). If the queue delivers it again, the whole copy starts from the beginning. See [Error Handling During Reindex](/guide/index-management#error-handling-during-reindex)
 - **Resilient Status Polling**: Progress is tracked by repeatedly polling the Elasticsearch task status API; failures back off exponentially with jitter (1 second, doubling up to a 30 second cap, +/-25% jitter) instead of retrying immediately, so a struggling cluster isn't hammered with repeated requests, and multiple work items failing at once don't retry in lockstep
 - **Stall Detection Scales With Throttle**: A reindex making no progress for too long is treated as stalled and abandoned. The threshold defaults to 10 minutes, but when `ReindexRequestsPerSecond` is set low enough that Elasticsearch's own inter-batch pause (`ReindexBatchSize` ÷ `ReindexRequestsPerSecond`, with a 3x safety margin) would exceed 10 minutes, the threshold extends to cover it - so a healthy, intentionally throttled reindex isn't mistaken for a stalled one
 - **Validated Throttle Settings**: `ReindexBatchSize`/`ReindexRequestsPerSecond` must be positive, finite numbers when set - `ReindexAsync` throws `ArgumentOutOfRangeException` immediately for a zero, negative, `NaN`, or infinite value
@@ -249,7 +249,7 @@ For this to run, something has to actually dequeue `ReindexWorkItem`s and dispat
 :::
 
 ::: warning `StartUtc` overwrites documents in an index that is already in use
-Without `StartUtc`, nothing is copied once the alias has moved. With it, every document of the old index that changed since then is copied even if the alias has already moved, and replaces the one in the new index, including newer versions. Documents that were deleted from the new index come back. The old index is never deleted in this case, whatever `DeleteOld` says.
+Without `StartUtc`, nothing is copied once the alias has moved. With it, every document of the old index that changed since then is copied even if the alias has already moved, and replaces the one in the new index, including newer versions. Documents that were deleted from the new index come back. With `StartUtc` the old index is never deleted, whatever `DeleteOld` says, because older documents may be missing from the new one.
 :::
 
 **Usage:**

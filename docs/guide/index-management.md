@@ -480,9 +480,9 @@ The old index for a period is deleted at the very end of *that period's* reindex
 
 - `DiscardIndexesOnReindex` is `true` (the default).
 - Every reindex pass completed without failures.
-- Both partitions hold the same number of documents.
+- Both partitions hold the same number of documents, and no [script skipped documents](#skipping-documents).
 
-If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again and [maintenance](#retention-policy-for-time-series-indexes) both leave it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
+If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
 #### What actually triggers a reindex
 
@@ -531,7 +531,7 @@ A reindex can be interrupted at any point — a deploy recycles the pod running 
 - **The lock expires; nobody has to release it.** The distributed lock (`reindex:audit`) is held for 20 minutes and renewed on every progress callback. If the process holding it dies, the lock is never explicitly released — it simply expires 20 minutes after the last renewal. A new instance's call to `ReindexAsync()` waits for the lock (up to 30 minutes) and then proceeds.
 - **The Elasticsearch-side copy isn't tied to the calling process.** Each partition's copy runs as an asynchronous Elasticsearch task (`wait_for_completion=false`); the library only polls it for progress. That task lives in the cluster's task manager, so if the .NET process dies while polling, the copy already running in Elasticsearch keeps going. The next run cancels every task that still writes to the new partition before it starts its own, so an old copy can't overwrite newer documents.
 - **A retried first pass copies everything again.** Elasticsearch doesn't copy documents in order, so the newest document in the new partition says nothing about which older ones are missing. Only partitions that weren't finished are copied again.
-- **A partition whose aliases were already swapped is not copied again.** The new partition is in use, so copying the old one over it could overwrite newer documents. Everything was copied before the swap. If the process died between the swap and the delete, the old partition is kept and still refuses writes, and the next run doesn't report it. After a crash, look for remaining partitions of the old version and compare them with the new ones before you delete them.
+- **A partition whose aliases were already swapped is not copied again.** The new partition is in use, so copying the old one over it could overwrite newer documents. Everything was copied before the swap. If the process died between the swap and the delete, the old partition is kept and still refuses writes. The next run logs a warning with its name, unless `DiscardIndexesOnReindex` is `false`. Compare it with the new one before you delete it.
 - **A process that dies while writes are blocked leaves them blocked.** Writes to that partition fail until the next run, which allows them again before it starts to copy. See [Catch-Up Strategy](#catch-up-strategy) for how to do this by hand.
 - **Two instances never migrate the same index at once.** The alias-keyed lock caps a given index to one active reindex cluster-wide. If a rolling restart briefly leaves two instances both calling `ReindexAsync()` for the same index, one holds the lock while the other waits; once the first finishes, the current version has already advanced, so the second call's version check finds nothing left to do and returns immediately.
 
@@ -668,6 +668,18 @@ public EmployeeIndex(IElasticConfiguration configuration)
 }
 ```
 
+#### Skipping Documents
+
+Set `ctx.op` to `delete` if a document should not be in the new index:
+
+```csharp
+AddReindexScript(4, "if (ctx._source.status == 'archived') ctx.op = 'delete';");
+```
+
+Don't use `noop` for this. A document can change while the reindex runs and is then copied a second time. If it should be skipped now, `noop` leaves the first copy in the new index, and `delete` removes it.
+
+The document counts can't confirm a complete copy if a script skipped documents, so the old index is then always kept, even with `DiscardIndexesOnReindex = true`. Delete it yourself after you compared the two.
+
 ### Multi-Version Migration
 
 Scripts are applied incrementally. When upgrading, only scripts with a version greater than the current index version (and less than or equal to the target version) are applied. If upgrading from v1 to v3, both v2 and v3 scripts run:
@@ -736,7 +748,7 @@ public EmployeeIndex(IElasticConfiguration configuration)
 }
 ```
 
-Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed and both indexes hold the same number of documents. Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
+Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
 
 ### Reindex Progress Monitoring
 
@@ -1311,6 +1323,10 @@ Reindexing is protected by a distributed lock keyed on the index alias to preven
 - **Lock TTL**: 20 minutes, auto-renewed during long-running operations
 - Both direct (`VersionedIndex.ReindexAsync`) and work-item (`ReindexWorkItemHandler`) paths use the same lock
 - Only one reindex per logical index can run at a time — subsequent version transitions wait for the current one to complete
+
+::: warning The lock only covers processes that share a cache
+The lock is kept in the `ICacheClient` that you pass to `ElasticConfiguration`. Without one, or with an `InMemoryCacheClient`, it only covers one process. If you run more than one, use a distributed cache such as Redis. Otherwise two processes can reindex the same index at the same time. They cancel each other's copies, so at least one of them fails with a `ReindexIncompleteException`. This makes it unlikely that a write is lost or an update is reverted, but only a shared lock rules it out.
+:::
 
 ### Why Alias-Only Keys
 

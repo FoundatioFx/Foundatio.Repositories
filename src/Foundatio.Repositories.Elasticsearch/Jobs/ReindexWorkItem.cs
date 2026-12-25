@@ -19,7 +19,8 @@ public record ReindexWorkItem
     /// Only copies documents that changed since this time, according to <see cref="TimestampField"/>. Defaults to null, which copies all of them.
     /// </summary>
     /// <remarks>
-    /// If the alias has already moved, this still copies, replaces newer documents in the new index and never deletes the old index.
+    /// The old index is never deleted, because older documents may be missing from the new one. If the alias has already moved,
+    /// this still copies and replaces newer documents in the new index.
     /// </remarks>
     public DateTime? StartUtc { get; init; }
 
