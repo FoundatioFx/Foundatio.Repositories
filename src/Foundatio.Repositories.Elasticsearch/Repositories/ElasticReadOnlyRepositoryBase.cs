@@ -98,7 +98,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (String.IsNullOrEmpty(id.Value))
             return null;
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         await OnBeforeGetAsync(new Ids(id), options, typeof(T)).AnyContext();
 
@@ -158,7 +158,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (!HasIdentity)
             throw new NotSupportedException("Model type must implement IIdentity.");
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         await OnBeforeGetAsync(new Ids(idList), options, typeof(T)).AnyContext();
 
@@ -252,7 +252,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (String.IsNullOrEmpty(id.Value))
             return false;
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         if (!HasParent || id.Routing != null)
         {
@@ -407,7 +407,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public virtual async Task<FindResults<TResult>> FindAsAsync<TResult>(IRepositoryQuery query, ICommandOptions? options = null) where TResult : class, new()
     {
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         var pagingStrategy = GetPagingStrategy(options);
         // don't use caching with paged modes.
         bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal;
@@ -458,6 +458,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
         else
         {
+            // Building the request pauses while a mapping loads, so use a copy that the caller cannot change meanwhile.
+            query = query.Clone();
             var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
             switch (pagingStrategy)
             {
@@ -567,7 +569,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public virtual async Task<FindHit<T>> FindOneAsync(IRepositoryQuery query, ICommandOptions? options = null)
     {
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         if (IsCacheEnabled && (options.ShouldUseCache() || options.ShouldReadCache()) && !options.HasCacheKey())
             throw new ArgumentException("Cache key is required when enabling cache.", nameof(options));
 
@@ -579,6 +581,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await RefreshForConsistency(query, options).AnyContext();
 
+        query = query.Clone();
         var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
         searchDescriptor.Size(1);
         var response = await _client.SearchAsync<T>(searchDescriptor).AnyContext();
@@ -607,7 +610,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public virtual async Task<CountResult> CountAsync(IRepositoryQuery query, ICommandOptions? options = null)
     {
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         CountResult? result;
         if (IsCacheEnabled && options.ShouldReadCache())
@@ -621,6 +624,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await RefreshForConsistency(query, options).AnyContext();
 
+        query = query.Clone();
         var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
         searchDescriptor.Size(0);
 
@@ -679,11 +683,12 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (!HasIdentity)
             throw new NotSupportedException("ExistsAsync requires the model type to implement IIdentity.");
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 
+        query = query.Clone();
         var searchDescriptor = (await CreateSearchDescriptorAsync(query, options).AnyContext()).Size(0);
         searchDescriptor.DocvalueFields(new FieldAndFormat[] { new() { Field = _idField!.Value } });
         var response = await _client.SearchAsync<T>(searchDescriptor).AnyContext();
@@ -998,8 +1003,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return;
 
         // An unmapped field reloads the mapping only if it was already loaded, so look the first field up twice.
-        foreach (var field in fields.Prepend(fields[0]))
-            await ElasticIndex.MappingResolver.GetResolvedFieldAsync(field).AnyContext();
+        await ElasticIndex.MappingResolver.GetResolvedFieldsAsync([fields[0], .. fields]).AnyContext();
     }
 
     private (HashSet<Field> Includes, HashSet<Field> Excludes, ICollection<Field> RequiredFields) GetSourceFields(IRepositoryQuery? query, ICommandOptions options)

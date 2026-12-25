@@ -27,7 +27,7 @@ public static class ResolverExtensions
         return sorts.Select(sort => ResolveFieldSort(resolver, sort)).OfType<SortOptions>().ToList();
     }
 
-    /// <summary>Resolves field names asynchronously while preserving their boosts and input order.</summary>
+    /// <summary>Resolves field names asynchronously in their input order. A field that has a boost keeps its name and boost.</summary>
     public static async ValueTask<ICollection<Field>> GetResolvedFieldsAsync(this ElasticMappingResolver resolver, ICollection<Field> fields, CancellationToken cancellationToken = default)
     {
         if (fields.Count == 0)
@@ -57,7 +57,7 @@ public static class ResolverExtensions
         return resolved;
     }
 
-    /// <summary>Resolves a field name asynchronously, retaining its boost.</summary>
+    /// <summary>Resolves a field name asynchronously. A field that has a boost keeps its name and boost.</summary>
     public static async ValueTask<Field> ResolveFieldNameAsync(this ElasticMappingResolver resolver, Field field, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(field);
@@ -95,10 +95,13 @@ public static class ResolverExtensions
         return sort;
     }
 
+    /// <summary>
+    /// Copies the sort settings except <see cref="FieldSort.Format"/>. Paging continues from the returned sort values, and
+    /// a format such as <c>yyyy-MM-dd</c> rounds them, so the same page would repeat.
+    /// </summary>
     private static FieldSort CreateFieldSort(FieldSort fieldSort, string resolvedField) => new()
     {
         Field = resolvedField,
-        Format = fieldSort.Format,
         Missing = fieldSort.Missing,
         Mode = fieldSort.Mode,
         Nested = fieldSort.Nested,

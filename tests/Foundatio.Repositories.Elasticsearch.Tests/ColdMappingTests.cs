@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -11,6 +12,7 @@ using Foundatio.Repositories.Elasticsearch.Queries.Builders;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
+using Foundatio.Repositories.Queries;
 using Foundatio.Xunit;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -124,7 +126,7 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
         using var invoker = new MappingRequestInvoker { BlockMapping = true };
         using var configuration = new MappingConfiguration(invoker, Log);
         using var index = new VersionedIndex(configuration, "events");
-        using var repository = new MappingRepository(index, defaultExclude: restriction is "default-exclude" ? "DYNAMIC" : null);
+        using var repository = new MappingRepository<MappingDocument>(index, defaultExclude: restriction is "default-exclude" ? "DYNAMIC" : null);
         var options = new CommandOptions<MappingDocument>();
         if (restriction is "include")
             options.Include("DYNAMIC");
@@ -151,7 +153,7 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
         using var configuration = new MappingConfiguration(invoker, Log);
         using var index = new VersionedIndex(configuration, "events");
         await index.MappingResolver.GetMappingAsync("dynamic", cancellationToken: TestCancellationToken);
-        using var repository = new MappingRepository(index, requiredField: restriction is "required" ? "missing" : null);
+        using var repository = new MappingRepository<MappingDocument>(index, requiredField: restriction is "required" ? "missing" : null);
         var options = new CommandOptions<MappingDocument>();
         if (restriction is "include")
             options.Include("missing");
@@ -175,7 +177,7 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
         using var invoker = new MappingRequestInvoker { BlockMapping = true, RequestsBeforeBlocking = 1 };
         using var configuration = new MappingConfiguration(invoker, Log);
         using var index = new VersionedIndex(configuration, "events");
-        using var repository = new MappingRepository(index);
+        using var repository = new MappingRepository<MappingDocument>(index);
         var options = new CommandOptions<MappingDocument>().Include("missing");
 
         // Act
@@ -184,6 +186,260 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
         // Assert
         Assert.Equal(3, invoker.Requests.Count);
         Assert.Contains("_source_includes=missing", invoker.Requests[^1].Query);
+    }
+
+    [Fact]
+    public async Task BuildAsync_WithOptionsUsedByAnotherOperationMeanwhile_KeepsRequiredFields()
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker { BlockMapping = true, RequestsBeforeBlocking = 1 };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new VersionedIndex(configuration, "events");
+        await index.MappingResolver.GetMappingAsync("dynamic", cancellationToken: TestCancellationToken);
+        var (builder, context) = CreateBuilder(index, "required", "missing");
+
+        // Act: every operation registers its repository's required fields on the options, here while the first one awaits a mapping.
+        var pending = builder.BuildAsync(context);
+        await invoker.BlockedRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
+        context.Options.RequiredFields(["other"]);
+        invoker.ReleaseBlockedRequest.TrySetResult();
+        await pending;
+
+        // Assert
+        Assert.Equal(["missing", "other"], context.Options.GetRequiredFields().Select(f => f.Name));
+    }
+
+    [Theory]
+    [InlineData("find")]
+    [InlineData("find-one")]
+    [InlineData("count")]
+    [InlineData("exists")]
+    [InlineData("remove")]
+    [InlineData("patch")]
+    public async Task Operation_WhenQueryChangesDuringMappingLoad_UsesOriginalQuery(string operation)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker { BlockMapping = true };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration);
+        using var repository = new MappingRepository<MappingDocument>(index);
+        var query = new RepositoryQuery<MappingDocument>().Sort("dynamic").FilterExpression("tenant:original").FieldEquals("dynamic", "original");
+
+        // Act
+        Task pending = operation switch
+        {
+            "find" => repository.FindAsync(query),
+            "find-one" => repository.FindOneAsync(query),
+            "count" => repository.CountAsync(query),
+            "exists" => repository.ExistsAsync(query),
+            "remove" => repository.RemoveAllAsync(query),
+            _ => repository.PatchAllAsync(query, new ScriptPatch("ctx._source.dynamic = 'patched'"))
+        };
+        await WaitForBlockedRequestAsync(invoker, pending);
+        query.FilterExpression("tenant:changed").FieldEquals("dynamic", "changed");
+        invoker.ReleaseBlockedRequest.TrySetResult();
+        await pending;
+
+        // Assert
+        string body = Assert.Single(configuration.Bodies, b => b.Contains("tenant"));
+        Assert.Contains("original", body);
+        Assert.DoesNotContain("changed", body);
+    }
+
+    [Theory]
+    [InlineData("find")]
+    [InlineData("find-one")]
+    [InlineData("count")]
+    [InlineData("exists")]
+    [InlineData("batch")]
+    [InlineData("remove")]
+    [InlineData("patch")]
+    public async Task Operation_WhenOptionsAreSharedDuringMappingLoad_KeepsSoftDeleteFilter(string operation)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker { BlockMapping = true };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration);
+        using var repository = new MappingRepository<SoftDeleteDocument>(index);
+        using var otherRepository = new MappingRepository<MappingDocument>(index, requiredField: "other");
+        var query = new RepositoryQuery<SoftDeleteDocument>().Sort("dynamic").FieldEquals("dynamic", "first").Exclude("excluded");
+        var options = new CommandOptions();
+
+        // Act
+        Task pending = operation switch
+        {
+            "find" => repository.FindAsync(query, options),
+            "find-one" => repository.FindOneAsync(query, options),
+            "count" => repository.CountAsync(query, options),
+            "exists" => repository.ExistsAsync(query, options),
+            "batch" => repository.BatchProcessAsync(query, _ => Task.FromResult(true), options),
+            "remove" => repository.RemoveAllAsync(query, options),
+            _ => repository.PatchAllAsync(query, new ScriptPatch("ctx._source.dynamic = 'patched'"), options)
+        };
+        await WaitForBlockedRequestAsync(invoker, pending);
+        var other = otherRepository.CountAsync(new RepositoryQuery<MappingDocument>(), options);
+        invoker.ReleaseBlockedRequest.TrySetResult();
+        await Task.WhenAll(pending, other);
+
+        // Assert
+        Assert.Contains("isDeleted", Assert.Single(configuration.Bodies, b => b.Contains("first")));
+        Assert.Empty(options.Values);
+    }
+
+    [Theory]
+    [InlineData("get")]
+    [InlineData("get-multiple")]
+    [InlineData("exists")]
+    public async Task Operation_WithId_KeepsCallerOptionsUnchanged(string operation)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker();
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new VersionedIndex(configuration, "events");
+        using var repository = new MappingRepository<MappingDocument>(index);
+        var options = new CommandOptions<MappingDocument>();
+
+        // Act
+        if (operation is "exists")
+            await repository.ExistsAsync(MappingDocument.ExistingId, options);
+        else
+            await GetDocumentAsync(repository, options, operation is "get-multiple");
+
+        // Assert
+        Assert.Empty(options.Values);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindAsync_WhenRelatedQueryChangesDuringMappingLoad_UsesOriginalQuery(bool isChild)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker { BlockMapping = true };
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration);
+        using var repository = new MappingRepository<MappingDocument>(index);
+        var related = new RepositoryQuery<SoftDeleteDocument>().FilterExpression("tenant:original");
+        var query = new RepositoryQuery<MappingDocument>().Sort("dynamic");
+        query = isChild ? query.ChildQuery(related) : query.ParentQuery(related);
+
+        // Act
+        var pending = repository.FindAsync(query);
+        await WaitForBlockedRequestAsync(invoker, pending);
+        related.FilterExpression("tenant:changed");
+        invoker.ReleaseBlockedRequest.TrySetResult();
+        await pending;
+
+        // Assert
+        Assert.Contains("original", Assert.Single(configuration.Bodies, b => b.Contains("tenant")));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenQueryChangesDuringIndexSetup_UsesOriginalQuery()
+    {
+        // Arrange
+        var setup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var invoker = new MappingRequestInvoker();
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration, setup.Task);
+        using var repository = new MappingRepository<MappingDocument>(index);
+        var query = new RepositoryQuery<MappingDocument>().FilterExpression("tenant:original");
+
+        // Act
+        var pending = repository.PatchAllAsync(query, new ScriptPatch("ctx._source.dynamic = 'patched'"));
+        query.FilterExpression("tenant:changed");
+        setup.SetResult();
+        await pending;
+
+        // Assert
+        Assert.Contains("original", Assert.Single(configuration.Bodies, b => b.Contains("tenant")));
+    }
+
+    [Theory]
+    [InlineData("remove", false)]
+    [InlineData("remove", true)]
+    [InlineData("script-patch", false)]
+    [InlineData("script-patch", true)]
+    [InlineData("action-patch", false)]
+    [InlineData("action-patch", true)]
+    public async Task Operation_WithNullQuery_ThrowsWithoutChangingDocuments(string operation, bool useCache)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker();
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration);
+        using var repository = new MappingRepository<MappingDocument>(index, useCache: useCache);
+        IRepositoryQuery query = null!;
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>(() => operation switch
+        {
+            "remove" => repository.RemoveAllAsync(query),
+            "script-patch" => repository.PatchAllAsync(query, new ScriptPatch("ctx._source.dynamic = 'patched'")),
+            _ => repository.PatchAllAsync(query, new ActionPatch<MappingDocument>(_ => true))
+        });
+        Assert.Empty(invoker.Requests);
+    }
+
+    [Fact]
+    public async Task FindAsync_WithDerivedQuery_PassesSameTypeToQueryBuilder()
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker();
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration);
+        using var repository = new MappingRepository<MappingDocument>(index);
+
+        // Act
+        await repository.FindAsync(new TenantQuery { Tenant = "first" });
+
+        // Assert
+        Assert.Equal("first", Assert.IsType<TenantQuery>(index.Builder.Source).Tenant);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsync_WithBeforeQueryHandler_PassesTypedQueryAndKeepsItsChanges(bool wrapped)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker();
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new ConfiguredIndex(configuration);
+        using var repository = new MappingRepository<MappingDocument>(index, useCache: true);
+        IRepositoryQuery query = wrapped ? new RepositoryQuery().As<MappingDocument>() : new TenantQuery { Tenant = "first" };
+        IRepositoryQuery? received = null;
+        repository.BeforeQuery.AddHandler((_, args) =>
+        {
+            received = args.Query;
+            args.Query.Id("from-handler");
+            return Task.CompletedTask;
+        });
+
+        // Act
+        long patched = await repository.PatchAllAsync(query, new ActionPatch<MappingDocument>(_ => true));
+
+        // Assert
+        Assert.Equal(1, patched);
+        Assert.IsType(query.GetType(), received);
+        Assert.Equal((query as TenantQuery)?.Tenant, (received as TenantQuery)?.Tenant);
+        Assert.Equal(["from-handler"], repository.InvalidatedQuery?.GetIds());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithNullField_ThrowsArgumentNullException(bool multiple)
+    {
+        // Arrange
+        using var invoker = new MappingRequestInvoker();
+        using var configuration = new MappingConfiguration(invoker, Log);
+        using var index = new VersionedIndex(configuration, "events");
+        using var repository = new MappingRepository<MappingDocument>(index);
+        var options = new CommandOptions<MappingDocument>().Include((Field)null!);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>(() => GetDocumentAsync(repository, options, multiple));
     }
 
     private static (IElasticQueryBuilder Builder, QueryBuilderContext<MappingDocument> Context) CreateBuilder(VersionedIndex index, string operation, string field)
@@ -279,7 +535,16 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
         }
     }
 
-    private static async Task GetDocumentAsync(MappingRepository repository, ICommandOptions options, bool multiple)
+    private async Task WaitForBlockedRequestAsync(MappingRequestInvoker invoker, Task pending)
+    {
+        var first = await Task.WhenAny(invoker.BlockedRequestStarted.Task, pending).WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken);
+        if (first == pending)
+            await pending;
+
+        Assert.False(pending.IsCompleted);
+    }
+
+    private static async Task GetDocumentAsync(MappingRepository<MappingDocument> repository, ICommandOptions options, bool multiple)
     {
         var document = multiple
             ? Assert.Single(await repository.GetByIdsAsync(new Ids(MappingDocument.ExistingId), options))
@@ -295,21 +560,65 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
         public string Id { get; set; } = null!;
     }
 
-    private sealed class MappingRepository : ElasticReadOnlyRepositoryBase<MappingDocument>
+    private sealed class SoftDeleteDocument : IIdentity, ISupportSoftDeletes
     {
-        public MappingRepository(IIndex index, string? defaultExclude = null, string? requiredField = null) : base(index)
+        public string Id { get; set; } = null!;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class TenantQuery : RepositoryQuery<MappingDocument>
+    {
+        public string? Tenant { get; init; }
+    }
+
+    private sealed class ConfiguredIndex(IElasticConfiguration configuration, Task? setup = null) : VersionedIndex(configuration, "events")
+    {
+        public RecordingQueryBuilder Builder { get; } = new();
+
+        public override Task ConfigureAsync() => setup ?? Task.CompletedTask;
+
+        protected override void ConfigureQueryBuilder(ElasticQueryBuilder builder) => builder.Register(Builder);
+    }
+
+    private sealed class RecordingQueryBuilder : IElasticQueryBuilder
+    {
+        public IRepositoryQuery? Source { get; private set; }
+
+        public Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
         {
+            Source = ctx.Source;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class MappingRepository<T> : ElasticRepositoryBase<T> where T : class, IIdentity, new()
+    {
+        public IRepositoryQuery? InvalidatedQuery { get; private set; }
+
+        public MappingRepository(IIndex index, string? defaultExclude = null, string? requiredField = null, bool useCache = false) : base(index)
+        {
+            if (!useCache)
+                DisableCache();
             if (defaultExclude is not null)
                 AddDefaultExclude(defaultExclude);
             if (requiredField is not null)
                 AddRequiredField(requiredField);
         }
+
+        protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<T> query)
+        {
+            InvalidatedQuery = query;
+            return base.InvalidateCacheByQueryAsync(query);
+        }
     }
 
     private sealed class MappingConfiguration(MappingRequestInvoker invoker, ILoggerFactory loggerFactory) : ElasticConfiguration(loggerFactory: loggerFactory)
     {
+        public ConcurrentQueue<string> Bodies { get; } = [];
+
         protected override ElasticsearchClient CreateElasticClient() => new(new ElasticsearchClientSettings(
-            new SingleNodePool(new Uri("http://localhost:9200")), invoker).DisablePing().MaximumRetries(0));
+            new SingleNodePool(new Uri("http://localhost:9200")), invoker).DisablePing().MaximumRetries(0)
+            .DisableDirectStreaming().OnRequestCompleted(call => Bodies.Enqueue(Encoding.UTF8.GetString(call.RequestBodyInBytes ?? []))));
     }
 
     /// <summary>Answers mapping and get requests in memory. Mapping requests can be held until the test releases them.</summary>
@@ -352,6 +661,18 @@ public class ColdMappingTests(ITestOutputHelper output) : TestWithLoggingBase(ou
             string index = uri.AbsolutePath.Split('/')[1];
             if (IsMappingRequest(uri))
                 return Encoding.UTF8.GetBytes($$$"""{"{{{index}}}":{"mappings":{"properties":{"id":{"type":"keyword"},"dynamic":{"type":"keyword"} } } } }""");
+
+            if (uri.AbsolutePath.EndsWith("/_search", StringComparison.Ordinal))
+                return Encoding.UTF8.GetBytes($$$"""{"took":1,"timed_out":false,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0},"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"events","_id":"{{{MappingDocument.ExistingId}}}","_source":{"id":"{{{MappingDocument.ExistingId}}}"},"sort":["1"]}]} }""");
+
+            if (uri.AbsolutePath.EndsWith("/_bulk", StringComparison.Ordinal))
+                return Encoding.UTF8.GetBytes($$$"""{"took":1,"errors":false,"items":[{"index":{"_index":"events","_id":"{{{MappingDocument.ExistingId}}}","status":200} }]}""");
+
+            if (uri.AbsolutePath.EndsWith("/_update_by_query", StringComparison.Ordinal))
+                return """{"task":"node:1"}"""u8.ToArray();
+
+            if (uri.AbsolutePath.StartsWith("/_tasks/", StringComparison.Ordinal))
+                return """{"completed":true,"task":{"node":"node","id":1,"type":"transport","action":"update","start_time_in_millis":1,"running_time_in_nanos":1,"cancellable":true,"headers":{},"status":{"total":0,"updated":0,"created":0,"deleted":0,"batches":0,"version_conflicts":0,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"throttled_until_millis":0}}}"""u8.ToArray();
 
             string document = $$$"""{"_index":"{{{index}}}","_id":"{{{MappingDocument.ExistingId}}}","found":true,"_source":{"id":"{{{MappingDocument.ExistingId}}}"}}""";
             return Encoding.UTF8.GetBytes(uri.AbsolutePath.EndsWith("/_mget", StringComparison.Ordinal) ? $$"""{"docs":[{{document}}]}""" : document);

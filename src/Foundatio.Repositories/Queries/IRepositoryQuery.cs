@@ -93,9 +93,11 @@ public static class RepositoryQueryExtensions
 internal class WrappedRepositoryQuery<T> : WrappedRepositoryQuery, IRepositoryQuery<T> where T : class
 {
     public WrappedRepositoryQuery(IRepositoryQuery innerQuery) : base(innerQuery) { }
+
+    internal override IRepositoryQuery Copy() => new WrappedRepositoryQuery<T>(InnerQuery.Clone());
 }
 
-internal class WrappedRepositoryQuery : IRepositoryQuery
+internal abstract class WrappedRepositoryQuery : IRepositoryQuery
 {
     public WrappedRepositoryQuery(IRepositoryQuery innerQuery)
     {
@@ -105,6 +107,8 @@ internal class WrappedRepositoryQuery : IRepositoryQuery
     public IOptionsDictionary Values => InnerQuery.Values;
 
     public IRepositoryQuery InnerQuery { get; }
+
+    internal abstract IRepositoryQuery Copy();
 
     public Type GetDocumentType()
     {
