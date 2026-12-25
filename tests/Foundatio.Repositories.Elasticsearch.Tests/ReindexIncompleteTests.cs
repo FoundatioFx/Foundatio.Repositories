@@ -2,12 +2,15 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
+using Elastic.Transport;
 using Foundatio.Jobs;
 using Foundatio.Lock;
 using Foundatio.Repositories.Elasticsearch.Jobs;
@@ -299,6 +302,25 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         await MoveAliasAsync(OldIndex);
 
         // Assert
+        await AddAsync(Alias, new Doc("2", "allowed", LongAgo));
+        Assert.Equal(2, await CountAsync(OldIndex));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAGatewayDoesNotForwardTheAliasUpdate_KeepsTheOldIndexInUse()
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        var requestInvoker = new HttpRequestInvoker((handler, _) => new NoRouteHandler(handler, "/_aliases"));
+        using var settings = new ElasticsearchClientSettings(new SingleNodePool(_client.ElasticsearchClientSettings.NodePool.Nodes.First().Uri), requestInvoker);
+        var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer, _logger);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindexer.ReindexAsync(CreateWorkItem()));
+
+        // Assert
+        Assert.Contains("could not update aliases", ex.Reason);
+        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
         await AddAsync(Alias, new Doc("2", "allowed", LongAgo));
         Assert.Equal(2, await CountAsync(OldIndex));
     }
@@ -893,6 +915,17 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
 
         // Assert - a work item can't describe the partitions, so it would always fail
         Assert.Equal(0, (await _workItemQueue.GetQueueStatsAsync()).Enqueued);
+    }
+
+    /// <summary>Answers requests to the path with an empty 404, like a gateway that doesn't know it.</summary>
+    private sealed class NoRouteHandler(HttpMessageHandler innerHandler, string path) : DelegatingHandler(innerHandler)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return request.RequestUri!.AbsolutePath == path
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request })
+                : base.SendAsync(request, cancellationToken);
+        }
     }
 
     private sealed record Doc(string Id, string Name, DateTime UpdatedUtc);

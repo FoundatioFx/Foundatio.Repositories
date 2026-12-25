@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -275,6 +276,75 @@ public sealed class ElasticReindexerTests
         Assert.Contains(reason, ex.Reason);
         Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("GET /_alias/alias", "", "could not read aliases")]
+    [InlineData("GET /old/_alias", "", "could not read aliases")]
+    [InlineData("GET /new/_alias", "", "could not read aliases")]
+    [InlineData("GET /old/_settings", "", "could not read the settings of old")]
+    [InlineData("GET /old/_stats", "", "could not read the sequence numbers")]
+    [InlineData("GET /_tasks", "", "could not check for other running reindex tasks")]
+    [InlineData("POST /old/_refresh", "", "could not refresh old")]
+    [InlineData("POST /new/_refresh", "", "could not refresh new")]
+    [InlineData("POST /_reindex", "", "did not confirm that the reindex started")]
+    [InlineData("GET /_tasks/node:1", "", "could not be read 11 times in a row")]
+    [InlineData("POST /old/_search", "", "could not read which documents of the old index changed")]
+    [InlineData("PUT /old/_block/write", "", "could not block writes to old")]
+    [InlineData("POST /_aliases", "", "could not update aliases")]
+    [InlineData("POST /_aliases", """{ "message": "no route" }""", "could not update aliases")]
+    public async Task ReindexAsync_WhenAGatewayAnswersWithNotFound_KeepsTheAliasAndTheOldIndex(string request, string body, string reason)
+    {
+        // Arrange - the client counts such a response as valid
+        var elasticsearch = new StubElasticsearch { [request] = (404, body) };
+        if (request is "POST /old/_search")
+        {
+            int statsCount = 0;
+            elasticsearch.OnRequest = r =>
+            {
+                if (r is "GET /old/_stats")
+                    elasticsearch[r] = (200, StubElasticsearch.CreateStats(9 + ++statsCount));
+            };
+        }
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains(reason, ex.Reason);
+        Assert.DoesNotContain("may have moved", ex.Reason);
+        Assert.Equal(request is "POST /_aliases", elasticsearch.Requests.Contains("POST /_aliases"));
+        Assert.Equal(elasticsearch.Requests.Contains("PUT /old/_block/write"), elasticsearch.Requests.Contains("PUT /old/_settings"));
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("new")]
+    [InlineData("old")]
+    public async Task ReindexAsync_WhenTheAliasUpdateIsNotAcknowledged_ChecksWhetherItWasApplied(string aliasedIndex)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["POST /_aliases"] = (200, """{ "acknowledged": false }""") };
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_aliases" || aliasedIndex is "old")
+                return;
+
+            elasticsearch["GET /new/_alias"] = (200, """{ "new": { "aliases": { "alias": {} } } }""");
+            elasticsearch["GET /old/_alias"] = (200, """{ "old": { "aliases": {} } }""");
+        };
+
+        // Act
+        var reindex = elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        if (aliasedIndex is "new")
+            await reindex;
+        else
+            Assert.Contains("the aliases may have moved", (await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindex)).Reason);
+
+        Assert.Equal(aliasedIndex is "new" ? 1 : 2, elasticsearch.Requests.Count(r => r is "POST /_aliases"));
+        Assert.Equal(aliasedIndex is "new", elasticsearch.Requests.Contains("DELETE /old"));
     }
 
     [Theory]
@@ -717,6 +787,27 @@ public sealed class ElasticReindexerTests
         Assert.Contains("POST /_aliases", elasticsearch.Requests);
         Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(200, """{ "acknowledged": true }""", true)]
+    [InlineData(403, "{}", false)]
+    [InlineData(404, "", false)]
+    public async Task ReindexAsync_WhenTheOldIndexIsDeleted_OnlyReportsItIfElasticsearchConfirmsIt(int statusCode, string body, bool isDeleted)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["DELETE /old"] = (statusCode, body) };
+        var messages = new List<string?>();
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem, (_, message) =>
+        {
+            messages.Add(message);
+            return Task.CompletedTask;
+        });
+
+        // Assert
+        Assert.Equal(isDeleted, messages.Contains("Deleted index: old"));
     }
 
     [Fact]

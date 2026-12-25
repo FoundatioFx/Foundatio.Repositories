@@ -254,7 +254,7 @@ public class ElasticReindexer
             {
                 var response = await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(workItem.OldIndex, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), ct).AnyContext();
                 _logger.LogRequest(response);
-                if (!response.IsValidResponse && response.ApiCallDetails.HttpStatusCode is not 404)
+                if (!IsSuccessful(response) && response.ElasticsearchServerError is not { Status: 404 })
                     throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not allow writes to {workItem.OldIndex}"), response.OriginalException());
             }).AnyContext();
         }
@@ -318,7 +318,7 @@ public class ElasticReindexer
                 .SeqNoPrimaryTerm()
                 .Size(Math.Min(settings.MaxResultWindow ?? CHANGES_PAGE_SIZE, CHANGES_PAGE_SIZE)), ct).AnyContext();
             _logger.LogRequest(response);
-            if (!response.IsValidResponse || response.TimedOut || response.Shards.Failed > 0)
+            if (!IsSuccessful(response) || response.TimedOut || response.Shards.Failed > 0)
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not read which documents of the old index changed"), response.OriginalException());
 
             return response.Hits;
@@ -328,12 +328,13 @@ public class ElasticReindexer
     private async Task<bool> DeleteOldIndexAsync(ReindexWorkItem workItem)
     {
         var response = await _client.Indices.DeleteAsync(Indices.Index(workItem.OldIndex)).AnyContext();
-        if (response.IsValidResponse)
+        bool isDeleted = IsSuccessful(response);
+        if (isDeleted)
             _logger.LogRequest(response);
         else
             _logger.LogErrorRequest(response, "Failed to delete old index {OldIndex}, which still refuses writes", workItem.OldIndex);
 
-        return response.IsValidResponse;
+        return isDeleted;
     }
 
     private async Task<TaskReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, Query? query)
@@ -488,7 +489,7 @@ public class ElasticReindexer
         while (true)
         {
             var response = await _client.Tasks.GetAsync(request).AnyContext();
-            var task = response.IsValidResponse ? JsonSerializer.Deserialize<TaskWithReindexResponse>(response.ApiCallDetails.ResponseBodyInBytes, _taskSerializerOptions) : null;
+            var task = IsSuccessful(response) ? JsonSerializer.Deserialize<TaskWithReindexResponse>(response.ApiCallDetails.ResponseBodyInBytes, _taskSerializerOptions) : null;
             if (task is null)
             {
                 _logger.LogErrorRequest(response, "Error getting task status while reindexing: {OldIndex} -> {NewIndex}", workItem.OldIndex, workItem.NewIndex);
@@ -574,7 +575,7 @@ public class ElasticReindexer
     {
         var response = await _client.Tasks.ListAsync(t => t.Actions("*reindex").Detailed()).AnyContext();
         _logger.LogRequest(response);
-        if (!response.IsValidResponse || response.NodeFailures is { Count: > 0 } || response.TaskFailures is { Count: > 0 })
+        if (!IsSuccessful(response) || response.NodeFailures is { Count: > 0 } || response.TaskFailures is { Count: > 0 })
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not check for other running reindex tasks"), response.OriginalException());
 
         // The destination is only available as part of the description, e.g. "reindex from [employees-v1] to [employees-v2]".
@@ -603,12 +604,13 @@ public class ElasticReindexer
                 .Version()
                 .Size(1000)
             ).AnyContext();
-            if (response.IsValidResponse)
+            bool isFound = IsSuccessful(response);
+            if (isFound)
                 _logger.LogRequest(response);
             else
                 _logger.LogErrorRequest(response, "Error getting document {Index}/{Id}", workItem.OldIndex, group.Key);
 
-            if (!response.IsValidResponse || response.Hits.Count is 0)
+            if (!isFound || response.Hits.Count is 0)
             {
                 await RecordFailureAsync(workItem, group.First(), null).AnyContext();
                 continue;
@@ -635,7 +637,7 @@ public class ElasticReindexer
         }
 
         var createResponse = await _client.Indices.CreateAsync(errorIndex, d => d.Mappings(md => md.Dynamic(DynamicMapping.False))).AnyContext();
-        if (!createResponse.IsValidResponse)
+        if (!IsSuccessful(createResponse))
         {
             _logger.LogErrorRequest(createResponse, "Unable to create error index");
             return false;
@@ -667,7 +669,7 @@ public class ElasticReindexer
         // Let Elasticsearch generate the id, because documents with a different routing can share one.
         string errorIndex = $"{workItem.NewIndex}-error";
         var indexResponse = await _client.IndexAsync(new IndexRequest<object>(errorDocument, errorIndex, null)).AnyContext();
-        if (indexResponse.IsValidResponse)
+        if (IsSuccessful(indexResponse))
             _logger.LogRequest(indexResponse);
         else
             _logger.LogErrorRequest(indexResponse, "Error indexing document {Index}/{Id}", errorIndex, failure.Id);
@@ -682,7 +684,7 @@ public class ElasticReindexer
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var response = await _client.Tasks.CancelAsync(c => c.TaskId(reindexTaskId).WaitForCompletion(), cts.Token).AnyContext();
-            if (response.IsValidResponse)
+            if (IsSuccessful(response))
             {
                 _logger.LogRequest(response);
                 _logger.LogInformation("Cancelled reindex task {ReindexTaskId} for {OldIndex} -> {NewIndex}", reindexTaskId.FullyQualifiedId, oldIndex, newIndex);
@@ -756,7 +758,7 @@ public class ElasticReindexer
                     throw;
                 }
 
-                if (response.IsValidResponse)
+                if (response.Acknowledged && IsSuccessful(response))
                 {
                     _logger.LogRequest(response);
                     return;
@@ -766,7 +768,7 @@ public class ElasticReindexer
                 failure = new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not update aliases"), response.OriginalException());
 
                 // Without a clear refusal, the update may have been applied, or may still be applied later.
-                int? refusedStatus = response.ElasticsearchServerError is { Status: >= 400 and < 500 } error ? error.Status : null;
+                int? refusedStatus = response.ApiCallDetails.HttpStatusCode is >= 400 and < 500 and not 408 ? response.ApiCallDetails.HttpStatusCode : null;
                 mayHaveMoved |= refusedStatus is null;
                 if (mayHaveMoved && await IsAliasUpdateAppliedAsync(workItem, aliases.Keys).AnyContext())
                     failure = null;
@@ -837,10 +839,10 @@ public class ElasticReindexer
         var response = await _client.Transport.GetAsync<IndexAliasesResponse>(GetRequestPath(path)).AnyContext();
         _logger.LogRequest(response);
 
-        if (response.IsValidResponse)
+        if (IsSuccessful(response))
             return response.Indexes ?? [];
 
-        if (response.ApiCallDetails is { HttpStatusCode: 404 })
+        if (response.ElasticsearchServerError is { Status: 404 })
             return [];
 
         throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not read aliases"), response.OriginalException());
@@ -871,6 +873,14 @@ public class ElasticReindexer
             workItem.OldIndex, workItem.NewIndex, workItem.Alias);
     }
 
+    /// <summary>
+    /// Returns true if Elasticsearch carried out the request. The client also counts a 404 without an Elasticsearch error as valid, for example one from a gateway.
+    /// </summary>
+    private static bool IsSuccessful(ElasticsearchResponse response)
+    {
+        return response.IsValidResponse && response.ApiCallDetails.HttpStatusCode is not 404;
+    }
+
     private async Task<bool> IndexExistsAsync(ReindexWorkItem workItem, string index)
     {
         var response = await _client.Indices.ExistsAsync(index).AnyContext();
@@ -885,7 +895,7 @@ public class ElasticReindexer
     {
         var response = await _client.Indices.GetSettingsAsync(d => d.Indices(workItem.OldIndex)).AnyContext();
         _logger.LogRequest(response);
-        if (response.IsValidResponse && response.Settings.TryGetValue(workItem.OldIndex, out var state) && state.Settings?.Index is { } settings)
+        if (IsSuccessful(response) && response.Settings.TryGetValue(workItem.OldIndex, out var state) && state.Settings?.Index is { } settings)
             return settings;
 
         throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not read the settings of {workItem.OldIndex}"), response.OriginalException());
@@ -895,7 +905,7 @@ public class ElasticReindexer
     {
         var response = await _client.Indices.RefreshAsync(Indices.Index(index)).AnyContext();
         _logger.LogRequest(response);
-        if (!response.IsValidResponse || response.Shards is { Failed: > 0 })
+        if (!IsSuccessful(response) || response.Shards is { Failed: > 0 })
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not refresh {index}"), response.OriginalException());
     }
 
@@ -907,7 +917,7 @@ public class ElasticReindexer
             {
                 var response = await _client.CountAsync<object>(d => d.Indices(index), ct).AnyContext();
                 _logger.LogRequest(response);
-                if (response.IsValidResponse && response.Shards.Failed is 0)
+                if (IsSuccessful(response) && response.Shards.Failed is 0)
                     return response.Count;
 
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not count the documents of {index}"), response.OriginalException());
@@ -934,7 +944,7 @@ public class ElasticReindexer
             _logger.LogRequest(response);
 
             // A shard that isn't available or is moving to another node can be missing from the response, without an error.
-            if (response.IsValidResponse && response.Shards.Failed is 0 && response.Indices is { Count: 1 } indices
+            if (IsSuccessful(response) && response.Shards.Failed is 0 && response.Indices is { Count: 1 } indices
                 && indices.Values.First().Shards is { } shards && shards.Count == shardCount)
             {
                 var sequenceNumbers = shards.OrderBy(s => Int32.Parse(s.Key)).Select(s => s.Value.FirstOrDefault(c => c.Routing is { Primary: true })?.SeqNo).ToList();
