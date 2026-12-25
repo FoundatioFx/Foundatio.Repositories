@@ -563,6 +563,31 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenAnotherReindexAllowsWritesTooEarly_DoesNotMoveTheAlias()
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+
+        // Act - the other reindex fails and allows writes again, while this one has just copied the last changes
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
+        {
+            if (progress is 91)
+            {
+                await AddAsync(OldIndex, new Doc("2", "changed", LongAgo));
+            }
+            else if (progress is 96)
+            {
+                await AllowWritesAsync(OldIndex);
+                await AddAsync(OldIndex, new Doc("3", "not copied", LongAgo));
+            }
+        }));
+
+        // Assert
+        Assert.Contains($"writes to {OldIndex} were allowed again too early", ex.Reason);
+        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenAnotherReindexMovedTheAlias_Throws()
     {
         // Arrange
@@ -848,6 +873,12 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     {
         var response = await _client.Indices.AddBlockAsync(index, IndicesBlockOptions.Write, TestCancellationToken);
         Assert.True(response.ShardsAcknowledged);
+    }
+
+    private async Task AllowWritesAsync(string index)
+    {
+        var response = await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(index, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), TestCancellationToken);
+        Assert.True(response.IsValidResponse);
     }
 
     private async Task MoveAliasAsync(string index)

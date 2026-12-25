@@ -174,6 +174,10 @@ public class ElasticReindexer
             oldCount = await CountAsync(workItem, workItem.OldIndex).AnyContext();
             newCount = await CountAsync(workItem, workItem.NewIndex).AnyContext();
 
+            // A reindex that doesn't share a lock with this one may have removed the block, so that later writes were not copied.
+            if (!await RefusesWritesAsync(workItem).AnyContext())
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} were allowed again too early. Another reindex may be running");
+
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
             await StopOtherReindexesAsync(workItem).AnyContext();
 
