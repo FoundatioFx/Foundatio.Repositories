@@ -37,27 +37,36 @@ public static class ElasticIndexExtensions
     /// <exception cref="RepositoryException">The name is an alias of several indexes, or the aliases could not be read.</exception>
     internal static async Task<(string Index, IReadOnlyCollection<string> Aliases)> ResolveIndexAsync(this ElasticsearchClient client, string name, ILogger logger)
     {
-        var response = await client.Indices.GetAliasAsync(Indices.Index(name)).AnyContext();
+        var indexes = await client.GetIndexesByAliasAsync(name, logger).AnyContext();
+        return indexes.Count switch
+        {
+            0 => (name, []),
+            1 => (indexes.First().Key, indexes.First().Value),
+            _ => throw new RepositoryException($"{name} is an alias of several indexes ({String.Join(", ", indexes.Keys)}). Leave the alias on one of them and try again.")
+        };
+    }
+
+    /// <summary>
+    /// Returns the indexes that an alias points to, each with all of its aliases. The result is empty if the alias does not exist.
+    /// </summary>
+    /// <exception cref="RepositoryException">The aliases could not be read.</exception>
+    internal static async Task<IReadOnlyDictionary<string, IReadOnlyCollection<string>>> GetIndexesByAliasAsync(this ElasticsearchClient client, string alias, ILogger logger)
+    {
+        var response = await client.Indices.GetAliasAsync(Indices.Index(alias)).AnyContext();
         logger.LogRequest(response);
 
         if (response.ApiCallDetails.HttpStatusCode is 404)
-            return (name, []);
+            return ReadOnlyDictionary<string, IReadOnlyCollection<string>>.Empty;
 
         if (!response.IsValidResponse)
-            throw new RepositoryException(response.GetErrorMessage($"Error getting the index behind {name}"), response.OriginalException());
+            throw new RepositoryException(response.GetErrorMessage($"Error getting the indexes behind {alias}"), response.OriginalException());
 
 #if ELASTICSEARCH9
         var indexes = response.Aliases;
 #else
         var indexes = response.Values;
 #endif
-        var matches = indexes?.Where(i => i.Value.Aliases.ContainsKey(name)).ToList() ?? [];
-        return matches.Count switch
-        {
-            0 => (name, []),
-            1 => (matches[0].Key, matches[0].Value.Aliases.Keys.ToList()),
-            _ => throw new RepositoryException($"{name} is an alias of several indexes ({String.Join(", ", matches.Select(i => i.Key))}). Leave the alias on one of them and try again.")
-        };
+        return indexes?.Where(i => i.Value.Aliases.ContainsKey(alias)).ToDictionary(i => i.Key, i => (IReadOnlyCollection<string>)i.Value.Aliases.Keys.ToList()) ?? [];
     }
 
     public static SubmitAsyncSearchRequest ToAsyncSearchSubmitRequest<T>(this SearchRequest searchRequest) where T : class, new()

@@ -2007,7 +2007,10 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.True(indexResponse.IsValidResponse, indexResponse.DebugInformation);
 
         // Act
-        await index.ReindexAsync();
+        if (hasOriginalName)
+            await index.ReindexAsync();
+        else
+            await Assert.ThrowsAsync<RepositoryException>(() => index.ReindexAsync());
 
         // Assert
         var refreshResponse = await _client.Indices.RefreshAsync(name, TestCancellationToken);

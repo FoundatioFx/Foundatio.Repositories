@@ -59,6 +59,7 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
 
         // Act
         await newIndex.ReindexAsync();
+        await newIndex.MaintainAsync();
 
         // Assert
         Assert.Equal(2, await ((VersionedIndex)newIndex).GetCurrentVersionAsync());
@@ -128,6 +129,99 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(IndexKind.Versioned)]
+    [InlineData(IndexKind.Daily)]
+    [InlineData(IndexKind.Monthly)]
+    public async Task ReindexAsync_WhenTheRenamedIndexLostItsOriginalName_ThrowsAndChangesNothing(IndexKind kind)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string partition = GetPartition(kind, new DateTime(2024, 1, 15));
+        await CreateIndexAsync($"reindexed-v9-{_name}-v1{partition}", _name, $"{_name}{partition}");
+        var index = (VersionedIndex)CreateIndex(configuration, kind, 2);
+        await index.ConfigureAsync();
+        var aliases = await GetAliasesAsync();
+
+        // Act
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => index.ReindexAsync());
+        await Record.ExceptionAsync(() => configuration.ReindexAsync([index]));
+
+        // Assert
+        Assert.Contains($"{_name}-v", ex.Message);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Error && l.Exception?.Message == ex.Message);
+        Assert.Equal(-1, await index.GetCurrentVersionAsync());
+        Assert.Equal(aliases, await GetAliasesAsync());
+    }
+
+    [Theory]
+    [InlineData(IndexKind.Daily, 1)]
+    [InlineData(IndexKind.Daily, 2)]
+    [InlineData(IndexKind.Monthly, 2)]
+    public async Task ReindexAsync_WhenOnePartitionLostItsOriginalName_ThrowsAndChangesNothing(IndexKind kind, int otherVersion)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string partition = GetPartition(kind, new DateTime(2024, 1, 15));
+        string otherPartition = GetPartition(kind, new DateTime(2024, 2, 15));
+        string renamedIndex = $"reindexed-v9-{_name}-v1{partition}";
+        await CreateIndexAsync(renamedIndex, _name, $"{_name}{partition}");
+        await CreateIndexAsync($"{_name}-v{otherVersion}{otherPartition}", _name, $"{_name}{otherPartition}");
+        var index = (VersionedIndex)CreateIndex(configuration, kind, 2);
+        var aliases = await GetAliasesAsync();
+
+        // Act
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => index.ReindexAsync());
+        await Record.ExceptionAsync(() => configuration.ReindexAsync([index]));
+
+        // Assert
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Warning && l.Message.Contains(renamedIndex));
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Error && l.Exception?.Message == ex.Message);
+        Assert.Equal(aliases, await GetAliasesAsync());
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAnExpiredPartitionLostItsOriginalName_ReindexesTheOthers()
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string partition = GetPartition(IndexKind.Daily, DateTime.UtcNow);
+        await CreateIndexAsync($"reindexed-v9-{_name}-v1-2024.01.15", _name, $"{_name}-2024.01.15");
+        await CreateIndexAsync($"{_name}-v1{partition}", _name, $"{_name}{partition}");
+
+        // Act
+        await new DailyIndex(configuration, _name, 2) { MaxIndexAge = TimeSpan.FromDays(30) }.ReindexAsync();
+
+        // Assert
+        Assert.Equal([$"reindexed-v9-{_name}-v1-2024.01.15", $"{_name}-v2{partition}"], (await GetAliasesAsync()).Keys);
+    }
+
+    [Theory]
+    [InlineData(IndexKind.Versioned)]
+    [InlineData(IndexKind.Daily)]
+    public async Task ReindexAsync_WhenAnUnversionedIndexSharesTheAlias_LeavesItAlone(IndexKind kind)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string partition = GetPartition(kind, new DateTime(2024, 1, 15));
+        await CreateIndexAsync($"archive-{_name}", _name);
+        await CreateIndexAsync($"{_name}-v1{partition}", _name, $"{_name}{partition}");
+        var index = (VersionedIndex)CreateIndex(configuration, kind, 2);
+        await index.ConfigureAsync();
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        var aliases = await GetAliasesAsync();
+        Assert.Equal([$"archive-{_name}", $"{_name}-v2{partition}"], aliases.Keys);
+        Assert.Equal([_name], aliases[$"archive-{_name}"]);
+    }
+
+    [Theory]
     [InlineData(IndexKind.Daily)]
     [InlineData(IndexKind.Monthly)]
     public async Task MaintainAsync_WithRenamedPartitions_AppliesRetentionToOwnPartitions(IndexKind kind)
@@ -151,6 +245,8 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
 
         await CreateIndexAsync($"{_name}-v2-v1-2024.01.15", $"{_name}-v2", $"{_name}-v2-2024.01.15");
         string otherIndex = await RunUpgradeAssistantAsync($"{_name}-v2-v1-2024.01.15");
+        string expiredCacheKey = $"alias:{_name}{partitions[2]}";
+        await _cache.SetAsync(expiredCacheKey, "cached");
 
         // Act
         await index.MaintainAsync();
@@ -161,6 +257,7 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         Assert.Equal([_name, $"{_name}{partitions[1]}", $"{_name}-v1{partitions[1]}"], aliases[$"reindexed-v9-{_name}-v1{partitions[1]}"]);
         Assert.Equal([$"{_name}-v2", $"{_name}-v2-2024.01.15", $"{_name}-v2-v1-2024.01.15"], aliases[otherIndex]);
         Assert.Equal(3, aliases.Count);
+        Assert.False(await _cache.ExistsAsync(expiredCacheKey));
     }
 
     [Fact]

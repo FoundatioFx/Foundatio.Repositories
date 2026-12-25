@@ -374,7 +374,7 @@ Wildcard deletion (`DailyIndex.DeleteAsync`), maintenance, reindexing, and mappi
 
 - `DailyIndex` and `MonthlyIndex` own every name that starts with `{Name}-v{number}`, so an unconfigured `logs-v2-backup` counts as owned by `logs`.
 - `VersionedIndex` owns only `{Name}-v{number}` and its `-error` index. A derived class that adds a suffix must set `HasMultipleIndexes = true`.
-- A renamed copy, such as `reindexed-v9-logs-v1-2024.01.15` from Elastic's Upgrade Assistant, is recognized by the alias with its original name. Without that alias, maintenance, retention and reindexing skip it, and `VersionedIndex.GetCurrentVersionAsync` returns `-1` and logs a warning.
+- A renamed copy, such as `reindexed-v9-logs-v1-2024.01.15` from Elastic's Upgrade Assistant, is recognized by the alias with its original name. Without that alias, maintenance and retention skip it, `ReindexAsync` throws `RepositoryException`, and `GetCurrentVersionAsync` returns `-1` and logs a warning. Expired partitions, and an unversioned index that shares the application's alias with a versioned one, don't count.
 
 When changing this library itself, use the internal `Index.OwnsIndex` for any code that lists indexes by wildcard. `IndexInfo.Index` is the physical name; the internal `IndexInfo.OriginalName` gives the version and date. Elasticsearch rejects an alias in `_aliases` actions and `DELETE`, and with `ignore_unavailable` a `DELETE` of an alias reports success without deleting anything. Call the internal `ResolveIndexAsync` before either; it throws if the alias points to several indexes. `ElasticReindexer` resolves `OldIndex` and `NewIndex` itself, so work items use the original names.
 

@@ -265,15 +265,15 @@ public class VersionedIndex : Index, IVersionedIndex
 
     public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
     {
-        int currentVersion = await GetCurrentVersionAsync().AnyContext();
-        if (currentVersion < 0 || currentVersion >= Version)
+        int currentVersion = await GetKnownVersionAsync().AnyContext();
+        if (currentVersion >= Version)
             return;
 
         string lockKey = ElasticReindexer.GetLockName(Name);
         await using var reindexLock = await Configuration.LockProvider.AcquireAsync(lockKey, TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30)).AnyContext();
 
-        currentVersion = await GetCurrentVersionAsync().AnyContext();
-        if (currentVersion < 0 || currentVersion >= Version)
+        currentVersion = await GetKnownVersionAsync().AnyContext();
+        if (currentVersion >= Version)
             return;
 
         var reindexWorkItem = CreateReindexWorkItem(currentVersion);
@@ -294,6 +294,16 @@ public class VersionedIndex : Index, IVersionedIndex
 
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, _logger);
         await reindexer.ReindexAsync(reindexWorkItem, wrappedCallback).AnyContext();
+    }
+
+    /// <exception cref="RepositoryException">The current version is unknown, so a reindex would leave documents on it without an error.</exception>
+    private protected async Task<int> GetKnownVersionAsync()
+    {
+        int version = await GetCurrentVersionAsync().AnyContext();
+        if (version < 0)
+            throw new RepositoryException($"Unable to reindex {Name} to version {Version} because the alias {Name} points to an index whose version is unknown. Add an alias with its original name, which starts with {Name}-v, to that index and try again.");
+
+        return version;
     }
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
@@ -334,23 +344,8 @@ public class VersionedIndex : Index, IVersionedIndex
 
     protected virtual async Task<int> GetVersionFromAliasAsync(string alias)
     {
-        var response = await Configuration.Client.Indices.GetAliasAsync((Indices)alias).AnyContext();
-        if (!response.IsValidResponse && response.ElasticsearchServerError?.Status == 404)
-            return -1;
-
-#if ELASTICSEARCH9
-        var indices = response.Aliases;
-#else
-        var indices = response.Values;
-#endif
-        if (response.IsValidResponse && indices != null)
-        {
-            _logger.LogRequest(response);
-            return indices.Select(i => GetIndexVersion(GetOriginalName(i.Key, i.Value.Aliases.Keys))).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
-        }
-
-        _logger.LogErrorRequest(response, "Error getting index version from alias");
-        throw new RepositoryException(response.GetErrorMessage($"Error getting index version from alias {alias}"), response.OriginalException());
+        var indexes = await Configuration.Client.GetIndexesByAliasAsync(alias, _logger).AnyContext();
+        return indexes.Select(i => GetIndexVersion(GetOriginalName(i.Key, i.Value))).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
     }
 
     protected virtual int GetIndexVersion(string name)

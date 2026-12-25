@@ -184,8 +184,15 @@ public class DailyIndex : VersionedIndex
         return Configuration.TimeProvider.GetUtcNow().UtcDateTime.Date.SafeSubtract(alias.MaxAge) <= documentDateUtc.EndOfDay();
     }
 
+    /// <summary>
+    /// Returns the oldest version of the partitions that have not expired.
+    /// </summary>
+    /// <returns>-1 if the version of a partition is unknown, because it was renamed and lost the alias with its original name.</returns>
     public override async Task<int> GetCurrentVersionAsync()
     {
+        if (await HasUnknownPartitionAsync().AnyContext())
+            return -1;
+
         var indexes = await GetIndexesAsync().AnyContext();
         if (indexes.Count == 0)
             return Version;
@@ -211,6 +218,23 @@ public class DailyIndex : VersionedIndex
             .ToList();
 
         return allVersions.Count > 0 ? allVersions.First() : Version;
+    }
+
+    private async Task<bool> HasUnknownPartitionAsync()
+    {
+        var indexes = await Configuration.Client.GetIndexesByAliasAsync(Name, _logger).AnyContext();
+        var unknownPartitions = indexes.Where(i => !OwnsIndex(i.Key, i.Value) && i.Value.Any(IsUnexpiredPartitionAlias)).Select(i => i.Key).ToList();
+        if (unknownPartitions.Count is 0)
+            return false;
+
+        _logger.LogWarning("The alias {Name} points to partitions without a version in their name. They are not reindexed to version {Version}: {Indexes}", Name, Version, String.Join(", ", unknownPartitions));
+        return true;
+    }
+
+    private bool IsUnexpiredPartitionAlias(string name)
+    {
+        return DateTime.TryParseExact(name, $"\'{Name}-\'{DateFormat}", EnUs, DateTimeStyles.AdjustToUniversal, out var date)
+            && Configuration.TimeProvider.GetUtcNow().UtcDateTime <= GetIndexExpirationDate(date);
     }
 
     public virtual string[] GetIndexes(DateTime? utcStart, DateTime? utcEnd)
@@ -242,15 +266,15 @@ public class DailyIndex : VersionedIndex
 
     public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
     {
-        int currentVersion = await GetCurrentVersionAsync().AnyContext();
-        if (currentVersion < 0 || currentVersion >= Version)
+        int currentVersion = await GetKnownVersionAsync().AnyContext();
+        if (currentVersion >= Version)
             return;
 
         string lockKey = ElasticReindexer.GetLockName(Name);
         await using var reindexLock = await Configuration.LockProvider.AcquireAsync(lockKey, TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30)).AnyContext();
 
-        currentVersion = await GetCurrentVersionAsync().AnyContext();
-        if (currentVersion < 0 || currentVersion >= Version)
+        currentVersion = await GetKnownVersionAsync().AnyContext();
+        if (currentVersion >= Version)
             return;
 
         var indexes = await GetIndexesAsync(currentVersion).AnyContext();
@@ -333,7 +357,7 @@ public class DailyIndex : VersionedIndex
             if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate)
             {
                 var oldestIndex = indexGroup.First();
-                if (oldestIndex.CurrentVersion < 0)
+                if (indexGroup.All(i => i.CurrentVersion < 0))
                 {
                     try
                     {
