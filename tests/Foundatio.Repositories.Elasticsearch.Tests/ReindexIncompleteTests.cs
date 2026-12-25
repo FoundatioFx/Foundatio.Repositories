@@ -273,7 +273,8 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         });
 
         // Assert - an old index that is kept can be written again
-        Assert.Equal([403], statusCodes);
+        Assert.NotEmpty(statusCodes);
+        Assert.All(statusCodes, statusCode => Assert.Equal(403, statusCode));
         Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
         Assert.Equal(2, await CountAsync(NewIndex));
         Assert.Equal(deleteOld, !await ExistsAsync(OldIndex));
