@@ -251,7 +251,7 @@ await repository.PatchAsync(id, new PartialPatch(new { Age = 32 }));
 Use Elasticsearch Painless scripts:
 
 ```csharp
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter += params.increment")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter += params.increment;")
 {
     Params = new Dictionary<string, object> { ["increment"] = 1 }
 });
@@ -289,7 +289,7 @@ Patch multiple documents by query:
 // Increment counter for all employees in department
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Department, "Engineering"),
-    new ScriptPatch("ctx._source.reviewCount++"));
+    new ScriptPatch("ctx._source.reviewCount++;"));
 ```
 
 See [Patch Operations](/guide/patch-operations) for more details.

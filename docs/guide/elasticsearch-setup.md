@@ -251,7 +251,7 @@ For full-text search with exact matching:
 This creates:
 - `name` - Analyzed text field
 - `name.keyword` - Exact match keyword field
-- `name.sort` - Normalized for sorting
+- `name.sort` - Normalized for sorting. It needs the normalizer that `AddSortNormalizer()` adds, see [Index Settings](#index-settings). Without it, creating the index fails with `normalizer [sort] not found`.
 
 #### Nested Objects
 
@@ -580,8 +580,8 @@ var emp = await employeeRepository.GetByIdAsync(new Id(employee.Id, org.Id));
 // Or without routing (uses search fallback)
 var emp = await employeeRepository.GetByIdAsync(employee.Id);
 
-// Query children by parent
-var employees = await employeeRepository.FindAsync(q => q.ParentId("organization", org.Id));
+// Query children by parent, with the join name of the child
+var employees = await employeeRepository.FindAsync(q => q.ParentId("employee", org.Id));
 ```
 
 ### Parent-Child Soft Delete Behavior

@@ -81,7 +81,8 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
     {
         base.ConfigureIndex(idx.Settings(s => s
             .NumberOfReplicas(0)
-            .NumberOfShards(1)));
+            .NumberOfShards(1)
+            .Analysis(a => a.AddSortNormalizer())));
     }
 
     public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)

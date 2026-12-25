@@ -39,6 +39,7 @@ public class Employee : IIdentity, IHaveDates, ISupportSoftDeletes
 ### 2. Create Index Configuration
 
 ```csharp
+using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
@@ -48,6 +49,11 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
 {
     public EmployeeIndex(IElasticConfiguration configuration)
         : base(configuration, "employees", version: 1) { }
+
+    public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
+    {
+        base.ConfigureIndex(idx.Settings(s => s.Analysis(a => a.AddSortNormalizer())));
+    }
 
     public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
     {

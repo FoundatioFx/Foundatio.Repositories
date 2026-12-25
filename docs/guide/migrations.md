@@ -27,7 +27,7 @@ public enum MigrationType
 |------|------|------------|----------|
 | `Versioned` | Once | Fails permanently | Schema changes |
 | `VersionedAndResumable` | Once | Auto-retry | Long-running migrations |
-| `Repeatable` | Once per `Version` | Retry | Rebuild or reseed data on demand |
+| `Repeatable` | Once per `Version` | Tried 3 times, then not again until you raise `Version` | Rebuild or reseed data on demand |
 
 ## Creating Migrations
 
@@ -139,6 +139,12 @@ public class BackfillDataMigration : MigrationBase
 
 For work you may want to run again. It runs once, and again each time you raise its `Version`. For periodic work, use a [job](/guide/jobs):
 
+::: warning When repeatable migrations don't run
+- The first `RunMigrationsAsync()` on a new database only records the current version and runs nothing.
+- They need at least one versioned migration. If all migrations are repeatable, none of them ever runs.
+- One that failed or was stopped by a shutdown isn't tried again at the next start. Raise its `Version`.
+:::
+
 ```csharp
 public class CleanupExpiredDataMigration : MigrationBase
 {
@@ -202,7 +208,7 @@ public enum MigrationResult
 ```csharp
 // Register migration services
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
-services.AddSingleton<ILockProvider>(new InMemoryLockProvider());
+services.AddSingleton<ILockProvider>(sp => new CacheLockProvider(sp.GetRequiredService<ICacheClient>(), sp.GetRequiredService<IMessageBus>()));
 
 // Register migrations
 services.AddTransient<AddDepartmentFieldMigration>();
@@ -294,6 +300,9 @@ public class LongRunningMigration : MigrationBase
             q => q,
             async batch =>
             {
+                // Throw, because returning false would record the migration as completed
+                context.CancellationToken.ThrowIfCancellationRequested();
+
                 // Process batch
                 foreach (var employee in batch.Documents)
                 {
@@ -308,8 +317,7 @@ public class LongRunningMigration : MigrationBase
                 
                 context.Logger.LogInformation("Processed {Count} employees, lock renewed", processed);
                 
-                // Check for cancellation
-                return !context.CancellationToken.IsCancellationRequested;
+                return true;
             },
             o => o.PageLimit(500));
     }
@@ -411,7 +419,7 @@ public class NormalizeEmailMigration : MigrationBase
     {
         await _repository.PatchAllAsync(
             q => q.FieldHasValue(e => e.Email),
-            new ScriptPatch("ctx._source.email = ctx._source.email.toLowerCase()"));
+            new ScriptPatch("ctx._source.email = ctx._source.email.toLowerCase();"));
     }
 }
 ```
@@ -468,25 +476,20 @@ public class RemoveOrphanedRecordsMigration : MigrationBase
 
     public override async Task RunAsync(MigrationContext context)
     {
-        // Find all company IDs
-        var validCompanyIds = new HashSet<string>();
-        await _companyRepo.BatchProcessAsync(q => q, batch =>
-        {
-            context.CancellationToken.ThrowIfCancellationRequested();
-            validCompanyIds.UnionWith(batch.Documents.Select(c => c.Id));
-            return Task.FromResult(true);
-        }, o => o.IncludeSoftDeletes().PageLimit(1000));
-
-        if (validCompanyIds.Count is 0)
-            throw new InvalidOperationException("No companies found.");
-
-        // Remove employees with invalid company IDs
+        // Remove employees whose company no longer exists
         await _employeeRepo.BatchProcessAsync(
-            q => q,
+            q => q.FieldHasValue(e => e.CompanyId),
             async batch =>
             {
+                context.CancellationToken.ThrowIfCancellationRequested();
+
+                // Look the companies up by ID for each batch: this also finds one that was added just now
+                var companyIds = batch.Documents.Select(e => e.CompanyId).Distinct().ToArray();
+                var companies = await _companyRepo.GetByIdsAsync(companyIds, o => o.IncludeSoftDeletes());
+                var existingCompanyIds = companies.Select(c => c.Id).ToHashSet();
+
                 var orphaned = batch.Documents
-                    .Where(e => !validCompanyIds.Contains(e.CompanyId))
+                    .Where(e => !existingCompanyIds.Contains(e.CompanyId))
                     .ToList();
                 
                 if (orphaned.Any())

@@ -236,7 +236,6 @@ public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
         .Dynamic(DynamicMapping.False)
         .Properties(p => p
             .SetupDefaults()
-            .Keyword(e => e.Id)
             .Text(e => e.Name, t => t.AddKeywordAndSortFields())
         );
 }

@@ -183,7 +183,6 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
             .Dynamic(DynamicMapping.False)
             .Properties(p => p
                 .SetupDefaults()
-                .Keyword(e => e.Id)
                 .Keyword(e => e.CompanyId)
                 .Text(e => e.Name)
             );
@@ -397,7 +396,7 @@ Names are case-insensitive. The query must contain the tenant that [`GetTenantKe
 
 ### Patches
 
-Only `AddAsync` and `SaveAsync` fill `Idx`. A patch that changes `Data` stores the new value, but queries keep finding the old one until the document is saved.
+Only `AddAsync` and `SaveAsync` fill `Idx`. A patch that changes `Data` stores the new value, but queries keep finding the old one until the document is saved. `PatchAllAsync` with an `ActionPatch` or a `JsonPatch` clears `Idx`, even when it changes another property: custom field queries then miss the document until it is saved.
 
 ### Type Mismatches
 
@@ -668,7 +667,7 @@ await _customFieldDefinitionRepository.RemoveAllAsync(q => q
     o => o.IncludeSoftDeletes());
 ```
 
-Without `IncludeSoftDeletes()`, soft-deleted definitions stay and keep their slots. If you have the concrete `CustomFieldDefinitionRepository`, call `RemoveByTenantAsync(nameof(Employee), "tenant-123")` instead.
+Without `IncludeSoftDeletes()`, soft-deleted definitions stay and keep their slots.
 
 ### Slot Reclamation
 

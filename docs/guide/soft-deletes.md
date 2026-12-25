@@ -288,7 +288,7 @@ parent.IsDeleted = true;
 await parentRepository.SaveAsync(parent);
 
 // Children are now filtered out (even though they're not deleted)
-var children = await childRepository.FindAsync(q => q.ParentId("parent-child", parent.Id));
+var children = await childRepository.FindAsync(q => q.ParentId("child", parent.Id));
 // Returns empty - children are filtered because parent is deleted
 
 // Restore parent
@@ -296,7 +296,7 @@ parent.IsDeleted = false;
 await parentRepository.SaveAsync(parent);
 
 // Children are now visible again
-var children = await childRepository.FindAsync(q => q.ParentId("parent-child", parent.Id));
+var children = await childRepository.FindAsync(q => q.ParentId("child", parent.Id));
 // Returns children
 ```
 

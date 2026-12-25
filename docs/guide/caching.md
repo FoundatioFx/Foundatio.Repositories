@@ -208,7 +208,7 @@ Every patch removes the entry stored by document ID. Entries with a custom key a
 ```csharp
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Department, "Engineering"),
-    new ScriptPatch("ctx._source.salary += 1000"));
+    new ScriptPatch("ctx._source.salary += 1000;"));
 
 await repository.InvalidateCacheAsync("dept:engineering:employees");
 ```
@@ -257,7 +257,10 @@ Override `InvalidateCacheAsync` to handle custom cache keys:
 ```csharp
 public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
-    public EmployeeRepository(EmployeeIndex index) : base(index) { }
+    public EmployeeRepository(EmployeeIndex index) : base(index)
+    {
+        OriginalsEnabled = true;  // Needed to remove the key of the old email when it changes
+    }
 
     // Override to invalidate email cache when documents change
     protected override async Task InvalidateCacheAsync(
@@ -449,7 +452,10 @@ You can use custom cache keys to make `FindOneAsync` work reliably without requi
 ```csharp
 public class UserRepository : ElasticRepositoryBase<User>
 {
-    public UserRepository(UserIndex index) : base(index) { }
+    public UserRepository(UserIndex index) : base(index)
+    {
+        OriginalsEnabled = true;  // Needed to remove the key of the old email when it changes
+    }
 
     public async Task<User?> GetByEmailAddressAsync(string emailAddress)
     {

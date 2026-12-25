@@ -142,7 +142,7 @@ public class UserRepository : ElasticRepositoryBase<User>
 }
 ```
 
-The first call searches Elasticsearch (may be a dirty read), but caches the result by the email key. Subsequent calls return the cached result. When the document is saved, the repository's cache invalidation clears the key, and the next lookup fetches fresh data. See [Caching - Custom Cache Keys for Eventual Consistency](caching.md#custom-cache-keys-for-eventual-consistency) for the full pattern with `InvalidateCacheAsync`.
+The first call searches Elasticsearch (may be a dirty read), but caches the result by the email key. Subsequent calls return the cached result. The repository only clears the keys of IDs when the document is saved, so override `InvalidateCacheAsync` to clear this one too. See [Caching - Custom Cache Keys for Eventual Consistency](caching.md#custom-cache-keys-for-eventual-consistency) for the full pattern.
 
 ### ImmediateConsistency (Tests Only)
 

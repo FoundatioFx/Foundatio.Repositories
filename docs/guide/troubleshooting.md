@@ -274,7 +274,7 @@ Don't use `VersionCheck(false)` for this; it's inverted today ([#344](https://gi
 
 ```csharp
 // Applied to the latest document on the node; conflicts are retried there
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++;"));
 ```
 
 4. **Make sure `Version` came from a read.** A `Version` you set yourself, one read from `_source` (raw queries, `top_hits` aggregations), or one captured before a reindex can be stale. See [Versioning](/guide/versioning#where-the-version-comes-from-on-reads).

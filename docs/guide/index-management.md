@@ -169,7 +169,7 @@ If a document's date is older than `MaxIndexAge`, `EnsureDateIndexAsync` throws 
 
 Reads resolve differently depending on whether you look up a single document or run a query:
 
-- **Single-document lookups** (`GetByIdAsync`, `ExistsAsync`, and id-based `PatchAsync` / `RemoveAsync`) route directly to **one** dated alias by parsing the ObjectId in the id back into its creation date. This avoids scanning every period. `GetByIdAsync` and `ExistsAsync(id)` look nowhere else, so they don't find a document that was stored under another date. `GetByIdsAsync` and `RemoveAsync(id)` then search the umbrella alias.
+- **Single-document lookups** (`GetByIdAsync`, `ExistsAsync`, and id-based `PatchAsync` / `RemoveAsync`) route directly to **one** dated alias by parsing the ObjectId in the id back into its creation date. This avoids scanning every period. `GetByIdAsync` and `ExistsAsync(id)` look nowhere else, so they don't find a document that was stored under another date. `GetByIdsAsync` then searches the umbrella alias. To patch or remove such a document, load it with `GetByIdsAsync` first and save or remove that document.
 - **Queries** (`FindAsync`, `CountAsync`, `PatchAllAsync`, `RemoveAllAsync`) resolve their target indexes via `GetIndexesByQuery`:
   - `.Index("name")` targets explicit index/alias names.
   - `.Index(start, end)` expands to the list of dated aliases in that range (partition pruning).
@@ -304,7 +304,7 @@ public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
             .Keyword(e => e.CompanyId)
             .Keyword(e => e.Status)
 
-            // Text fields with keywords (full-text + exact match)
+            // Text fields with keywords (full-text + exact match), need AddSortNormalizer() in ConfigureIndex
             .Text(e => e.Name, t => t.AddKeywordAndSortFields())
             .Text(e => e.Email, t => t.AddKeywordAndSortFields())
 
@@ -394,7 +394,11 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
     }
 }
 
-// Step 2: Run the reindex directly — deterministic and awaitable.
+// Step 2: Create the new index with its mapping. ReindexAsync() doesn't: without this step,
+// Elasticsearch guesses the mapping, and the old index is deleted after the copy.
+await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+
+// Step 3: Run the reindex directly — deterministic and awaitable.
 // ConfigureIndexesAsync()'s default only enqueues a work item; see below.
 await configuration.ReindexAsync();
 ```

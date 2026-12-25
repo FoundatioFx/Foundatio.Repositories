@@ -369,9 +369,10 @@ await configuration.MaintainIndexesAsync();
 ### ReindexAsync
 
 ```csharp
-await configuration.ReindexAsync(async (progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: (progress, message) =>
 {
     _logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
+    return Task.CompletedTask;
 });
 ```
 

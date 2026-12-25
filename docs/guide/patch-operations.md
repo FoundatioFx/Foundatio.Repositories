@@ -102,16 +102,20 @@ await repository.PatchAsync(id, new PartialPatch(new
 
 Every property of the object is written, including `null` values. Leave a property out to keep its stored value. Nested objects are merged with the stored object and arrays are replaced. If the repository sets `DefaultPipeline`, nested objects are replaced too, so pass all their properties.
 
+::: danger `PatchAllAsync` with a `PartialPatch` and a `DefaultPipeline` loses data
+In a repository that sets `DefaultPipeline`, this combination clears every field that isn't in the patch. Use a `ScriptPatch` instead.
+:::
+
 ### ScriptPatch
 
-Use Elasticsearch Painless scripts for complex updates:
+Use Elasticsearch Painless scripts for complex updates. End the last statement with a semicolon: for models with `IHaveDates`, the repository appends the code that sets `UpdatedUtc`, and the script doesn't compile without it.
 
 ```csharp
 // Increment a counter
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.viewCount++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.viewCount++;"));
 
 // Increment with parameter
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter += params.amount")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter += params.amount;")
 {
     Params = new Dictionary<string, object> { ["amount"] = 5 }
 });
@@ -128,13 +132,13 @@ await repository.PatchAsync(id, new ScriptPatch(@"
 });
 
 // Array operations
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.add(params.tag)")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.add(params.tag);")
 {
     Params = new Dictionary<string, object> { ["tag"] = "featured" }
 });
 
 // Remove from array
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.remove(ctx._source.tags.indexOf(params.tag))")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.remove(ctx._source.tags.indexOf(params.tag));")
 {
     Params = new Dictionary<string, object> { ["tag"] = "draft" }
 });
@@ -308,7 +312,7 @@ var ids = new[] { "emp-1", "emp-2", "emp-3" };
 await repository.PatchAsync(ids, new PartialPatch(new { Department = "Engineering" }));
 
 // Script patch
-await repository.PatchAsync(ids, new ScriptPatch("ctx._source.reviewCount++"));
+await repository.PatchAsync(ids, new ScriptPatch("ctx._source.reviewCount++;"));
 ```
 
 ### Patch by Query (PatchAllAsync)
@@ -326,7 +330,7 @@ Console.WriteLine($"Updated {updated} documents");
 // Increment counter for all matching
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Status, "active"),
-    new ScriptPatch("ctx._source.loginCount++"));
+    new ScriptPatch("ctx._source.loginCount++;"));
 
 // Conditional bulk update
 await repository.PatchAllAsync(
@@ -362,17 +366,17 @@ await repository.PatchAsync(id, patch, o => o.Notifications(false));
 
 ```csharp
 // Atomic increment
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.viewCount++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.viewCount++;"));
 
 // Increment by amount
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.balance += params.amount")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.balance += params.amount;")
 {
     Params = new Dictionary<string, object> { ["amount"] = 100.00m }
 });
 
 // Decrement with floor
 await repository.PatchAsync(id, new ScriptPatch(@"
-    ctx._source.stock = Math.max(0, ctx._source.stock - params.quantity)
+    ctx._source.stock = Math.max(0, ctx._source.stock - params.quantity);
 ")
 {
     Params = new Dictionary<string, object> { ["quantity"] = 5 }
@@ -383,7 +387,7 @@ await repository.PatchAsync(id, new ScriptPatch(@"
 
 ```csharp
 // Add to array
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.add(params.tag)")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.add(params.tag);")
 {
     Params = new Dictionary<string, object> { ["tag"] = "featured" }
 });
@@ -409,7 +413,7 @@ await repository.PatchAsync(id, new ScriptPatch(@"
 });
 
 // Clear array
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.clear()"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.tags.clear();"));
 ```
 
 ### Conditional Updates
@@ -450,7 +454,7 @@ await repository.PatchAsync(id, new ScriptPatch(@"
 
 ```csharp
 // Update a custom timestamp field
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.lastAccessedAt = params.now")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.lastAccessedAt = params.now;")
 {
     Params = new Dictionary<string, object> { ["now"] = DateTime.UtcNow }
 });
@@ -460,7 +464,7 @@ await repository.PatchAsync(id, new ScriptPatch("ctx._source.lastAccessedAt = pa
 
 ```csharp
 // Update nested field
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.address.city = params.city")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.address.city = params.city;")
 {
     Params = new Dictionary<string, object> { ["city"] = "Seattle" }
 });
@@ -487,7 +491,7 @@ await repository.PatchAsync(id, new PartialPatch(new { Email = newEmail }));
 await repository.InvalidateCacheAsync($"employee:email:{oldEmail}");
 ```
 
-`ActionPatch` calls your `InvalidateCacheAsync(documents)` override instead. See [Cache Invalidation](#cache-invalidation) for all patch types.
+`ActionPatch` calls your `InvalidateCacheAsync(documents)` override instead, but only with the changed document: `Original` is `null`, so remove the key of the old value yourself. See [Cache Invalidation](#cache-invalidation) for all patch types.
 
 ## Soft Delete Behavior
 
@@ -572,7 +576,7 @@ See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full
 
 ```csharp
 // Good: Atomic increment
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++;"));
 
 // Less efficient: Fetch, modify, save
 var doc = await repository.GetByIdAsync(id);

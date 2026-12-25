@@ -191,7 +191,7 @@ await repository.PatchAllAsync(
     new PartialPatch(new { companyName = "New Corp" }));
 
 // ScriptPatch -- atomic server-side update
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.yearsEmployed++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.yearsEmployed++;"));
 
 // ScriptPatch with params
 await repository.PatchAsync(id, new ScriptPatch(
@@ -219,7 +219,7 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
 
 // Patch multiple by IDs
 await repository.PatchAsync(new Ids(id1, id2, id3),
-    new ScriptPatch("ctx._source.yearsEmployed++"));
+    new ScriptPatch("ctx._source.yearsEmployed++;"));
 ```
 
 **Return values:** `PatchAsync(Id)` returns `Task<bool>`, `PatchAsync(Ids)` and `PatchAllAsync` return `Task<long>`.
@@ -263,7 +263,7 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 | Mapping Call | When to Use | ES Type |
 | --- | --- | --- |
 | `.Keyword(e => e.Field)` | Exact match, filtering, aggregations | `keyword` |
-| `.Text(e => e.Field, t => t.AddKeywordAndSortFields())` | Full-text search + exact match + sorting | `text` + `.keyword` + `.sort` sub-fields |
+| `.Text(e => e.Field, t => t.AddKeywordAndSortFields())` | Full-text search + exact match + sorting. Needs `.Analysis(a => a.AddSortNormalizer())` in `ConfigureIndex` | `text` + `.keyword` + `.sort` sub-fields |
 | `.IntegerNumber(e => e.Field)` | Integer numeric fields | `integer` |
 | `.LongNumber(e => e.Field)` | Long numeric fields | `long` |
 | `.DoubleNumber(e => e.Field)` | Double numeric fields | `double` |
@@ -283,7 +283,7 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 - For `Index<T>` / `VersionedIndex<T>`: `ConfigureIndexesAsync` (or the lazy first-write path) calls the PUT Mapping API on the existing index, adding the new field mapping additively.
 - For `DailyIndex<T>` / `MonthlyIndex<T>`: new daily/monthly physical indexes are created on-demand with the full current mapping. **Already-created daily/monthly indexes are NOT updated** -- `DailyIndex.ConfigureAsync` is a no-op.
 
-**Version bump IS required** -- changing an existing field's type or analyzer (e.g., `Text` to `Keyword`). Elasticsearch does not allow in-place type changes. Bump the `VersionedIndex` version, then run `configuration.ReindexAsync()`. It creates the new index with the correct mapping and copies the documents.
+**Version bump IS required** -- changing an existing field's type or analyzer (e.g., `Text` to `Keyword`). Elasticsearch does not allow in-place type changes. Bump the `VersionedIndex` version, run `configuration.ConfigureIndexesAsync(beginReindexingOutdated: false)` to create the new index with its mapping, then `configuration.ReindexAsync()` to copy the documents. `ReindexAsync()` alone doesn't create the index: Elasticsearch then guesses the mapping, and the old index is deleted.
 
 ### Existing Documents After Adding a New Mapping
 

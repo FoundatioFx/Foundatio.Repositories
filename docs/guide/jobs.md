@@ -252,14 +252,14 @@ public class ReindexMigration : MigrationBase
     public ReindexMigration(IElasticConfiguration configuration)
     {
         _configuration = configuration;
+        MigrationType = MigrationType.VersionedAndResumable;
     }
 
-    public override MigrationType MigrationType => MigrationType.VersionedAndResumable;
     public override int? Version => 15;
 
     public override async Task RunAsync(MigrationContext context)
     {
-        await _configuration.ReindexAsync(async (progress, message) =>
+        await _configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
         {
             context.Logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
 
