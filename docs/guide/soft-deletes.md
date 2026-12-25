@@ -100,7 +100,7 @@ await repository.RemoveAsync(employee);
 |-----|----------|-------|
 | `AddAsync` | N/A | New documents typically have `IsDeleted = false` |
 | `SaveAsync` | Use for soft delete | Set `IsDeleted = true` and save |
-| `RemoveAsync` | **HARD DELETE** | Permanently removes document |
+| `RemoveAsync` | **HARD DELETE** | Permanently removes the document, including one that is soft-deleted |
 | `RemoveAllAsync` | **HARD DELETE** | Permanently removes matching documents |
 | `PatchAsync` | No filtering | Operates directly by ID |
 | `PatchAllAsync` | Filters deleted | Query respects `SoftDeleteMode` |
@@ -186,6 +186,15 @@ await repository.RemoveAsync(id);
 await repository.RemoveAsync(employee);
 await repository.RemoveAsync(employees);
 ```
+
+Removing by ID also removes documents that are already soft-deleted. If you set a soft delete mode, documents in another state are kept and the call still succeeds. The state is read from Elasticsearch, not from the cache:
+
+```csharp
+// Permanently delete only if the document is already soft-deleted
+await repository.RemoveAsync(id, o => o.SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
+```
+
+Removing by ID raises the same events and `ChangeType.Removed` notification as removing the document itself. If Elasticsearch can't read the document, it throws a `DocumentException` instead of leaving the document in place without telling you. See [Remove by ID](/guide/crud-operations#remove-by-id).
 
 ### RemoveAllAsync (Hard Delete)
 
@@ -422,13 +431,8 @@ foreach (var id in selectedIds)
     await repository.PatchAsync(id, new PartialPatch(new { IsDeleted = false }));
 }
 
-// Permanently delete selected items
-foreach (var id in selectedIds)
-{
-    var item = await repository.GetByIdAsync(id, o => o.SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
-    if (item != null)
-        await repository.RemoveAsync(item);
-}
+// Permanently delete selected items, but keep any that were restored in the meantime
+await repository.RemoveAsync(new Ids(selectedIds), o => o.SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
 ```
 
 ## Summary Table
@@ -441,7 +445,7 @@ foreach (var id in selectedIds)
 | `CountAsync` | Filtered by default | Use `SoftDeleteMode()` to control |
 | `ExistsAsync` | Filtered by default | Use `IncludeSoftDeletes()` to include |
 | `SaveAsync` | Use to soft delete | Set `IsDeleted = true` |
-| `RemoveAsync` | **Hard deletes** | Permanently removes |
+| `RemoveAsync` | **Hard deletes** | By ID, a mode you set decides which documents are removed |
 | `RemoveAllAsync` | **Hard deletes** | Query respects mode |
 | `PatchAsync` | No filtering | Works on any document |
 | `PatchAllAsync` | Query filtered | Use `IncludeSoftDeletes()` |

@@ -223,7 +223,8 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
                 doc.IndexSlot = availableSlot;
 
                 await _cache.ListRemoveAsync(slotFieldScopeKey, [availableSlot]).AnyContext();
-                await _cache.ListAddAsync(namesFieldScopeKey, [doc.Name]).AnyContext();
+                if (!doc.IsDeleted)
+                    await _cache.ListAddAsync(namesFieldScopeKey, [doc.Name]).AnyContext();
                 _logger.LogTrace("New field {FieldName} using slot {IndexSlot} for {FieldScope}", doc.Name, doc.IndexSlot, slotFieldScopeKey);
 
                 await base.AddAsync([doc], options).AnyContext();
@@ -276,9 +277,14 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
             foreach (var doc in args.Documents)
             {
                 string slotFieldScopeKey = GetSlotFieldScopeCacheKey(doc.Value.EntityType, doc.Value.TenantKey, doc.Value.IndexType);
-                string namesFieldScopeKey = GetNamesFieldScopeCacheKey(doc.Value.EntityType, doc.Value.TenantKey);
                 await _cache.ListAddAsync(slotFieldScopeKey, [doc.Value.IndexSlot]).AnyContext();
-                await _cache.ListRemoveAsync(namesFieldScopeKey, [doc.Value.Name]).AnyContext();
+
+                // A deleted definition does not reserve its name, and another definition may use it now.
+                if (!doc.Value.IsDeleted)
+                {
+                    string namesFieldScopeKey = GetNamesFieldScopeCacheKey(doc.Value.EntityType, doc.Value.TenantKey);
+                    await _cache.ListRemoveAsync(namesFieldScopeKey, [doc.Value.Name]).AnyContext();
+                }
             }
         }
     }

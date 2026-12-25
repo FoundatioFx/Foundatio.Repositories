@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Core.MGet;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Parsers;
 using Foundatio.Repositories.Elasticsearch.Extensions;
@@ -904,6 +905,272 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         var results = await _dailyRepository.GetByIdsAsync(new[] { yesterdayLog.Id });
         Assert.NotNull(results);
         Assert.Single(results);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithItemError_DoesNotCacheDocumentAsNotFound()
+    {
+        var identity = await _identityRepository.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+        Assert.NotNull(await _identityRepository.GetByIdAsync(identity.Id, o => o.Cache()));
+        await CloseIndexAsync(_configuration.Identities.Name);
+
+        // The custom key misses, so the ID is read from the closed index.
+        Assert.Empty(await _identityRepository.GetByIdsAsync([identity.Id], o => o.Cache("custom").ThrowOnMultiGetErrors(false)));
+
+        // The document cached by ID before the failure is still there.
+        Assert.Equal(identity, await _identityRepository.GetByIdAsync(identity.Id, o => o.Cache()));
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithItemErrorsAndThrowOnMultiGetErrors_Throws()
+    {
+        var identities = IdentityGenerator.GenerateIdentities(12);
+        await _identityRepository.AddAsync(identities, o => o.ImmediateConsistency());
+        var ids = new Ids(identities.Select(i => i.Id));
+        await CloseIndexAsync(_configuration.Identities.Name);
+
+        Assert.Empty(await _identityRepository.GetByIdsAsync(ids));
+
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _identityRepository.GetByIdsAsync(ids, o => o.Cache().ThrowOnMultiGetErrors()));
+        Assert.StartsWith("Error getting 12 document(s)", exception.Message);
+        Assert.Contains(identities[0].Id, exception.Message);
+        Assert.Contains("index_closed_exception", exception.Message);
+        Assert.EndsWith("and 2 more", exception.Message);
+        var errors = Assert.IsAssignableFrom<IReadOnlyCollection<MultiGetError>>(exception.Data["MultiGetErrors"]);
+        Assert.Equal(identities.Select(i => i.Id).Order(), errors.Select(e => e.Id).Order());
+        Assert.Equal(0, _cache.Count);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithMissingDocumentAndThrowOnMultiGetErrors_ReturnsFoundDocuments()
+    {
+        var identity = await _identityRepository.AddAsync(IdentityGenerator.Generate());
+
+        var results = await _identityRepository.GetByIdsAsync([identity.Id, "missing"], o => o.ThrowOnMultiGetErrors());
+
+        Assert.Equal(identity, Assert.Single(results));
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithMissingDailyIndexAndThrowOnMultiGetErrors_ReturnsFoundDocuments()
+    {
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var outOfSyncLog = await AddOutOfSyncLogAsync(2000);
+        string missingId = GenerateLogId(2001);
+
+        var results = await _dailyRepository.GetByIdsAsync([log.Id, outOfSyncLog.Id, missingId], o => o.ThrowOnMultiGetErrors());
+
+        Assert.Equal(new[] { log.Id, outOfSyncLog.Id }.Order(), results.Select(l => l.Id).Order());
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithMissingIndexAndThrowOnMultiGetErrors_ReturnsNoDocuments()
+    {
+        // Daily indexes are only created when a document is added.
+        var response = await _client.Indices.DeleteAsync(_configuration.Identities.Name, TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        Assert.Empty(await _identityRepository.GetByIdsAsync([GenerateLogId(2000)], o => o.ThrowOnMultiGetErrors()));
+        Assert.Empty(await _dailyRepository.GetByIdsAsync([GenerateLogId(2000)], o => o.ThrowOnMultiGetErrors()));
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithFallbackSearchOfMissingAndExistingIndexesAndThrowOnMultiGetErrors_Throws()
+    {
+        var log = await AddOutOfSyncLogAsync(2000);
+        _dailyRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Index(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow));
+
+        // Elasticsearch rejects the whole search because yesterday has no index, so the document in today's index isn't found.
+        await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors()));
+        Assert.Equal(log, Assert.Single(await _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors(false))));
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithUnreadableDailyIndexAndThrowOnMultiGetErrors_ThrowsOnlyWhenFallbackMissesDocument()
+    {
+        var outOfSyncLog = await AddOutOfSyncLogAsync(2000);
+        string unreadableId = GenerateLogId(2001);
+
+        // These indexes aren't part of the repository's alias, so the fallback search succeeds without them.
+        foreach (string day in new[] { "2000.01.01", "2001.01.01" })
+            await CreateUnavailableIndexAsync($"daily-logevents-v1-{day}", $"daily-logevents-{day}");
+
+        Assert.Equal(outOfSyncLog, Assert.Single(await _dailyRepository.GetByIdsAsync([outOfSyncLog.Id], o => o.ThrowOnMultiGetErrors())));
+
+        var exception = await Assert.ThrowsAsync<DocumentException>(() =>
+            _dailyRepository.GetByIdsAsync([outOfSyncLog.Id, unreadableId], o => o.ThrowOnMultiGetErrors()));
+        Assert.Contains(unreadableId, exception.Message);
+        Assert.DoesNotContain(outOfSyncLog.Id, exception.Message);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithUnavailableDailyIndex_ReturnsReadableDocuments()
+    {
+        var log = await AddOutOfSyncLogAsync(2000);
+        await CreateUnavailableIndexAsync("daily-logevents-v1-2001.01.01", _configuration.DailyLogEvents.Name);
+
+        Assert.Equal(log, Assert.Single(await _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors(false))));
+    }
+
+    [Theory]
+    [InlineData("offset")]
+    [InlineData("search-after")]
+    [InlineData("search-before")]
+    [InlineData("scroll")]
+    public async Task GetByIdsAsync_WithOptionsFromPagedSearch_ReturnsAllDocuments(string paging)
+    {
+        var logs = await AddOutOfSyncLogsAsync(3);
+
+        // Moving to another page changes the options that the search was started with.
+        var options = new CommandOptions<LogEvent>().PageLimit(1).SearchAfterPaging(paging.StartsWith("search")).ThrowOnMultiGetErrors();
+        if (paging is "scroll")
+            options.SnapshotPaging();
+        var page = await _dailyRepository.FindAsync(new RepositoryQuery<LogEvent>(), options);
+        if (paging is "scroll")
+            options.SnapshotPagingScrollId(page);
+        else
+            Assert.True(await page.NextPageAsync());
+        if (paging is "search-before")
+            options.SearchBeforeToken(page.GetSearchBeforeToken(), _serializer);
+
+        var results = await _dailyRepository.GetByIdsAsync(new Ids(logs.Select(l => l.Id)), options);
+
+        Assert.Equal(logs.Select(l => l.Id).Order(), results.Select(l => l.Id).Order());
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithRoutedDocumentRequestedWithoutRoutingAndThrowOnMultiGetErrors_ReturnsFallbackDocument()
+    {
+        using var repository = new RoutedLogEventRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Generate(GenerateLogId(2000), createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+        await CreateUnavailableIndexAsync("daily-logevents-v1-2000.01.01", "daily-logevents-2000.01.01");
+
+        Assert.Equal(log, Assert.Single(await repository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors())));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task GetByIdsAsync_WithIncompleteFallbackSearchAndThrowOnMultiGetErrors_ThrowsWithoutLeakingContexts(int failingSearch)
+    {
+        // The fallback searches for 1000 IDs at a time.
+        var logs = await AddOutOfSyncLogsAsync(1001);
+        var ids = new Ids(logs.Select(l => l.Id));
+
+        const string unavailableIndex = "daily-logevents-v1-2001.01.01";
+        int search = 0;
+        _dailyRepository.BeforeQuery.AddHandler(async (_, _) =>
+        {
+            if (++search == failingSearch)
+                await CreateUnavailableIndexAsync(unavailableIndex, _configuration.DailyLogEvents.Name);
+        });
+
+        CommandOptionsDescriptor<LogEvent>[] pagingModes =
+        [
+            o => o,
+            o => o.SnapshotPaging(),
+            o => o.SearchAfterPaging(SearchAfterPagingMode.PointInTime),
+            o => o.AsyncQuery(TimeSpan.Zero)
+        ];
+        foreach (var paging in pagingModes)
+        {
+            search = 0;
+            await Assert.ThrowsAsync<DocumentException>(() => _dailyRepository.GetByIdsAsync(ids, o => paging(o).ThrowOnMultiGetErrors()));
+            Assert.Equal(failingSearch, search);
+
+            await _client.Indices.DeleteAsync(unavailableIndex, TestCancellationToken);
+        }
+
+        var stats = await _client.Indices.StatsAsync(s => s.Indices(_configuration.DailyLogEvents.Name), TestCancellationToken);
+        Assert.Equal(0, stats.All.Total!.Search!.OpenContexts);
+        Assert.Equal(0, stats.All.Total.Search.ScrollTotal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithFallbackSearchPastResultWindow_ReturnsAllDocuments(bool throwOnMultiGetErrors)
+    {
+        // The fallback reads 1000 documents per page, so a second page would pass this window.
+        var logs = await AddOutOfSyncLogsAsync(1001);
+        var response = await _client.Indices.PutSettingsAsync(_configuration.DailyLogEvents.Name, r => r.Settings(s => s.MaxResultWindow(2000)), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        var results = await _dailyRepository.GetByIdsAsync(new Ids(logs.Select(l => l.Id)), o => o.ThrowOnMultiGetErrors(throwOnMultiGetErrors));
+
+        Assert.Equal(logs.Select(l => l.Id).Order(), results.Select(l => l.Id).Order());
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithFallbackSearchAndIdsSharedByIndexes_ReturnsEveryDocument()
+    {
+        // Three daily indexes contain a document for each ID, so the first 1000 IDs match more than one page of documents.
+        var logs = await AddOutOfSyncLogsAsync(1001);
+        foreach (int daysAgo in new[] { 1, 2 })
+            await _dailyRepository.AddAsync(logs.Select(l => LogEventGenerator.Generate(l.Id, createdUtc: DateTime.UtcNow.AddDays(-daysAgo))).ToList(), o => o.ImmediateConsistency());
+
+        var results = await _dailyRepository.GetByIdsAsync(new Ids(logs.Select(l => l.Id)));
+
+        Assert.Equal(3003, results.Count);
+        Assert.Equal(3003, results.Select(l => (l.Id, l.Date)).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task FindAsync_WithMissingDailyIndexAndThrowOnMultiGetErrors_ReturnsDocuments()
+    {
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Generate(createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+
+        // A repository can turn the option on for every operation. Searches still skip days that have no index.
+        var results = await _dailyRepository.FindAsync(q => q.Index(DateTime.UtcNow.AddDays(-3), DateTime.UtcNow), o => o.ThrowOnMultiGetErrors());
+
+        Assert.Equal(log, Assert.Single(results.Documents));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("custom")]
+    public async Task GetByIdsAsync_WithCachingAndFallbackSearch_ReturnsRequestedDocuments(string? cacheKey)
+    {
+        // Neither document is in the index its ID maps to, so only the fallback search finds them.
+        var log1 = await AddOutOfSyncLogAsync(2000);
+        var log2 = await AddOutOfSyncLogAsync(2001);
+
+        Assert.Equal(log1, Assert.Single(await _dailyRepository.GetByIdsAsync([log1.Id], o => o.Cache(cacheKey))));
+
+        var results = await _dailyRepository.GetByIdsAsync([log1.Id, log2.Id], o => o.Cache(cacheKey));
+        Assert.Equal([log1.Id, log2.Id], results.Select(l => l.Id).Order());
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithProjectionInOneFallbackSearch_DoesNotCacheDocumentsById()
+    {
+        // The fallback searches for 1000 IDs at a time, and a handler limits the fields of the first search only.
+        var logs = await AddOutOfSyncLogsAsync(1001);
+        var ids = new Ids(logs.Select(l => l.Id));
+        int searches = 0;
+        _dailyRepository.BeforeQuery.AddSyncHandler((_, args) =>
+        {
+            if (++searches is 1)
+                args.Options.Include("id");
+        });
+
+        var results = await _dailyRepository.GetByIdsAsync(ids, o => o.Cache().ImmediateConsistency());
+        Assert.Equal(1001, results.Count);
+        Assert.Equal(2, searches);
+
+        _cache.ResetStats();
+        await _dailyRepository.GetByIdsAsync(ids, o => o.ReadCache());
+        Assert.Equal(0, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithFallbackSearch_RemovesDocument()
+    {
+        var log = await AddOutOfSyncLogAsync(2000);
+
+        await _dailyRepository.RemoveAsync(log.Id, o => o.ImmediateConsistency());
+
+        Assert.Equal(0, await _dailyRepository.CountAsync());
     }
 
     [Fact]
@@ -2336,5 +2603,48 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Empty(results.Documents);
         Assert.Null(results.Hits.First().Document);
         Assert.NotNull(results.Hits.First().Id);
+    }
+
+    private sealed class RoutedLogEventRepository : DailyLogEventRepository
+    {
+        public RoutedLogEventRepository(MyAppElasticConfiguration configuration) : base(configuration)
+        {
+            GetParentIdFunc = log => log.CompanyId;
+        }
+    }
+
+    private static string GenerateLogId(int year)
+    {
+        return ObjectId.GenerateNewId(new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Utc)).ToString();
+    }
+
+    private Task<LogEvent> AddOutOfSyncLogAsync(int idYear)
+    {
+        return _dailyRepository.AddAsync(LogEventGenerator.Generate(GenerateLogId(idYear), createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+    }
+
+    private async Task<List<LogEvent>> AddOutOfSyncLogsAsync(int count)
+    {
+        var logs = Enumerable.Range(0, count)
+            .Select(_ => LogEventGenerator.Generate(GenerateLogId(2000), createdUtc: DateTime.UtcNow))
+            .ToList();
+        await _dailyRepository.AddAsync(logs, o => o.ImmediateConsistency());
+        return logs;
+    }
+
+    private async Task CreateUnavailableIndexAsync(string index, string alias)
+    {
+        // No node matches the allocation rule, so the primary shard stays unassigned and nothing can be read from the index.
+        var response = await _client.Indices.CreateAsync(index, i => i
+            .Settings(s => s.NumberOfShards(1).NumberOfReplicas(0).AddOtherSetting("index.routing.allocation.require._name", "none"))
+            .Aliases(a => a.Add(alias, _ => { }))
+            .WaitForActiveShards(0), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+    }
+
+    private async Task CloseIndexAsync(string index)
+    {
+        var response = await _client.Indices.CloseAsync(index, TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 }

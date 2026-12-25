@@ -119,6 +119,10 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="id">The identifier of the document to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <remarks>
+    /// The document is read first and is also removed when it is soft-deleted, unless the options set a soft delete mode.
+    /// An ID that does not exist is ignored. If the document can't be read, the call throws.
+    /// </remarks>
     Task RemoveAsync(Id id, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(Id, CommandOptionsDescriptor{T})"/>
@@ -129,6 +133,10 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="ids">The identifiers of the documents to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <remarks>
+    /// The documents are read first, and soft-deleted ones are removed too, unless the options set a soft delete mode.
+    /// An ID that does not exist is ignored. If any document can't be read, the call throws.
+    /// </remarks>
     Task RemoveAsync(Ids ids, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(Ids, CommandOptionsDescriptor{T})"/>

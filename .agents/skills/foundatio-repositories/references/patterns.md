@@ -253,6 +253,7 @@ bool exists = await repository.ExistsAsync(id);
 | `o => o.Notifications(false)`   | Suppress change notifications                |
 | `o => o.Originals()`            | Track original values for change detection   |
 | `o => o.IncludeSoftDeletes()`   | Include soft-deleted docs in queries         |
+| `o => o.ThrowOnMultiGetErrors()` | Throw when `GetByIdsAsync` can't read a document |
 
 ## Index Mapping
 

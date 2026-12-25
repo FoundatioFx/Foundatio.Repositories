@@ -75,6 +75,18 @@ var employees = await repository.GetByIdsAsync(ids);
 Console.WriteLine($"Found {employees.Count} employees");
 ```
 
+When Elasticsearch can't read a document, for example because its index is closed or its shard is unavailable, `GetByIdsAsync` logs a warning and omits the document. That looks the same as a document that doesn't exist. If a missing document leads to a delete or an authorization decision, use `ThrowOnMultiGetErrors()` to get a `DocumentException` instead:
+
+```csharp
+var employees = await repository.GetByIdsAsync(ids, o => o.ThrowOnMultiGetErrors());
+```
+
+- Documents that don't exist are still omitted.
+- Time-series and parent/child repositories look for remaining IDs with a fallback search. The error is thrown only if that search doesn't find the document. The search must also be complete: an unavailable index, a failed shard or a timeout throws.
+- An index that doesn't exist has no documents, so its IDs are omitted too. That covers daily and monthly indexes that retention removed, and repositories that don't have an index yet. If a `BeforeQuery` handler limits the fallback search to several indexes and one of them doesn't exist, the call throws, because Elasticsearch then searches none of them.
+- The option doesn't bypass cached documents or make the fallback search real-time.
+- The exception's `Data["MultiGetErrors"]` has every read error as an `IReadOnlyCollection<MultiGetError>`; the message lists the first ten. It isn't set when the fallback search itself fails.
+
 ### Get All Documents
 
 ```csharp
@@ -172,6 +184,26 @@ Don't use `o.VersionCheck(false)` to skip the check. It's currently inverted: `V
 ```csharp
 await repository.RemoveAsync("employee-123");
 ```
+
+`RemoveAsync(id)` and `RemoveAsync(ids)` read the documents first, because events, notifications and cache invalidation need them:
+
+- Soft-deleted documents are removed too, unless you set a [soft delete mode](/guide/soft-deletes#removeasync-hard-delete).
+- An ID that doesn't exist is ignored.
+- If Elasticsearch can't read one of the documents, the call throws a `DocumentException` instead of skipping it. Time-series and parent/child repositories also throw for an ID they can't find while one of their indexes is closed or unavailable, because the document could be in that index.
+- Some documents can only be found with a search: children requested without routing, and time-series documents whose ID doesn't match the date of their index. If such a document was only just added, use `ImmediateConsistency()`, or the search can miss it.
+
+::: warning Time-series documents with a changed date
+A document is deleted from the index that its current date maps to.
+
+If you save a document with a different date, a copy stays in the old day's index, and removing by ID deletes only one of the two. (If the model is `IVersioned`, the save throws a `VersionConflictDocumentException` instead, unless you use `SkipVersionCheck()`.) To delete every copy, find the documents by ID and remove those:
+
+```csharp
+var copies = await repository.FindAsync(q => q.Id(id), o => o.IncludeSoftDeletes());
+await repository.RemoveAsync(copies.Documents);
+```
+
+If you patch the date, the document stays in its old index. Removing it later looks successful but has no effect, so don't change the date with a patch.
+:::
 
 ### Remove Document
 
@@ -380,6 +412,8 @@ do
 | `.Cache()` | Enable caching |
 | `.CacheKey(key)` | Set cache key |
 | `.CacheExpiresIn(duration)` | Set cache expiration |
+| `.ReadCache(bool)` | Enable or disable cache reads without changing cache writes |
+| `.ThrowOnMultiGetErrors()` | Throw when `GetByIdsAsync` can't read a document |
 | `.Notifications(bool)` | Enable/disable notifications |
 | `.SkipValidation()` | Skip document validation |
 | `.SkipVersionCheck()` | Skip optimistic concurrency |

@@ -256,6 +256,37 @@ public sealed class CustomFieldTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAsync_WithSoftDeletedDefinitionWhoseNameIsReused_KeepsNameReserved()
+    {
+        const string entityType = nameof(EmployeeWithCustomFields);
+        // Another field keeps the cached list of names from becoming empty, which would reload it.
+        await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Other", "string");
+        var deleted = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+        deleted.IsDeleted = true;
+        await _customFieldDefinitionRepository.SaveAsync(deleted);
+        var active = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+
+        await _customFieldDefinitionRepository.RemoveAsync(deleted.Id);
+
+        var existing = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+        Assert.Equal(active.IndexSlot, existing.IndexSlot);
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithDefinitionAddedAsDeleted_LeavesNameAvailable()
+    {
+        const string entityType = nameof(EmployeeWithCustomFields);
+        // Another field keeps the cached list of names from becoming empty, which would reload it.
+        await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Other", "string");
+        var deleted = await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition { EntityType = entityType, TenantKey = "1", Name = "Region", IndexType = "string", IsDeleted = true });
+
+        await _customFieldDefinitionRepository.RemoveAsync(deleted.Id);
+
+        var active = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+        Assert.False(active.IsDeleted);
+    }
+
+    [Fact]
     public async Task CanAddNewFieldsAndReserveSlotsConcurrentlyAcrossTenantsAndFieldTypes()
     {
         Log.SetLogLevel<CustomFieldDefinitionRepository>(LogLevel.Information);
