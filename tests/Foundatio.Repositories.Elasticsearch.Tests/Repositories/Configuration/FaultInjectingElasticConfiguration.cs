@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,6 +26,20 @@ public sealed class FaultInjectingElasticConfiguration(IQueue<WorkItemData> work
 {
     public FaultInjectingRequestInvoker Invoker { get; } = new();
 
+    /// <summary>Gives the client a second address of the test cluster, so it sends a request that fails on one node to the other.</summary>
+    public bool HasTwoNodes { get; init; }
+
+    protected override NodePool CreateConnectionPool()
+    {
+        var pool = base.CreateConnectionPool();
+        if (!HasTwoNodes)
+            return pool;
+
+        var uri = pool.Nodes.First().Uri;
+        string host = uri.HostNameType is UriHostNameType.Dns ? Dns.GetHostAddresses(uri.Host, AddressFamily.InterNetwork)[0].ToString() : "localhost";
+        return new StaticNodePool([uri, new UriBuilder(uri) { Host = host }.Uri]);
+    }
+
     protected override ElasticsearchClient CreateElasticClient()
     {
         var settings = new ElasticsearchClientSettings(CreateConnectionPool(), Invoker,
@@ -43,6 +59,7 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     private readonly HttpRequestInvoker _inner = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path, int StatusCode, string Body)> _responses = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _droppedResponses = new();
+    private readonly ConcurrentQueue<(HttpMethod Method, string Path, int? StatusCode)> _lostResponses = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _requests = new();
 
     public ResponseFactory ResponseFactory => _inner.ResponseFactory;
@@ -57,6 +74,12 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     /// <summary>Sends the next request with this method whose path contains <paramref name="path"/>, but drops the connection in the middle of the answer.</summary>
     public void DropResponse(HttpMethod method, string path) => _droppedResponses.Enqueue((method, path));
 
+    /// <summary>
+    /// Sends the next request with this method whose path contains <paramref name="path"/>, but replaces its response with the error
+    /// of a gateway, or with a lost connection when there is no <paramref name="statusCode"/>.
+    /// </summary>
+    public void LoseResponse(HttpMethod method, string path, int? statusCode) => _lostResponses.Enqueue((method, path, statusCode));
+
     public int CountRequests(HttpMethod method, string path) => _requests.Count(r => r.Method == method && r.Path.Contains(path, StringComparison.Ordinal));
 
     public TResponse Request<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData)
@@ -70,7 +93,11 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
         if (_droppedResponses.TryPeek(out var dropped) && endpoint.Method == dropped.Method && endpoint.Uri.AbsolutePath.Contains(dropped.Path, StringComparison.Ordinal) && _droppedResponses.TryDequeue(out _))
             throw new IOException("The response ended prematurely.");
 
-        return response;
+        if (!_lostResponses.TryPeek(out var lost) || endpoint.Method != lost.Method || !endpoint.Uri.AbsolutePath.Contains(lost.Path, StringComparison.Ordinal) || !_lostResponses.TryDequeue(out lost))
+            return response;
+
+        var exception = lost.StatusCode is null ? new IOException("The connection was closed") : null;
+        return await ResponseFactory.CreateAsync<TResponse>(endpoint, boundConfiguration, postData, exception, lost.StatusCode, _headers, Stream.Null, "application/json", 0, null, null, cancellationToken);
     }
 
     private IRequestInvoker GetInvoker(Endpoint endpoint)

@@ -5,6 +5,7 @@ using System.Linq;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.AsyncSearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
+using Elastic.Clients.Elasticsearch.Core.Get;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
@@ -354,6 +355,17 @@ public static class ElasticIndexExtensions
         return new ElasticDocumentVersion(hit.PrimaryTerm.Value, hit.SeqNo.Value);
     }
 
+    internal static ElasticDocumentVersion GetElasticVersion<T>(this GetResult<T> hit) where T : class
+    {
+        if (!hit.PrimaryTerm.HasValue || !hit.SeqNo.HasValue)
+            return ElasticDocumentVersion.Empty;
+
+        if (hit.PrimaryTerm.Value == 0 && hit.SeqNo.Value == 0)
+            return ElasticDocumentVersion.Empty;
+
+        return new ElasticDocumentVersion(hit.PrimaryTerm.Value, hit.SeqNo.Value);
+    }
+
     public static ElasticDocumentVersion GetElasticVersion<T>(this Hit<T> hit) where T : class
     {
         if (!hit.PrimaryTerm.HasValue || !hit.SeqNo.HasValue)
@@ -430,10 +442,7 @@ public static class ElasticIndexExtensions
                     {
                         var data = new DataDictionary { { ElasticDataKeys.Index, result.Index } };
 
-                        var version = ElasticDocumentVersion.Empty;
-                        if (result.PrimaryTerm.HasValue && result.SeqNo.HasValue && (result.PrimaryTerm.Value != 0 || result.SeqNo.Value != 0))
-                            version = new ElasticDocumentVersion(result.PrimaryTerm.Value, result.SeqNo.Value);
-
+                        var version = result.GetElasticVersion();
                         if (result.Source is IVersioned versionedDoc)
                             versionedDoc.Version = version;
 
