@@ -926,7 +926,11 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var response = await _client.Indices.PutSettingsAsync(index, r => r.Settings(s => s.Blocks(b => b.Write(true))), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
         var changeTypes = new List<ChangeType>();
-        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) => changeTypes.Add(args.Message.ChangeType));
+        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) =>
+        {
+            changeTypes.Add(args.Message.ChangeType);
+            throw new NotSupportedException();
+        });
 
         // Act
         var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(o => o.ImmediateConsistency()));
@@ -1019,18 +1023,24 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains("1 unresolved version conflicts"));
     }
 
-    [Fact]
-    public async Task RemoveAllAsync_WithDeleteByQuery_RemovesDocumentsFromCache()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAllAsync_WithDeleteByQuery_RemovesDocumentsFromCacheAndNotifies(bool canClosePointInTime)
     {
         // Arrange
         using var repository = new DailyLogEventRepository(_faultConfiguration);
         var log = await repository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency().Cache());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        if (!canClosePointInTime)
+            _invoker.DropResponse(HttpMethod.DELETE, "/_pit");
 
         // Act
         long removed = await repository.RemoveAllAsync(q => q.Id(log.Id), o => o.Cache(false));
 
         // Assert
         Assert.Equal(1, removed);
+        Assert.Contains(log.Id, _notified);
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
         Assert.Null(await repository.GetByIdAsync(log.Id, o => o.Cache()));
     }
@@ -1061,17 +1071,15 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task SaveAsync_WithVersionCheckOption_ChecksOnlyWhenTrue()
+    public async Task SaveAsync_WithSkipVersionCheck_OverwritesNewerDocument()
     {
         // Arrange
         var employee = await _repository.AddAsync(NewEmployee("one"));
         employee.Version = "1:9999";
 
         // Act & Assert
-#pragma warning disable CS0618 // Obsolete, but it still has to do what its parameter says.
-        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee, o => o.VersionCheck(true)));
-        await _repository.SaveAsync(employee, o => o.VersionCheck(false));
-#pragma warning restore CS0618
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee));
+        await _repository.SaveAsync(employee, o => o.SkipVersionCheck());
     }
 
     [Fact]
