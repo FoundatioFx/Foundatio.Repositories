@@ -82,12 +82,19 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         }
 
         public List<IRepositoryQuery> InvalidatedQueries { get; } = [];
+        public List<IRepositoryQuery> NotifiedQueries { get; } = [];
         public List<string?> PublishedIds { get; } = [];
 
         protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query)
         {
             InvalidatedQueries.Add(query);
             return base.InvalidateCacheByQueryAsync(query);
+        }
+
+        protected override Task SendQueryNotificationsAsync(ChangeType changeType, IRepositoryQuery query, ICommandOptions options)
+        {
+            NotifiedQueries.Add(query);
+            return base.SendQueryNotificationsAsync(changeType, query, options);
         }
 
         protected override Task PublishChangeTypeMessageAsync(ChangeType changeType, string? id, IDictionary<string, object?>? data = null, TimeSpan? delay = null)
@@ -293,13 +300,20 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var employees = NewEmployees(3);
         await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
         _notified.Clear();
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"index":{"_index":"employees","_id":"{{employees[0].Id}}","status":200,"result":"updated","_version":2,"_seq_no":7,"_primary_term":1 } },
+              {"index":{"_index":"employees","_id":"{{employees[1].Id}}","status":400,"error":{"type":"document_parsing_exception","reason":"Bad name"} } }
+            ]}
+            """);
         var patch = new ActionPatch<Employee>(e => e.Name = e.Id == employees[2].Id ? throw new InvalidOperationException("Bad document") : "patched");
 
         // Act
         await Assert.ThrowsAsync<InvalidOperationException>(() => _employeeRepository.PatchAsync(GetIds(employees), patch, o => o.PageLimit(2)));
 
         // Assert
-        Assert.Equal([employees[0].Id, employees[1].Id], _notified);
+        Assert.Equal([employees[0].Id], _notified);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[1].Id) && l.Message.Contains("Bad name"));
     }
 
     [Theory]
@@ -1382,17 +1396,82 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(PatchType.Action, false)]
+    [InlineData(PatchType.Json, false)]
+    [InlineData(PatchType.Partial, false)]
+    [InlineData(PatchType.Script, false)]
+    [InlineData(PatchType.Script, true)]
+    public async Task PatchAllAsync_WhenQueryNamesAnIndex_PatchesTheDocumentThere(PatchType patchType, bool useBeforeQuery)
+    {
+        // Arrange: the alias of this day points to version 1, and version 2 has the same document
+        var logEvent = await _logRepository.AddAsync(LogEventGenerator.Generate(date: DateTimeOffset.UtcNow), o => o.ImmediateConsistency());
+        string alias = _configuration.DailyLogEvents.GetIndex(logEvent), index = _configuration.DailyLogEvents.GetVersionedIndex(logEvent.Date.UtcDateTime, 2);
+        await AddToNewIndexAsync(index, logEvent);
+        if (useBeforeQuery)
+            _logRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Index(index));
+
+        // Act
+        long modified = await _logRepository.PatchAllAsync(q => useBeforeQuery ? q : q.Index(index), Set(patchType, "message", "patched"));
+
+        // Assert
+        Assert.Equal(1, modified);
+        Assert.Equal("patched", (await _client.GetAsync<LogEvent>(logEvent.Id, g => g.Index(index), TestCancellationToken)).Source?.Message);
+        Assert.Equal(logEvent.Message, (await _client.GetAsync<LogEvent>(logEvent.Id, g => g.Index(alias), TestCancellationToken)).Source?.Message);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAllAsync_WhenDatedAliasIsMissing_ThrowsAndDoesNotCreateIt(PatchType patchType)
+    {
+        // Arrange
+        var logEvent = await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        string alias = _configuration.DailyLogEvents.GetIndex(logEvent);
+        Assert.True((await _client.Indices.DeleteAliasAsync("daily-logevents-v1-*", alias, TestCancellationToken)).IsValidResponse);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.PatchAllAsync(q => q, Set(patchType, "message", "patched")));
+
+        // Assert
+        Assert.Contains($"[{alias}]", exception.Message);
+        Assert.False((await _client.Indices.ExistsAsync(alias, TestCancellationToken)).Exists);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAllAsync_WhenIndexIsDeletedMeanwhile_ThrowsAndDoesNotCreateIt(PatchType patchType)
+    {
+        // Arrange: an action runs after the read, and the other patches are one request
+        var logEvent = await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        string alias = _configuration.DailyLogEvents.GetIndex(logEvent);
+        void DeleteIndex() => Assert.True(_client.Indices.Delete("daily-logevents-v1-*").IsValidResponse);
+        var patch = Set(patchType, "message", "patched");
+        if (patchType is PatchType.Action)
+            patch = new ActionPatch<LogEvent>(_ => DeleteIndex());
+        else
+            _logRepository.AfterQuery.AddSyncHandler((_, _) => DeleteIndex());
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.PatchAllAsync(q => q, patch));
+
+        // Assert
+        Assert.Contains($"[{alias}]", exception.Message);
+        Assert.False((await _client.Indices.ExistsAsync(alias, TestCancellationToken)).Exists);
+    }
+
+    [Theory]
     [InlineData(PatchType.Action)]
     [InlineData(PatchType.Partial)]
     public async Task PatchAllAsync_WhenIndexNameHasNoDate_PatchesThatIndex(PatchType patchType)
     {
         // Arrange
         string index = $"{_configuration.DailyLogEvents.Name}-v1-restored";
-        Assert.True((await _client.Indices.CreateAsync(index, i => i
-            .Aliases(a => a.Add(_configuration.DailyLogEvents.Name, _ => { }))
-            .Mappings(m => m.Properties(new Properties { ["id"] = new KeywordProperty() })), TestCancellationToken)).IsValidResponse);
         var logEvent = LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString());
-        Assert.True((await _client.IndexAsync(logEvent, i => i.Index(index).Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
+        await AddToNewIndexAsync(index, logEvent, _configuration.DailyLogEvents.Name);
 
         // Act
         long modified = await _logRepository.PatchAllAsync(q => q, Set(patchType, "message", "patched"));
@@ -1478,16 +1557,37 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[0].Id) && l.Message.Contains("Bad name"));
     }
 
-    [Fact]
-    public async Task PatchAllAsync_WhenRetryThrows_RaisesDocumentsChanged()
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Partial)]
+    public async Task PatchAllAsync_WhenUpdateCallbackCancels_StopsAfterThePage(PatchType patchType)
     {
-        // Arrange: the first document is written, and the second one conflicts and throws when it is patched again
-        var employees = NewEmployees(2);
+        // Arrange
+        await _employeeRepository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
+        int changes = 0;
+        _employeeRepository.DocumentsChanged.AddSyncHandler((_, _) => changes++);
+
+        // Act
+        await Assert.ThrowsAsync<OperationCanceledException>(() => _employeeRepository.PatchAllAsync(q => q, Set(patchType, "name", "patched"),
+            o => o.PageLimit(1).UpdateCallback(_ => throw new OperationCanceledException())));
+
+        // Assert
+        var stored = await _employeeRepository.GetAllAsync(o => o.ImmediateConsistency());
+        Assert.Equal(["patched", "employee 2", "employee 3"], stored.Documents.OrderBy(e => e.Id).Select(e => e.Name));
+        Assert.Equal(1, changes);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenRetryThrows_RaisesDocumentsChangedAndLogsOtherFailures()
+    {
+        // Arrange: the first document is written, the second one conflicts and throws when it is patched again, and the third one fails
+        var employees = NewEmployees(3);
         await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
         _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
             {"errors":true,"took":1,"items":[
               {"index":{"_index":"employees","_id":"{{employees[0].Id}}","status":200,"result":"updated","_version":2,"_seq_no":7,"_primary_term":1 } },
-              {"index":{"_index":"employees","_id":"{{employees[1].Id}}","status":409,"error":{"type":"version_conflict_engine_exception","reason":"conflict"} } }
+              {"index":{"_index":"employees","_id":"{{employees[1].Id}}","status":409,"error":{"type":"version_conflict_engine_exception","reason":"conflict"} } },
+              {"index":{"_index":"employees","_id":"{{employees[2].Id}}","status":400,"error":{"type":"document_parsing_exception","reason":"Bad name"} } }
             ]}
             """);
         int changes = 0, attempts = 0;
@@ -1509,6 +1609,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(1, changes);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[2].Id) && l.Message.Contains("Bad name"));
     }
 
     [Theory]
@@ -1670,6 +1771,24 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAllAsync_WhenUpdateByQueryIsCancelledBeforeTheFirstBatch_Throws()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, """
+            {"completed":true,"task":{"node":"n","id":1,"type":"transport","action":"indices:data/write/update/byquery","start_time_in_millis":1,"running_time_in_nanos":1,"cancellable":true,"cancelled":false,"headers":{},
+              "status":{"total":0,"updated":0,"created":0,"deleted":0,"batches":0,"version_conflicts":0,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"canceled":"by user request","throttled_until_millis":0} },
+              "response":{"took":1,"timed_out":false,"total":0,"updated":0,"created":0,"deleted":0,"batches":0,"version_conflicts":0,"noops":0,"canceled":"by user request","failures":[]} }
+            """);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
+
+        // Assert
+        Assert.Contains("cancelled", exception.Message);
+    }
+
+    [Fact]
     public async Task PatchAllAsync_WhenUpdateByQueryScriptSkipsDocument_DoesNotThrow()
     {
         // Arrange
@@ -1788,6 +1907,25 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.Single(query.Values);
         Assert.Equal(2, query.GetIds().Count);
         Assert.NotEqual("patched", (await repository.GetByIdAsync(hidden.Id))?.Message);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithUpdateByQueryAndIds_NotifiesWithTheOtherConditionsOfTheQuery()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        var employees = NewEmployees(3);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency());
+        var query = new RepositoryQuery<Employee>().Id(employees[0].Id, employees[1].Id).FieldEquals(e => e.Name, "employee 2");
+
+        // Act
+        await repository.PatchAllAsync(query, Set(PatchType.Script, "name", "patched"));
+
+        // Assert
+        var notifiedQuery = Assert.Single(repository.NotifiedQueries);
+        Assert.Equal([employees[1].Id], notifiedQuery.GetIds());
+        Assert.Equal(query.GetFieldConditions(), notifiedQuery.GetFieldConditions());
+        Assert.Equal(2, query.GetIds().Count);
     }
 
     [Theory]
@@ -1950,6 +2088,15 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _notified.Clear();
 
         return children;
+    }
+
+    private async Task AddToNewIndexAsync(string index, LogEvent logEvent, params string[] aliases)
+    {
+        var response = await _client.Indices.CreateAsync(index, i => i
+            .Aliases(aliases.ToDictionary(a => (Name)a, _ => new Elastic.Clients.Elasticsearch.IndexManagement.Alias()))
+            .Mappings(m => m.Properties(new Properties { ["id"] = new KeywordProperty() })), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        Assert.True((await _client.IndexAsync(logEvent, i => i.Index(index).Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
     }
 
     /// <summary>Blocks writes to the old index so that the patch finds its documents there, and then switches like a reindex.</summary>
