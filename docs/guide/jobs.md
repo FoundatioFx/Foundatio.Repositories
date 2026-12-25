@@ -377,6 +377,19 @@ if (existsResponse.Exists)
 
 ## Running Jobs
 
+### Log Scope Properties
+
+Jobs that work on one index or snapshot repository at a time add the following properties to the logging scope, so every log entry written during that work carries them:
+
+| Job | Properties |
+| --- | --- |
+| `ElasticMigrationJob` (reindex step) | `IndexName`, then `OldIndex`, `NewIndex` and `Alias` once the reindex starts |
+| `CleanupIndexesJob` | `IndexName` (per index being deleted) |
+| `SnapshotJob` | `Repository`, `SnapshotName` |
+| `CleanupSnapshotJob` | `Repository` |
+
+Index configuration (`ConfigureIndexesAsync`) also scopes `IndexName` per index.
+
 ### Manual Execution
 
 ```csharp

@@ -49,6 +49,8 @@ public abstract class ElasticMigrationJobBase : JobBase
 
     private async Task ReindexIfNecessary(IVersionedIndex index)
     {
+        using var indexScope = _logger.BeginScope("IndexName", index.Name);
+
         if (index.Version != await index.GetCurrentVersionAsync().AnyContext())
             await index.ReindexAsync().AnyContext();
     }
