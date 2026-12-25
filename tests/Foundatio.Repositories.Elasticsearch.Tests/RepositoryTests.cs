@@ -3264,10 +3264,10 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Log.SetLogLevel<IdentityWithNoCachingRepository>(LogLevel.Trace);
 
         // Arrange — without a refresh, delete-by-query finds the versions from before the patch, so these three documents conflict.
-        var identities = IdentityGenerator.GenerateIdentities(10);
-        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
         var response = await _client.Indices.PutSettingsAsync(_configuration.Identities.Name, r => r.Settings(s => s.RefreshInterval(Elastic.Clients.Elasticsearch.Duration.MinusOne)), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
+        var identities = IdentityGenerator.GenerateIdentities(10);
+        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
         await _identityRepositoryWithNoCaching.PatchAsync(identities.Take(3).Select(i => i.Id).ToArray(), new ScriptPatch("ctx._source.name = ctx._id;"), o => o.Consistency(Consistency.Eventual));
 
         // Act — Retry(0) means exactly one delete-by-query pass.

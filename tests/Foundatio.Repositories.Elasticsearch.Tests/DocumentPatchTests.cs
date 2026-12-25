@@ -1419,7 +1419,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await repository.PatchAllAsync(query, Set(patchType, "name", "patched"), new CommandOptions<Employee>().PageLimit(1));
 
         // Assert
-        Assert.Same(query, Assert.Single(repository.InvalidatedQueries));
+        Assert.Equal(query.GetFieldConditions(), Assert.Single(repository.InvalidatedQueries).GetFieldConditions());
         Assert.Equal(employees.Select(e => e.Id), repository.PublishedIds);
     }
 
@@ -1460,7 +1460,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
             changes++;
             throw new NotSupportedException();
         });
-        var query = new RepositoryQuery<Employee>();
+        var query = new RepositoryQuery<Employee>().FieldCondition(e => e.Name, ComparisonOperator.Contains, "employee");
         var patch = new ActionPatch<Employee>(e =>
         {
             if (e.Id == employees[2].Id)
@@ -1473,7 +1473,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await Assert.ThrowsAsync<InvalidOperationException>(() => repository.PatchAllAsync(query, patch, new CommandOptions<Employee>().PageLimit(1)));
 
         // Assert
-        Assert.Contains(query, repository.InvalidatedQueries);
+        Assert.Contains(repository.InvalidatedQueries, q => q.GetFieldConditions().SequenceEqual(query.GetFieldConditions()));
         Assert.Equal(1, changes);
         Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[0].Id) && l.Message.Contains("Bad name"));
     }
@@ -1884,6 +1884,9 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     {
         var response = await _client.Indices.PutSettingsAsync("employees", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Waits for a scheduled refresh that is still running, which could otherwise make the next write searchable.
+        await _client.Indices.RefreshAsync("employees", TestCancellationToken);
     }
 
     private static string GetTask(bool isCompleted)

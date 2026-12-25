@@ -1196,6 +1196,9 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     {
         var response = await _client.Indices.PutSettingsAsync("daily-logevents-*", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Waits for a scheduled refresh that is still running, which could otherwise make the next write searchable.
+        await _client.Indices.RefreshAsync("daily-logevents-*", TestCancellationToken);
     }
 
     private static Employee NewEmployee(string name) => EmployeeGenerator.Generate(ObjectId.GenerateNewId().ToString(), name);
