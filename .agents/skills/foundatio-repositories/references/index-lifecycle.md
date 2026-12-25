@@ -408,7 +408,7 @@ It also throws if the new index holds fewer docs than the old one, apart from th
 
 One pass copies what was added or updated during the first. Then `PUT /{old}/_block/write` makes the old index **refuse writes with a 403** (`cluster_block_exception`) and waits for those in progress, one more pass copies the rest, and the alias moves. Usually less than a second. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
 
-- If anything fails before the alias moved, the old index accepts writes again. If the process died, the next run allows them first. By hand: `PUT {old}/_settings { "index.blocks.write": false }`. A block you set yourself is removed as well.
+- If anything fails before the alias moved, the old index accepts writes again. If the process died, the next run allows them first. An app that went back to the old version doesn't reindex, so allow them by hand: `PUT {old}/_settings { "index.blocks.write": false }`. A block you set yourself is removed as well.
 - Once the alias moved, an old index that is kept **still refuses writes**, because they would be missing from the new index. To go back to it, allow writes by hand as above, then move the aliases back. An app with the old version still works: it writes through the alias.
 - `PatchAllAsync` with a `ScriptPatch` or `PartialPatch` doesn't throw when the block refuses documents, it only returns a lower count.
 - `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read from, not to the alias. One that reads before the switch and writes after it throws if the old index is kept. Run it again.

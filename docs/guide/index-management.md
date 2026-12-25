@@ -1386,7 +1386,7 @@ Documents that are written during the first pass are copied by more passes. Elas
 2. **Then Elasticsearch refuses writes to the old index** with the status `403`. It first waits for the writes that are already in progress. Now nothing can change, and one more pass copies the rest. This usually takes less than a second, and longer if many documents changed during the pass before or the cluster is overloaded.
 3. **The alias moves** and new writes go to the new index. The old index is deleted. If it is kept, it still refuses writes (see [Going Back to the Old Version](#going-back-to-the-old-version)).
 
-If anything fails before the alias has moved, the old index accepts writes again and stays in use. If the process dies in that moment, or Elasticsearch doesn't confirm that the alias moved, writes fail until the reindex runs again, which first allows them and then copies everything from the beginning. You can also allow them by hand:
+If anything fails before the alias has moved, the old index accepts writes again and stays in use. If the process dies in that moment, or Elasticsearch doesn't confirm that the alias moved, writes fail until the reindex runs again, which first allows them and then copies everything from the beginning. An app that goes back to the old version doesn't reindex, so you have to allow them by hand:
 
 ```json
 PUT employees-v1/_settings
