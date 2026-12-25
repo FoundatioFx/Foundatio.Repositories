@@ -89,13 +89,17 @@ public class MigrationManager
 
     public ICollection<IMigration> Migrations => _migrations;
 
+    /// <summary>
+    /// Runs pending migrations while holding the migration lock, which is renewed in the background. If another runner may
+    /// have taken over, the run stops with <see cref="MigrationResult.Failed"/> and leaves the interrupted migration marked as started.
+    /// </summary>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
         if (Migrations.Count == 0)
             AddMigrationsFromLoadedAssemblies();
 
-        var migrationsLock = await _lockProvider.AcquireAsync("migration-manager", TimeSpan.FromMinutes(30), TimeSpan.Zero).AnyContext();
-        if (migrationsLock == null)
+        var migrationsLock = await MigrationLock.TryAcquireAsync(_lockProvider, _migrationStatusRepository, _timeProvider, _logger).AnyContext();
+        if (migrationsLock is null)
             return MigrationResult.UnableToAcquireLock;
 
         try
@@ -116,40 +120,15 @@ public class MigrationManager
                     return MigrationResult.Failed;
                 }
 
-                await MarkMigrationStartedAsync(migrationInfo).AnyContext();
-
-                try
-                {
-                    var context = new MigrationContext(migrationsLock, _loggerFactory.CreateLogger(migrationInfo.Migration.GetType()), cancellationToken);
-                    if (migrationInfo.Migration.MigrationType != MigrationType.Versioned)
-                        await _resiliencePolicy.ExecuteAsync(async ct =>
-                        {
-                            await migrationsLock.RenewAsync(TimeSpan.FromMinutes(30)).AnyContext();
-                            if (ct.IsCancellationRequested)
-                                return MigrationResult.Cancelled;
-
-                            await migrationInfo.Migration.RunAsync(context).AnyContext();
-                            return MigrationResult.Success;
-                        }, cancellationToken).AnyContext();
-                    else
-                        await migrationInfo.Migration.RunAsync(context).AnyContext();
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Failed running migration {Id}", migrationInfo.Migration.GetId());
-
-                    Debug.Assert(migrationInfo.State is not null, "State is set by MarkMigrationStartedAsync before try block");
-                    migrationInfo.State.ErrorMessage = ex.Message;
-                    await _migrationStatusRepository.SaveAsync(migrationInfo.State).AnyContext();
-
-                    return MigrationResult.Failed;
-                }
-
-                await MarkMigrationCompleteAsync(migrationInfo).AnyContext();
-
-                // renew migration lock
-                await migrationsLock.RenewAsync(TimeSpan.FromMinutes(30)).AnyContext();
+                var result = await RunMigrationAsync(migrationInfo, migrationsLock, cancellationToken).AnyContext();
+                if (result is not MigrationResult.Success)
+                    return result;
             }
+        }
+        catch (LockException ex)
+        {
+            _logger.LogError(ex, "Stopped running migrations: {Message}", ex.Message);
+            return MigrationResult.Failed;
         }
         finally
         {
@@ -157,6 +136,55 @@ public class MigrationManager
         }
 
         return MigrationResult.Success;
+    }
+
+    /// <remarks>
+    /// Renews the lock before each write, so that it can't overwrite the state of a runner that took over.
+    /// </remarks>
+    private async Task<MigrationResult> RunMigrationAsync(MigrationInfo info, MigrationLock migrationsLock, CancellationToken cancellationToken)
+    {
+        migrationsLock.CurrentMigration = info;
+        await migrationsLock.RenewAsync().AnyContext();
+        await MarkMigrationStartedAsync(info).AnyContext();
+
+        try
+        {
+            await migrationsLock.RunWithRenewalAsync(() => ExecuteMigrationAsync(info.Migration, migrationsLock, cancellationToken)).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed running migration {Id}: {Message}", info.Migration.GetId(), ex.Message);
+
+            await migrationsLock.RenewAsync().AnyContext();
+            Debug.Assert(info.State is not null, "State is set by MarkMigrationStartedAsync before try block");
+            info.State.ErrorMessage = ex.Message;
+            await _migrationStatusRepository.SaveAsync(info.State).AnyContext();
+
+            return MigrationResult.Failed;
+        }
+
+        await migrationsLock.RenewAsync().AnyContext();
+        await MarkMigrationCompleteAsync(info).AnyContext();
+        return MigrationResult.Success;
+    }
+
+    private async Task ExecuteMigrationAsync(IMigration migration, MigrationLock migrationsLock, CancellationToken cancellationToken)
+    {
+        using var stopSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, migrationsLock.LostToken);
+        var context = new MigrationContext(migrationsLock, _loggerFactory.CreateLogger(migration.GetType()), stopSource.Token);
+
+        if (migration.MigrationType != MigrationType.Versioned)
+            await _resiliencePolicy.ExecuteAsync(async ct =>
+            {
+                await migrationsLock.RenewAsync().AnyContext();
+                if (ct.IsCancellationRequested)
+                    return MigrationResult.Cancelled;
+
+                await migration.RunAsync(context).AnyContext();
+                return MigrationResult.Success;
+            }, stopSource.Token).AnyContext();
+        else
+            await migration.RunAsync(context).AnyContext();
     }
 
     private Task MarkMigrationStartedAsync(MigrationInfo info)
@@ -177,6 +205,7 @@ public class MigrationManager
         else
         {
             info.State.StartedUtc = _timeProvider.GetUtcNow().UtcDateTime;
+            info.State.CompletedUtc = null;
             info.State.Version = info.Migration.Version ?? 0;
             return _migrationStatusRepository.SaveAsync(info.State);
         }
@@ -248,8 +277,8 @@ public class MigrationManager
         var pendingMigrations = new List<MigrationInfo>();
         pendingMigrations.AddRange(versioned.Where(m => m.Migration.Version!.Value > currentVersion).OrderBy(m => m.Migration.Version!.Value));
 
-        // repeatable migrations that haven't run or have a newer version
-        pendingMigrations.AddRange(migrationInfos.Where(i => i.Migration.MigrationType == MigrationType.Repeatable && (i.State == null || i.State.Version < i.Migration.Version)));
+        // repeatable migrations that haven't completed or have a newer version
+        pendingMigrations.AddRange(migrationInfos.Where(i => i.Migration.MigrationType == MigrationType.Repeatable && (i.State?.CompletedUtc is null || i.State.Version < i.Migration.Version)));
 
         return new MigrationStatus(pendingMigrations, currentVersion);
     }

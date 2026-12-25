@@ -197,12 +197,20 @@ public enum MigrationResult
 }
 ```
 
+Only one runner can hold the migration lock. A second runner returns `UnableToAcquireLock` without waiting. A runner that loses the lock returns `Failed` and does not record a result, so it can't overwrite the state of the runner that took over. The interrupted migration stays marked as started: `VersionedAndResumable` and `Repeatable` migrations run again on the next call, while a `Versioned` migration won't run again until you check its data and delete its migration record.
+
 ### Dependency Injection Setup
 
 ```csharp
 // Register migration services
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
-services.AddSingleton<ILockProvider>(new InMemoryLockProvider());
+
+// Use a cache client and message bus that all instances share, such as Redis, when you run more than one
+services.AddSingleton<ICacheClient>(new InMemoryCacheClient());
+services.AddSingleton<IMessageBus>(new InMemoryMessageBus());
+services.AddSingleton<ILockProvider>(sp => new CacheLockProvider(
+    sp.GetRequiredService<ICacheClient>(),
+    sp.GetRequiredService<IMessageBus>()));
 
 // Register migrations
 services.AddTransient<AddDepartmentFieldMigration>();
@@ -269,9 +277,9 @@ public class MigrationContext
 }
 ```
 
-### Renewing Locks for Long-Running Migrations
+### Long-Running Migrations
 
-For long-running migrations, you should periodically renew the lock to prevent it from expiring:
+The `MigrationManager` renews the 30 minute migration lock every minute while a migration runs, so migrations don't have to call `context.Lock.RenewAsync`. Calling it is harmless and always renews for 30 minutes. If another runner may have taken over, it cancels `context.CancellationToken`. Check the token regularly so the migration stops:
 
 ```csharp
 public class LongRunningMigration : MigrationBase
@@ -294,6 +302,9 @@ public class LongRunningMigration : MigrationBase
             q => q.All(),
             async batch =>
             {
+                // Stop if another runner took over
+                context.CancellationToken.ThrowIfCancellationRequested();
+                
                 // Process batch
                 foreach (var employee in batch.Documents)
                 {
@@ -302,24 +313,19 @@ public class LongRunningMigration : MigrationBase
                 await _repository.SaveAsync(batch.Documents, o => o.Notifications(false));
                 
                 processed += batch.Documents.Count;
+                context.Logger.LogInformation("Processed {Count} employees", processed);
                 
-                // Renew lock every batch to prevent expiration
-                await context.Lock.RenewAsync(TimeSpan.FromMinutes(30));
-                
-                context.Logger.LogInformation("Processed {Count} employees, lock renewed", processed);
-                
-                // Check for cancellation
-                return !context.CancellationToken.IsCancellationRequested;
+                return true;
             },
             o => o.PageLimit(500));
     }
 }
 ```
 
-::: tip Lock Renewal Best Practices
-- Renew the lock at regular intervals (e.g., every batch or every few minutes)
-- The `MigrationManager` automatically renews locks for `VersionedAndResumable` migrations before each retry
-- For `Versioned` migrations, you must manually renew if the migration takes longer than the lock timeout (30 minutes by default)
+::: tip When the lock counts as lost
+- If the lock cache can't be reached, the migration keeps running until the lock is about to expire
+- If the lock expired but no other runner started the migration, the manager takes the lock again and the migration carries on
+- Otherwise the lock is lost, and nothing the migration does after that is recorded, even if it finishes
 :::
 
 ### Using the Logger

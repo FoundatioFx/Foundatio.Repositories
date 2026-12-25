@@ -181,7 +181,10 @@ public abstract class ElasticMigrationJobBase : JobBase
         // time-series) queue-based reindex path:
         await _configuration.ConfigureIndexesAsync(null, false);
 
-        await _migrationManager.Value.RunMigrationsAsync();
+        // Stop here if migrations failed or another process holds the migration lock:
+        var result = await _migrationManager.Value.RunMigrationsAsync();
+        if (result is not MigrationResult.Success)
+            return JobResult.FailedWithMessage($"Migrations did not succeed: {result}");
 
         // Reindexes every outdated IVersionedIndex directly (index.ReindexAsync()),
         // one index at a time internally, but all outdated indexes IN PARALLEL
@@ -320,7 +323,7 @@ Example progress messages during reindex:
 
 ### Monitoring Reindex in Migrations
 
-When using reindex within a migration, combine progress reporting with lock renewal:
+When using reindex within a migration, log its progress. The migration lock is renewed for you:
 
 ```csharp
 public class ReindexMigration : MigrationBase
@@ -337,12 +340,10 @@ public class ReindexMigration : MigrationBase
 
     public override async Task RunAsync(MigrationContext context)
     {
-        await _configuration.ReindexAsync(async (progress, message) =>
+        await _configuration.ReindexAsync((progress, message) =>
         {
             context.Logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
-
-            // Renew lock during long reindex operations
-            await context.Lock.RenewAsync(TimeSpan.FromMinutes(30));
+            return Task.CompletedTask;
         });
     }
 }
