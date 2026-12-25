@@ -6,6 +6,8 @@ using System.Net.Http;
 using System.Threading.Tasks;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Serializer;
+using Foundatio.Xunit;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
@@ -108,41 +110,17 @@ public sealed class ElasticReindexerTests
     }
 
     [Theory]
+    [InlineData(6)]
     [InlineData(10)]
-    [InlineData(100)]
-    public void GetStatusRetryDelay_WhenExponentialDelayFarExceedsMax_IsAlwaysCapped(int failedAttempts)
+    [InlineData(int.MaxValue)]
+    public void GetStatusRetryDelay_WhenExponentialDelayExceedsMax_IsCappedButStillVaries(int failedAttempts)
     {
-        // Arrange
-        // Nominal delay here is so far beyond the cap that even the lowest end of the jitter range
-        // (0.75x) still exceeds it, so the result is deterministically capped at exactly 30s.
-        var expectedDelay = TimeSpan.FromSeconds(30);
+        // Act
+        var delays = Enumerable.Range(0, 25).Select(_ => ElasticReindexer.GetStatusRetryDelay(failedAttempts)).ToList();
 
-        for (int i = 0; i < 25; i++)
-        {
-            // Act
-            var delay = ElasticReindexer.GetStatusRetryDelay(failedAttempts);
-
-            // Assert
-            Assert.Equal(expectedDelay, delay);
-        }
-    }
-
-    [Fact]
-    public void GetStatusRetryDelay_WhenExponentialDelayNearMax_IsCappedButMayVary()
-    {
-        // Arrange
-        // At 6 failed attempts the nominal delay (32s) is close enough to the 30s cap that jitter's
-        // lower bound (24s) can fall under it, so the result isn't always exactly 30s - just never over it.
-        const int failedAttempts = 6;
-
-        for (int i = 0; i < 25; i++)
-        {
-            // Act
-            var delay = ElasticReindexer.GetStatusRetryDelay(failedAttempts);
-
-            // Assert
-            Assert.InRange(delay, TimeSpan.FromSeconds(24), TimeSpan.FromSeconds(30));
-        }
+        // Assert
+        Assert.All(delays, delay => Assert.InRange(delay, TimeSpan.FromSeconds(22.5), TimeSpan.FromSeconds(30)));
+        Assert.True(delays.Distinct().Count() > 1, "Expected jitter to produce varied delays across repeated calls.");
     }
 
     [Theory]
@@ -894,5 +872,283 @@ public sealed class ElasticReindexerTests
         Assert.Contains("the aliases have moved", ex.Reason);
         Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task ReindexAsync_WhenTheScriptSkipsADocumentInAnyPass_KeepsTheOldIndex(int skippingPass)
+    {
+        // Arrange - the old index changes during the first two passes, so that the catch-up and the last pass have something to copy
+        var elasticsearch = new StubElasticsearch();
+        var completed = elasticsearch["GET /_tasks/node:1"];
+        int passes = 0;
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_reindex")
+                return;
+
+            passes++;
+            elasticsearch["GET /_tasks/node:1"] = passes == skippingPass ? GetTaskResponse(""" "response": { "total": 1, "noops": 1, "failures": [] } """) : completed;
+            if (passes > 2)
+                return;
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(9 + passes));
+            elasticsearch["POST /old/_search"] = (200, StubElasticsearch.CreateChange(9 + passes));
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Equal(3, passes);
+        Assert.Contains("POST /_aliases", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(RejectedBulk)]
+    [InlineData(RejectedByCircuitBreaker)]
+    [InlineData(RejectedSearch)]
+    [InlineData(RejectedShard)]
+    [InlineData(RejectedDocuments)]
+    public async Task ReindexAsync_WhenElasticsearchIsOverloadedAtFirst_WaitsAndCopiesAgain(string result)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+        var completed = elasticsearch["GET /_tasks/node:1"];
+        elasticsearch["GET /_tasks/node:1"] = GetTaskResponse(result);
+        elasticsearch.OnRequest = _ =>
+        {
+            if (elasticsearch.Requests.Count(r => r is "POST /_reindex") is 4)
+                elasticsearch["GET /_tasks/node:1"] = completed;
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+        Assert.DoesNotContain(elasticsearch.Requests, r => r.Contains("new-error"));
+        Assert.Collection(elasticsearch.Delays,
+            delay => Assert.InRange(delay, TimeSpan.FromSeconds(3.75), TimeSpan.FromSeconds(6.25)),
+            delay => Assert.InRange(delay, TimeSpan.FromSeconds(7.5), TimeSpan.FromSeconds(12.5)),
+            delay => Assert.InRange(delay, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(25)));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenElasticsearchStaysOverloaded_OnlyRecordsTheLastFailures()
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
+
+        // Act
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Equal(4, elasticsearch.Requests.Count(r => r is "POST /_reindex"));
+        Assert.Single(elasticsearch.Requests, "POST /new-error/_doc");
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(""" "error": { "type": "script_exception", "reason": "compile error" } """)]
+    [InlineData(""" "error": { "type": "search_phase_execution_exception", "reason": "Partial shards failure", "failed_shards": [{ "reason": { "type": "es_rejected_execution_exception" } }, { "reason": { "type": "script_exception" } }] } """)]
+    [InlineData(""" "response": { "total": 10, "failures": [{ "index": "new", "id": "1", "status": 429 }, { "index": "new", "id": "2", "status": 400 }] } """)]
+    [InlineData(""" "response": { "total": 10, "failures": [{ "index": "new", "id": "1", "status": 429 }], "canceled": "by user request" } """)]
+    public async Task ReindexAsync_WhenLoadIsNotTheOnlyProblem_FailsAtOnce(string result)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(result) };
+
+        // Act
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Single(elasticsearch.Requests, "POST /_reindex");
+        Assert.Empty(elasticsearch.Delays);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheCatchUpIsRepeated_DoesNotLeaveItsChangesForTheLastPass()
+    {
+        // Arrange - the old index changes before every catch-up, and the first three of them are rejected
+        var elasticsearch = new StubElasticsearch();
+        var completed = elasticsearch["GET /_tasks/node:1"];
+        int copies = 0;
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_reindex")
+                return;
+
+            copies++;
+            elasticsearch["GET /_tasks/node:1"] = copies is >= 2 and <= 4 ? GetTaskResponse(RejectedBulk) : completed;
+            if (copies > 4)
+                return;
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(9 + copies));
+            elasticsearch["POST /old/_search"] = (200, StubElasticsearch.CreateChange(9 + copies));
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert - the old index refuses writes during the last pass
+        Assert.Equal(5, copies);
+        Assert.Equal(0, CountLastPasses(elasticsearch));
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheLastPassIsRejectedForLoad_AllowsWritesInsteadOfCopyingAgain()
+    {
+        // Arrange - the old index accepts a write until it is blocked
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "PUT /old/_block/write")
+                return;
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+            elasticsearch["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments);
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains(nameof(ReindexWorkItem.ReindexBatchSize), ex.Reason);
+        Assert.Equal(1, CountLastPasses(elasticsearch));
+        Assert.Empty(elasticsearch.Delays);
+        Assert.Single(elasticsearch.Requests, "POST /new-error/_doc");
+        Assert.Contains("PUT /old/_settings", elasticsearch.Requests);
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("old", 1, 4)]
+    [InlineData("new", 1, 1)]
+    [InlineData("new", 2, 2)]
+    public async Task ReindexAsync_WithAStartTimeAndRejectedForLoad_OnlyCopiesAgainIfTheNewIndexIsNotInUse(string aliasedIndex, int firstRejectedCopy, int expectedCopies)
+    {
+        // Arrange - with a start time, the alias can already point to the new index. The second copy is the catch-up.
+        var elasticsearch = new StubElasticsearch { ["GET /_alias/alias"] = (200, $$"""{ "{{aliasedIndex}}": { "aliases": { "alias": {} } } }""") };
+        int copies = 0;
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_reindex")
+                return;
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+            if (++copies >= firstRejectedCopy)
+                elasticsearch["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk);
+        };
+
+        // Act
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem with { StartUtc = DateTime.UtcNow }));
+
+        // Assert
+        Assert.Equal(expectedCopies, copies);
+        Assert.Equal(expectedCopies - firstRejectedCopy, elasticsearch.Delays.Count);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheCallerStopsDuringTheWait_DoesNotCopyAgain()
+    {
+        // Arrange - the callback also throws when the lock was lost, so another process may be reindexing by now
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk) };
+
+        // Act
+        await Assert.ThrowsAsync<OperationCanceledException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem,
+            (_, _) => elasticsearch.Delays.Count > 0 ? throw new OperationCanceledException() : Task.CompletedTask));
+
+        // Assert
+        Assert.Single(elasticsearch.Requests, "POST /_reindex");
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAnotherReindexMovesTheAliasDuringTheWait_DoesNotCopyAgain()
+    {
+        // Arrange - the other reindex doesn't share a lock with this one, and finds no running task to cancel
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk) };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem, (_, _) =>
+        {
+            if (elasticsearch.Delays.Count > 0)
+                elasticsearch["GET /_alias/alias"] = (200, """{ "new": { "aliases": { "alias": {} } } }""");
+
+            return Task.CompletedTask;
+        }));
+
+        // Assert - copying again would replace newer documents in the new index
+        Assert.Contains("the aliases have moved", ex.Reason);
+        Assert.Single(elasticsearch.Requests, "POST /_reindex");
+    }
+
+    [Theory]
+    [InlineData(200, """{ "new": { "settings": { "index": { "uuid": "b" } } } }""", "created again")]
+    [InlineData(404, """{ "error": { "type": "index_not_found_exception", "reason": "no such index [new]" }, "status": 404 }""", "no such index")]
+    public async Task ReindexAsync_WhenTheNewIndexIsDeletedBeforeCopyingAgain_DoesNotMoveTheAlias(int statusCode, string settings, string reason)
+    {
+        // Arrange - the rejected copy may already have created the index again, but without its mappings
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk) };
+        var completed = new StubElasticsearch()["GET /_tasks/node:1"];
+        elasticsearch.OnRequest = _ =>
+        {
+            if (elasticsearch.Delays.Count is 0)
+                return;
+
+            elasticsearch["GET /new/_settings"] = (statusCode, settings);
+            elasticsearch["GET /_tasks/node:1"] = completed;
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert - every document would be copied again, so the document counts wouldn't reveal it
+        Assert.Contains(reason, ex.Reason);
+        Assert.Single(elasticsearch.Requests, "POST /_reindex");
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenOverloadedAndTheNewVersionDeclaresTheAlias_CopiesAgain()
+    {
+        // Arrange - both indexes have the alias until the reindex removes it from the old one
+        var elasticsearch = new StubElasticsearch { ["GET /_alias/alias"] = (200, """{ "old": { "aliases": { "alias": {} } }, "new": { "aliases": { "alias": {} } } }""") };
+        var completed = elasticsearch["GET /_tasks/node:1"];
+        elasticsearch["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk);
+        elasticsearch.OnRequest = _ =>
+        {
+            if (elasticsearch.Delays.Count > 0)
+                elasticsearch["GET /_tasks/node:1"] = completed;
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Equal(2, elasticsearch.Requests.Count(r => r is "POST /_reindex"));
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData(201)]
+    [InlineData(403)]
+    public async Task ReindexAsync_WhenRecordingAFailure_DoesNotLogTheDocument(int statusCode)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
+        elasticsearch["POST /new-error/_doc"] = (statusCode, elasticsearch["POST /new-error/_doc"].Body);
+        var log = new TestLogger(o => o.DefaultLogLevel = LogLevel.Trace);
+
+        // Act
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer(log.CreateLogger("test")).ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains(log.LogEntries, l => l.Message.Contains("/new-error/_doc"));
+        Assert.DoesNotContain(log.LogEntries, l => $"{l} {l.Exception}".Contains("confidential"));
     }
 }

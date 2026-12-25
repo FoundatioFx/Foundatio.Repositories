@@ -404,6 +404,8 @@ If an instance crashes mid-reindex, the lock is never explicitly released — it
 
 It also throws if the new index holds fewer docs than the old one, apart from those a script skipped (not with `StartUtc`). Check if docs replace each other because they share an id or a script changes `ctx._id`. If the new index was deleted during the copy, delete it again before the next run, because Elasticsearch created it with guessed mappings.
 
+A pass that fails only because of load is copied again from the beginning, up to 3 times (about 5, 10 and 20 seconds apart). That means a task error of type `es_rejected_execution_exception` or `circuit_breaking_exception`, or status 429/503 for every failed document. On ES 9.5 a search that fails on some shards is an error too; every entry in its `failed_shards` has to be one of those types. Only the last attempt's failures are recorded. This applies to the first pass and to the catch-up while the old index still accepts writes, which looks up the changes again each time. If another reindex moved the alias or the new index was deleted since, it throws instead. The last pass is never repeated, because the old index would refuse writes for longer: the reindex fails, the old index accepts writes again and the alias stays. The passes of a work item with a `StartUtc` whose alias had already moved aren't repeated either, because newer documents could be overwritten.
+
 ### Catch-Up
 
 One pass copies what was added or updated during the first. Then `PUT /{old}/_block/write` makes the old index **refuse writes with a 403** (`cluster_block_exception`) and waits for those in progress, one more pass copies the rest, and the alias moves. Usually less than a second. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
@@ -497,5 +499,6 @@ public class EmployeeIndex : VersionedIndex<Employee>
 | Warning | `Keeping old index {OldIndex}, which refuses writes from now on, after reindexing to {NewIndex} because they may not hold the same documents.` | The new index is in use. The counts differ, a script skipped documents or `StartUtc` was set. Compare the two, then delete the old index yourself |
 | Warning | `Old index {OldIndex} still exists because an earlier reindex to a newer version of {IndexName} was interrupted or could not confirm that both hold the same documents.` | Repeated by every later `ReindexAsync` until you delete the old index |
 | Warning | `Canceling reindex task {ReindexTaskId} because it still writes to {NewIndex}` | An earlier reindex stopped before its Elasticsearch task did |
+| Warning | `Elasticsearch throttled the reindex {OldIndex} -> {NewIndex}, copying again in {Delay}` | The pass failed only because of load. If it happens often, lower `ReindexBatchSize` or `ReindexRequestsPerSecond` |
 
 DailyIndex never emits mapping errors from the built-in configuration path (since `ConfigureAsync` is a no-op).
