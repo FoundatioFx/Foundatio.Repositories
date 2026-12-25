@@ -2,10 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
+using Elastic.Clients.Elasticsearch.QueryDsl;
+using Elastic.Transport;
 using Foundatio.AsyncEx;
 using Foundatio.Lock;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -1399,5 +1405,163 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         _logger.LogRequest(aliasCountResponse);
         Assert.True(aliasCountResponse.IsValidResponse);
         Assert.Equal(1, aliasCountResponse.Count);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_VersionedIndexWithAliasSettings_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+
+        // Act & Assert
+        await AssertReindexKeepsAliasDefinitionsAsync(version1Index, version2Index, version1Index.VersionedName, version2Index.VersionedName, DateTime.UtcNow);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_DailyIndexWithAliasSettings_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new DailyEmployeeIndex(_configuration, 2);
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+
+        var utcNow = DateTime.UtcNow;
+
+        // Act & Assert
+        await AssertReindexKeepsAliasDefinitionsAsync(version1Index, version2Index, version1Index.GetVersionedIndex(utcNow, 1), version2Index.GetVersionedIndex(utcNow, 2), utcNow);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_MonthlyIndexWithAliasSettings_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new MonthlyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new MonthlyEmployeeIndex(_configuration, 2);
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+
+        var utcNow = DateTime.UtcNow;
+
+        // Act & Assert
+        await AssertReindexKeepsAliasDefinitionsAsync(version1Index, version2Index, version1Index.GetVersionedIndex(utcNow, 1), version2Index.GetVersionedIndex(utcNow, 2), utcNow);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAliasesCannotBeRead_KeepsAliasesOnOldIndex()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+
+        await AddAliasesWithSettingsAsync(version1Index.Name, version1Index.VersionedName, EmployeeGenerator.DefaultCompanyId);
+        var expectedAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
+
+        var node = _client.ElasticsearchClientSettings.NodePool.Nodes.First().Uri;
+        var requestInvoker = new HttpRequestInvoker((handler, _) => new FailedAliasLookupHandler(handler));
+        using var settings = new ElasticsearchClientSettings(new SingleNodePool(node), requestInvoker);
+        var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer, _logger);
+
+        // Act
+        await reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1));
+
+        // Assert
+        var actualAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
+        Assert.True(JsonNode.DeepEquals(expectedAliases, actualAliases), $"Expected: {expectedAliases}\nActual: {actualAliases}");
+        Assert.Empty(await GetAliasDefinitionsAsync(version2Index.VersionedName));
+    }
+
+    private async Task AssertReindexKeepsAliasDefinitionsAsync(IIndex version1Index, IIndex version2Index, string oldIndex, string newIndex, DateTime createdUtc)
+    {
+        string companyId = ObjectId.GenerateNewId().ToString();
+        IEmployeeRepository repository = new EmployeeRepository(version1Index);
+        await repository.AddAsync(
+        [
+            EmployeeGenerator.Generate(companyId: companyId, createdUtc: createdUtc),
+            EmployeeGenerator.Generate(companyId: ObjectId.GenerateNewId().ToString(), createdUtc: createdUtc)
+        ], o => o.ImmediateConsistency());
+
+        string filteredAlias = await AddAliasesWithSettingsAsync(version1Index.Name, oldIndex, companyId);
+        var expectedAliases = await GetAliasDefinitionsAsync(oldIndex);
+        Assert.Equal(1, await CountAsync(filteredAlias));
+        Assert.Equal(2, await CountAsync(oldIndex));
+
+        await version2Index.ConfigureAsync();
+        await version2Index.ReindexAsync();
+
+        var actualAliases = await GetAliasDefinitionsAsync(newIndex);
+        Assert.True(JsonNode.DeepEquals(expectedAliases, actualAliases), $"Expected: {expectedAliases}\nActual: {actualAliases}");
+        Assert.Equal(1, await CountAsync(filteredAlias));
+        Assert.Equal(2, await CountAsync(newIndex));
+    }
+
+    private async Task<string> AddAliasesWithSettingsAsync(string name, string index, string companyId)
+    {
+        string filteredAlias = $"{name}-filtered";
+        Query filter = new TermQuery { Field = "companyId", Value = companyId };
+
+        var response = await _client.Indices.UpdateAliasesAsync(a => a.Actions(
+        [
+            new IndexUpdateAliasesAction { Add = new AddAction { Index = index, Alias = name, Filter = filter } },
+            new IndexUpdateAliasesAction { Add = new AddAction { Index = index, Alias = filteredAlias, Filter = filter, IndexRouting = "1", SearchRouting = "1,2" } },
+            new IndexUpdateAliasesAction { Add = new AddAction { Index = index, Alias = $"{name}-hidden", IsHidden = true, IsWriteIndex = true } }
+        ]), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+
+        return filteredAlias;
+    }
+
+    private async Task<JsonObject> GetAliasDefinitionsAsync(string index)
+    {
+        var response = await _client.Indices.GetAliasAsync((Indices)index, cancellationToken: TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+
+        // Compares what Elasticsearch returned, so that a setting the client doesn't know can't go missing unnoticed.
+        var aliases = JsonNode.Parse(response.ApiCallDetails.ResponseBodyInBytes)?[index]?["aliases"]?.AsObject();
+        Assert.NotNull(aliases);
+        return aliases;
+    }
+
+    private async Task<long> CountAsync(string index)
+    {
+        var response = await _client.CountAsync<Employee>(d => d.Indices(index), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+        return response.Count;
+    }
+
+    private sealed class FailedAliasLookupHandler(HttpMessageHandler innerHandler) : DelegatingHandler(innerHandler)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == System.Net.Http.HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/_alias", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { RequestMessage = request });
+
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 }

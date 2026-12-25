@@ -148,7 +148,7 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 1. New index created (`employees-v2`) with new mapping
 2. Elasticsearch reindex API copies data from v1 to v2
 3. Reindex scripts transform data during migration
-4. Alias atomically switched from v1 to v2
+4. All aliases atomically switched from v1 to v2, with their filter, routing, `is_write_index` and `is_hidden` settings
 5. Old index deleted (if `DiscardIndexesOnReindex = true`, no failures, and new count >= old count)
 
 **Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.
@@ -163,7 +163,7 @@ Per partition (`ReindexAsync`, under a distributed lock keyed on the alias):
 
 1. Create `audit-v2-2024.01` with the new mapping.
 2. Reindex v1 → v2 (first pass).
-3. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` (reads now hit v2).
+3. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` with the same alias settings (reads now hit v2).
 4. Second-pass catch-up for docs written during the first pass.
 5. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true), no failures, and new count >= old count.
 

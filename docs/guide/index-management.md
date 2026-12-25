@@ -196,7 +196,7 @@ flowchart TD
 
 `MaintainIndexesAsync` (run on a schedule via [`MaintainIndexesJob`](/guide/jobs)) keeps aliases in sync with `MaxIndexAge`:
 
-- Current-version, non-expired indexes are **added** to the umbrella and any matching windowed aliases.
+- Current-version, non-expired indexes are **added** to the umbrella and any matching windowed aliases. They are added by name only, which clears a filter, routing value or other setting on those aliases. Put such settings on an alias of your own instead.
 - Expired indexes (age past `MaxIndexAge`) and superseded versions are **removed** from all aliases so queries stop hitting them.
 - When `DiscardExpiredIndexes` is `true`, expired physical indexes are then **deleted**.
 
@@ -378,7 +378,7 @@ When an index's version is incremented, the actual upgrade is always these 5 ste
 1. **New Index Creation**: Creates `employees-v2` with the new mapping
 2. **Reindex Task**: Elasticsearch's reindex API copies data from v1 to v2
 3. **Script Execution**: Any reindex scripts transform data during migration
-4. **Alias Switch**: The `employees` alias is atomically switched from v1 to v2
+4. **Alias Switch**: The `employees` alias and any other alias on v1 are atomically switched to v2. They keep their filter, routing, `is_write_index` and `is_hidden` settings. If the aliases can't be read, the reindex logs an error and stops, and v1 keeps its aliases
 5. **Old Index Cleanup**: If `DiscardIndexesOnReindex` is true, v1 is deleted
 
 ```csharp
@@ -436,7 +436,7 @@ Unlike a single `VersionedIndex<T>`, a `DailyIndex` / `MonthlyIndex` is **not** 
 3. **For each partition**, runs the full sequence to completion before moving to the next:
    1. Create `audit-v2-2024.01` with the new mapping.
    2. Reindex documents from `audit-v1-2024.01` into it (first pass).
-   3. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01`. Reads for that month now hit v2.
+   3. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01` with the same filter, routing, `is_write_index` and `is_hidden` settings. Reads for that month now hit v2.
    4. **Second-pass catch-up** copies any documents written during the first pass (see [Second-Pass Catch-Up Strategy](#second-pass-catch-up-strategy)).
    5. **Delete `audit-v1-2024.01`** (conditional — see below).
 4. Move on to `audit-v1-2024.02`, then `audit-v1-2024.03`, and so on.

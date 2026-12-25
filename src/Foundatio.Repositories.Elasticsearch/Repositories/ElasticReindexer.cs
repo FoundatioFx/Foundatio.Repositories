@@ -112,20 +112,23 @@ public class ElasticReindexer
         if (workItem.OldIndex != workItem.NewIndex)
         {
             var aliases = await GetIndexAliasesAsync(workItem.OldIndex).AnyContext();
-            if (!String.IsNullOrEmpty(workItem.Alias) && !aliases.Contains(workItem.Alias))
-                aliases.Add(workItem.Alias);
+            if (aliases is null)
+                return;
+
+            if (!String.IsNullOrEmpty(workItem.Alias))
+                aliases.TryAdd(workItem.Alias, new AliasDefinition());
 
             if (aliases.Count > 0)
             {
                 // Build list of actions - each action is either an Add or Remove
                 var aliasActions = new List<IndexUpdateAliasesAction>();
 
-                foreach (string alias in aliases)
+                foreach (var (alias, definition) in aliases)
                 {
                     // Remove from old index
                     aliasActions.Add(new IndexUpdateAliasesAction { Remove = new RemoveAction { Alias = alias, Index = workItem.OldIndex } });
                     // Add to new index
-                    aliasActions.Add(new IndexUpdateAliasesAction { Add = new AddAction { Alias = alias, Index = workItem.NewIndex } });
+                    aliasActions.Add(new IndexUpdateAliasesAction { Add = CreateAddAction(alias, workItem.NewIndex, definition) });
                 }
 
                 var bulkResponse = await _client.Indices.UpdateAliasesAsync(x => x.Actions(aliasActions)).AnyContext();
@@ -138,7 +141,7 @@ public class ElasticReindexer
 
                 _logger.LogRequest(bulkResponse);
 
-                await progressCallbackAsync(92, $"Updated aliases: {String.Join(", ", aliases)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
+                await progressCallbackAsync(92, $"Updated aliases: {String.Join(", ", aliases.Keys)} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
             }
         }
 
@@ -519,7 +522,25 @@ public class ElasticReindexer
         }
     }
 
-    private async Task<List<string>> GetIndexAliasesAsync(string index)
+    private static AddAction CreateAddAction(string alias, string index, AliasDefinition definition)
+    {
+        return new AddAction
+        {
+            Alias = alias,
+            Index = index,
+            Filter = definition.Filter,
+            Routing = definition.Routing is null ? null : new Routing(definition.Routing),
+            IndexRouting = definition.IndexRouting is null ? null : new Routing(definition.IndexRouting),
+            SearchRouting = definition.SearchRouting is null ? null : new Routing(definition.SearchRouting),
+            IsWriteIndex = definition.IsWriteIndex,
+            IsHidden = definition.IsHidden
+        };
+    }
+
+    /// <summary>
+    /// Returns the alias definitions of the index by alias name, or null if they could not be read.
+    /// </summary>
+    private async Task<Dictionary<string, AliasDefinition>?> GetIndexAliasesAsync(string index)
     {
         var aliasesResponse = await _client.Indices.GetAliasAsync(Indices.Index(index)).AnyContext();
         _logger.LogRequest(aliasesResponse);
@@ -535,7 +556,7 @@ public class ElasticReindexer
             {
                 var aliases = indices.SingleOrDefault(a => String.Equals(a.Key, index));
                 if (aliases.Value?.Aliases != null)
-                    return aliases.Value.Aliases.Select(a => a.Key).ToList();
+                    return aliases.Value.Aliases.ToDictionary(a => a.Key, a => a.Value);
             }
 
             return [];
@@ -544,10 +565,9 @@ public class ElasticReindexer
         if (aliasesResponse.ApiCallDetails is { HttpStatusCode: 404 })
             return [];
 
-        _logger.LogWarning("Failed to get aliases for index {Index}: {Error}", index,
-            aliasesResponse.ElasticsearchServerError?.Error?.Reason ?? "Unknown error");
+        _logger.LogErrorRequest(aliasesResponse, "Error getting aliases for index {Index} during reindex", index);
 
-        return [];
+        return null;
     }
 
     private async Task<Query?> GetResumeQueryAsync(string newIndex, string? timestampField, DateTime? startTime)
