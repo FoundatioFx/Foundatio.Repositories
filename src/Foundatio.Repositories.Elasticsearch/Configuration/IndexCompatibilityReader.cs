@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -46,9 +45,7 @@ internal static class IndexCompatibilityReader
         foreach (var (name, state) in response.Indices)
         {
             bool isInUse = name == index.Name || state.Aliases?.ContainsKey(index.Name) is true;
-
-            // The Upgrade Assistant replaces an index with a renamed copy and turns the original name into an alias.
-            if (!isInUse && !index.IsPhysicalIndexName(name) && state.Aliases?.Keys.Any(alias => index.IsPhysicalIndexName(alias)) is not true)
+            if (!isInUse && !index.OwnsIndex(name, state.Aliases?.Keys))
                 continue;
 
             if (!Int32.TryParse(state.Settings?.Index?.Version?.Created, out int createdVersion))

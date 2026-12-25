@@ -85,5 +85,25 @@ public abstract class ElasticRepositoryTestBase : TestWithLoggingBase
         }
     }
 
+    protected async Task<AsyncDisposableAction> CreateIndexesAsync(params string[] names)
+    {
+        foreach (string name in names)
+        {
+            var response = await _client.Indices.CreateAsync(name, cancellationToken: TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.DebugInformation);
+        }
+
+        return new AsyncDisposableAction(async () => await _client.Indices.DeleteAsync(Indices.Parse(String.Join(",", names)), d => d.IgnoreUnavailable()));
+    }
+
+    protected async Task AddAliasesAsync(string index, params string[] aliases)
+    {
+        foreach (string alias in aliases)
+        {
+            var response = await _client.Indices.PutAliasAsync(index, alias, TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.DebugInformation);
+        }
+    }
+
     public override ValueTask DisposeAsync() => base.DisposeAsync();
 }

@@ -24,5 +24,9 @@ public record IndexCompatibilityInfo
     /// Whether the index must be reindexed before Elasticsearch is upgraded to the next major version, because an
     /// earlier major version than the connected server created it.
     /// </summary>
+    /// <remarks>
+    /// Compares versions only. Elasticsearch also accepts an index that was made read-only instead, but this stays
+    /// <c>true</c> for it.
+    /// </remarks>
     public bool RequiresReindex => CreatedMajor < ServerMajor;
 }
