@@ -357,7 +357,16 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         var systemFilter = query.GetSystemFilter();
         if (systemFilter != null)
-            query.MergeFrom(systemFilter.GetQuery());
+        {
+            var systemQuery = systemFilter.GetQuery();
+
+            // Merging replaces options that both queries set, so keep the caller's conditions to apply them as well.
+            // The query of a next page already has them.
+            if (query.GetCallerQuery() is null && systemQuery.Values.Any(o => query.Values.Contains(o.Key) && !ReferenceEquals(query.Values.Get<object>(o.Key), o.Value)))
+                query.BuildOption(QueryExpressionsExtensions.CallerQueryKey, query.Clone());
+
+            query.MergeFrom(systemQuery);
+        }
 
         if (BeforeQuery == null || !BeforeQuery.HasHandlers)
             return;
