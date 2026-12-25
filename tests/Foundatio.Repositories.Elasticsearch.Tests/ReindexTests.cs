@@ -1412,6 +1412,76 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheOldVersionedIndexIsKept_AnAppWithTheOldVersionStillWorks()
+    {
+        // Arrange
+        var version1Index = new UpgradeableEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new UpgradeableEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+        await version2Index.ReindexAsync();
+        Assert.True(await RefusesWritesAsync(version1Index.VersionedName));
+
+        // Act - the app starts with a field that needs a new analyzer, for which Elasticsearch closes and opens its index
+        Log.Reset();
+        var restartedIndex = new UpgradedEmployeeIndex(_configuration, 1);
+        await restartedIndex.ConfigureAsync();
+        await restartedIndex.MaintainAsync();
+        await new EmployeeRepository(restartedIndex).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel >= LogLevel.Error);
+        var mapping = await _client.Indices.GetMappingAsync<Employee>(d => d.Indices(version1Index.VersionedName), TestCancellationToken);
+        Assert.True(mapping.Mappings[version1Index.VersionedName].Mappings.Properties?.TryGetProperty("upgradedField", out var _) is true);
+        Assert.True(await RefusesWritesAsync(version1Index.VersionedName));
+        Assert.Equal(1, await CountAsync(version1Index.VersionedName));
+        Assert.Equal(2, await CountAsync(version2Index.VersionedName));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheOldDailyIndexIsKept_AnAppWithTheOldVersionStillWorks()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version2Index.DeleteAsync();
+
+        var utcNow = DateTime.UtcNow;
+        string oldIndex = version1Index.GetVersionedIndex(utcNow, 1);
+        string newIndex = version2Index.GetVersionedIndex(utcNow, 2);
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        IEmployeeRepository repository = new EmployeeRepository(version1Index);
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ReindexAsync();
+        Assert.True(await RefusesWritesAsync(oldIndex));
+
+        // Act
+        Log.Reset();
+        await version1Index.ConfigureAsync();
+        await version1Index.MaintainAsync();
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel >= LogLevel.Error);
+        Assert.True(await RefusesWritesAsync(oldIndex));
+        Assert.Equal(1, await CountAsync(oldIndex));
+        Assert.Equal(2, await CountAsync(newIndex));
+    }
+
+    [Fact]
     public async Task ReindexAsync_VersionedIndexWithAliasSettings_KeepsAliasDefinitions()
     {
         // Arrange
@@ -1787,6 +1857,14 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     private static void AssertJsonEquals(JsonNode? expected, JsonNode? actual)
     {
         Assert.True(JsonNode.DeepEquals(expected, actual), $"Expected: {expected}\nActual: {actual}");
+    }
+
+    private async Task<bool> RefusesWritesAsync(string index)
+    {
+        var response = await _client.Indices.GetSettingsAsync((Indices)index, cancellationToken: TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+        return response.Settings[index].Settings?.Index?.Blocks?.Write is true;
     }
 
     private async Task<string[]> GetIdsAsync(string index)
