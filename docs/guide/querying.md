@@ -61,18 +61,18 @@ var results = await repository.FindAsync(q => q.SearchExpression("john developer
 ```csharp
 public sealed class EmployeeIndex : Index<Employee>
 {
-    // ... constructor, ConfigureIndex, ConfigureIndexMapping ...
+    public EmployeeIndex(IElasticConfiguration configuration)
+        : base(configuration, "employees") { }
 
     protected override void ConfigureQueryParser(ElasticQueryParserConfiguration config)
     {
         base.ConfigureQueryParser(config);
-        config.SetDefaultFields([
-            nameof(Employee.Name).ToLowerInvariant(),
-            nameof(Employee.EmailAddress).ToLowerInvariant()
-        ]);
+        config.SetDefaultFields(["name", "emailAddress"]);
     }
 }
 ```
+
+Use the field names as they are in Elasticsearch. They are case-sensitive.
 
 With this configuration, `SearchExpression("john")` generates a multi-match query targeting only `name` and `emailAddress` rather than every field in the index.
 
@@ -81,18 +81,15 @@ With this configuration, `SearchExpression("john")` generates a multi-match quer
 Instead of multi-match, you can copy field values into a single analyzed field at index time using `CopyTo`:
 
 ```csharp
-public override TypeMappingDescriptor<Employee> ConfigureIndexMapping(
-    TypeMappingDescriptor<Employee> map)
+public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
 {
-    return map
-        .Dynamic(false)
+    map
+        .Dynamic(DynamicMapping.False)
         .Properties(p => p
             .SetupDefaults()
-            .Text(f => f.Name("_all"))
-            .Text(f => f.Name(e => e.Name).AddKeywordAndSortFields()
-                .CopyTo(c => c.Field("_all")))
-            .Keyword(f => f.Name(e => e.EmailAddress)
-                .CopyTo(c => c.Field("_all")))
+            .Text("_all")
+            .Text(e => e.Name, t => t.AddKeywordAndSortFields().CopyTo("_all"))
+            .Keyword(e => e.EmailAddress, k => k.CopyTo("_all"))
         );
 }
 ```
@@ -110,7 +107,7 @@ Get a single matching document:
 
 ```csharp
 var hit = await repository.FindOneAsync(q => q.FieldEquals(e => e.Email, "john@example.com"));
-var employee = hit?.Document;
+var employee = hit.Document;  // null if nothing matches
 ```
 
 ## Strongly-Typed Queries
@@ -175,7 +172,7 @@ var results = await repository.FindAsync(q => q
 
 **DateRange vs range operators:** Use `.DateRange(start, end, field)` for bounded date windows (validates start < end, supports timezone). Use `FieldGreaterThan`/`FieldLessThanOrEqual` etc. for one-sided comparisons and non-date types.
 
-> **Numeric precision note:** `long` values use NEST's `LongRangeQuery` which preserves full precision. `decimal` values are converted to `double` for NEST's `NumericRangeQuery`, which may lose precision for values exceeding ~15-17 significant digits. If exact precision matters, prefer `long` fields with an explicit scaling factor.
+> **Numeric precision note:** All numeric values are sent as `double`, so `long` and `decimal` values with more than about 15 digits lose precision.
 
 ### Contains (Full-Text Token Matching)
 
@@ -263,10 +260,7 @@ var results = await repository.FindAsync(q => q.FieldHasValue(e => e.ManagerId))
 
 ```csharp
 var results = await repository.FindAsync(q => q
-    .DateRange(
-        start: DateTime.UtcNow.AddDays(-30),
-        end: DateTime.UtcNow,
-        field: e => e.CreatedUtc));
+    .DateRange(DateTime.UtcNow.AddDays(-30), DateTime.UtcNow, e => e.CreatedUtc));
 ```
 
 #### Time-Series Indexes (DailyIndex / MonthlyIndex)
@@ -529,12 +523,11 @@ var topHits = bucket.Aggregations.TopHits();
 var employees = topHits.Documents<Employee>();
 ```
 
-::: warning TopHitsAggregate Cannot Be Serialized
-`TopHitsAggregate` holds `ILazyDocument` references that contain raw Elasticsearch document bytes and require an active serializer instance to materialize into typed objects. These references are lost during JSON serialization, which means:
+Pass the serializer if the result may come from the cache. Without it, `Documents<T>()` throws for a cached result:
 
-- **Caching**: `CountResult` or `FindResults` containing `TopHitsAggregate` cannot be cached and restored via JSON serialization (Newtonsoft or System.Text.Json). The top hits data will be `null` after deserialization.
-- **Workaround**: If you need to cache results that include top hits, materialize the documents into concrete types *before* caching, and cache those typed results separately.
-:::
+```csharp
+var employees = topHits.Documents<Employee>(configuration.Serializer);
+```
 
 ## Nested Queries
 
@@ -619,8 +612,8 @@ protected override void ConfigureQueryParser(ElasticQueryParserConfiguration con
 {
     base.ConfigureQueryParser(config);
     config.SetDefaultFields([
-        nameof(Employee.Id).ToLowerInvariant(),
-        nameof(Employee.Name).ToLowerInvariant(),
+        "id",
+        "name",
         "peerReviews.reviewerEmployeeId"  // nested field
     ]);
 }
@@ -663,12 +656,6 @@ Multi-level nesting (nested objects inside other nested objects) is supported. T
 var results = await repository.FindAsync(q => q
     .FilterExpression("parent.child.field1:value"));
 ```
-
-### Known Limitations
-
-| Limitation | Details |
-|---|---|
-| **TopHits round-tripping** | `TopHitsAggregate` cannot survive JSON serialization. See the [Top Hits Aggregation](#top-hits-aggregation) warning above. |
 
 ## Field Selection
 
@@ -749,7 +736,7 @@ Repositories can register fields to exclude by default by calling `AddDefaultExc
 ```csharp
 public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
-    public EmployeeRepository(/* ... */)
+    public EmployeeRepository(EmployeeIndex index) : base(index)
     {
         AddDefaultExclude(e => e.InternalNotes);
         AddDefaultExclude(e => e.AuditLog);
@@ -918,13 +905,13 @@ var results = await repository.FindAsync(
 
 ## Async Queries
 
-For long-running queries:
+Use an async query when a search can take long. Elasticsearch keeps the result for its default time. The `ttl` argument of `AsyncQuery` and the `AsyncQueryTtl` option have no effect yet.
 
 ```csharp
 // Start async query
 var results = await repository.FindAsync(
     query,
-    o => o.AsyncQuery(waitTime: TimeSpan.FromSeconds(5), ttl: TimeSpan.FromHours(1)));
+    o => o.AsyncQuery(waitTime: TimeSpan.FromSeconds(5)));
 
 if (results.Total == 0 && results.IsAsyncQueryRunning())
 {
