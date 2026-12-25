@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,6 +54,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
     /// <summary>The error of the next request to start a reindex, which then isn't answered.</summary>
     public Exception? ReindexError { get; set; }
     public List<string> Requests { get; } = [];
+
+    /// <summary>The body of the last request to update the aliases.</summary>
+    public string? AliasUpdate { get; private set; }
     public ResponseFactory ResponseFactory => _responseFactory.ResponseFactory;
 
     /// <summary>The statistics of the old index after a write with this sequence number.</summary>
@@ -80,6 +84,13 @@ internal sealed class StubElasticsearch : IRequestInvoker
         Requests.Add(request);
         var (statusCode, body) = _responses[request];
         OnRequest?.Invoke(request);
+
+        if (request is "POST /_aliases")
+        {
+            using var stream = new MemoryStream();
+            postData!.Write(stream, boundConfiguration.ConnectionSettings, disableDirectStreaming: false);
+            AliasUpdate = Encoding.UTF8.GetString(stream.ToArray());
+        }
 
         Exception? error = null;
         if (request is "POST /_reindex" && ReindexError is not null)
