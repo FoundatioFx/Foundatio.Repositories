@@ -1087,6 +1087,32 @@ public sealed class ElasticReindexerTests
         Assert.Single(elasticsearch.Requests, "POST /_reindex");
     }
 
+    [Theory]
+    [InlineData(200, """{ "new": { "settings": { "index": { "uuid": "b" } } } }""", "created again")]
+    [InlineData(404, """{ "error": { "type": "index_not_found_exception", "reason": "no such index [new]" }, "status": 404 }""", "no such index")]
+    public async Task ReindexAsync_WhenTheNewIndexIsDeletedBeforeCopyingAgain_DoesNotMoveTheAlias(int statusCode, string settings, string reason)
+    {
+        // Arrange - the rejected copy may already have created the index again, but without its mappings
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedBulk) };
+        var completed = new StubElasticsearch()["GET /_tasks/node:1"];
+        elasticsearch.OnRequest = _ =>
+        {
+            if (elasticsearch.Delays.Count is 0)
+                return;
+
+            elasticsearch["GET /new/_settings"] = (statusCode, settings);
+            elasticsearch["GET /_tasks/node:1"] = completed;
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert - every document would be copied again, so the document counts wouldn't reveal it
+        Assert.Contains(reason, ex.Reason);
+        Assert.Single(elasticsearch.Requests, "POST /_reindex");
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+    }
+
     [Fact]
     public async Task ReindexAsync_WhenOverloadedAndTheNewVersionDeclaresTheAlias_CopiesAgain()
     {

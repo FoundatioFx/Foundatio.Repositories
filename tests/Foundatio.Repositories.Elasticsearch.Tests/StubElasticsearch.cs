@@ -32,6 +32,7 @@ internal sealed class StubElasticsearch : IRequestInvoker
         ["GET /_alias/alias"] = (200, """{ "old": { "aliases": { "alias": {} } } }"""),
         ["GET /old/_alias"] = (200, """{ "old": { "aliases": { "alias": {} } } }"""),
         ["HEAD /new"] = (200, ""),
+        ["GET /new/_settings"] = (200, """{ "new": { "settings": { "index": { "uuid": "a" } } } }"""),
         ["GET /old/_settings"] = (200, """{ "old": { "settings": { "index": { "number_of_shards": "1" } } } }"""),
         ["GET /old/_stats"] = (200, CreateStats(9)),
         ["GET /_tasks"] = (200, """{ "nodes": {} }"""),

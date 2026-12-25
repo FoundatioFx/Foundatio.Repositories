@@ -166,6 +166,7 @@ public class ElasticReindexer
     /// </summary>
     private async Task<T> RepeatWhileThrottledAsync<T>(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, Func<ReindexPass, Task<T>> copyAsync)
     {
+        string? newIndexId = pass.CanRepeat ? await GetNewIndexIdAsync(workItem).AnyContext() : null;
         for (int retry = 1; pass.CanRepeat && retry <= MAX_THROTTLE_RETRIES; retry++)
         {
             try
@@ -186,6 +187,10 @@ public class ElasticReindexer
             // A reindex that doesn't share a lock with this one finds no task to cancel during the wait, so it can't stop this one.
             if (await _resiliencePolicy.ExecuteAsync(async _ => await HasAliasMovedAsync(workItem).AnyContext()).AnyContext())
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the aliases have moved while this reindex waited to copy again. Another reindex may have moved them");
+
+            // Copying everything again would hide this from the check of the document counts.
+            if (await GetNewIndexIdAsync(workItem).AnyContext() != newIndexId)
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the new index was deleted during the copy and created again. Delete it again, because Elasticsearch may have created it without its mappings");
         }
 
         return await copyAsync(pass with { CanRepeat = false }).AnyContext();
@@ -322,7 +327,7 @@ public class ElasticReindexer
 
     private async Task<bool> RefusesWritesAsync(ReindexWorkItem workItem)
     {
-        var settings = await _resiliencePolicy.ExecuteAsync(async _ => await GetOldIndexSettingsAsync(workItem).AnyContext()).AnyContext();
+        var settings = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexSettingsAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
         return settings.Blocks?.Write is true;
     }
 
@@ -360,7 +365,7 @@ public class ElasticReindexer
     {
         return await _resiliencePolicy.ExecuteAsync(async ct =>
         {
-            var settings = await GetOldIndexSettingsAsync(workItem).AnyContext();
+            var settings = await GetIndexSettingsAsync(workItem, workItem.OldIndex).AnyContext();
 
             // A search only sees refreshed documents.
             await RefreshAsync(workItem, workItem.OldIndex).AnyContext();
@@ -972,14 +977,23 @@ public class ElasticReindexer
         throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not check if {index} exists"), response.OriginalException());
     }
 
-    private async Task<IndexSettings> GetOldIndexSettingsAsync(ReindexWorkItem workItem)
+    /// <summary>
+    /// Returns the id that the new index got when it was created. An index that is deleted and created again gets another one.
+    /// </summary>
+    private async Task<string?> GetNewIndexIdAsync(ReindexWorkItem workItem)
     {
-        var response = await _client.Indices.GetSettingsAsync(d => d.Indices(workItem.OldIndex)).AnyContext();
+        var settings = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexSettingsAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
+        return settings.Uuid;
+    }
+
+    private async Task<IndexSettings> GetIndexSettingsAsync(ReindexWorkItem workItem, string index)
+    {
+        var response = await _client.Indices.GetSettingsAsync(d => d.Indices(index)).AnyContext();
         _logger.LogRequest(response);
-        if (IsSuccessful(response) && response.Settings.TryGetValue(workItem.OldIndex, out var state) && state.Settings?.Index is { } settings)
+        if (IsSuccessful(response) && response.Settings.TryGetValue(index, out var state) && state.Settings?.Index is { } settings)
             return settings;
 
-        throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not read the settings of {workItem.OldIndex}"), response.OriginalException());
+        throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not read the settings of {index}"), response.OriginalException());
     }
 
     private async Task RefreshAsync(ReindexWorkItem workItem, string index)
@@ -1018,7 +1032,7 @@ public class ElasticReindexer
     {
         return await _resiliencePolicy.ExecuteAsync(async ct =>
         {
-            var settings = await GetOldIndexSettingsAsync(workItem).AnyContext();
+            var settings = await GetIndexSettingsAsync(workItem, workItem.OldIndex).AnyContext();
             int? shardCount = settings.NumberOfShards?.Match(count => count, count => Int32.Parse(count!));
 
             var response = await _client.Indices.StatsAsync(s => s.Indices(workItem.OldIndex).Level(Level.Shards), ct).AnyContext();
