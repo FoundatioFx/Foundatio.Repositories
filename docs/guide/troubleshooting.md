@@ -562,7 +562,8 @@ When a gateway or proxy answers a write with 502, 503 or 504, or the connection 
 - Reads still move on to the next node. So does a write when the client couldn't connect, because nothing was sent. A connect timeout that you set on your own HTTP handler doesn't count as that, because .NET reports it like any other timeout.
 - Removing a single document still moves on too, because a repeated delete does no harm.
 - A 503 that Elasticsearch itself reports, for example from a node that hasn't joined its cluster yet, isn't sent to the next node either. Adds, saves, removes and patches by ID are [retried by the repository](#transient-error-retries) instead. Update and delete by query throw.
-- Requests you send yourself through `configuration.Client`, reindexing, and repositories whose `CreateElasticClient` returns a subclass of `ElasticsearchClient` keep the client's behavior. The subclass case logs a warning.
+- Requests you send yourself through `configuration.Client` and reindexing keep the client's behavior.
+- If `CreateElasticClient` returns a subclass of `ElasticsearchClient`, repositories can't turn it off, and a patch can be applied twice. The repository logs a warning.
 
 ## Aggregation Warnings
 
