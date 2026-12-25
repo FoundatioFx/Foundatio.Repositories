@@ -408,6 +408,7 @@ One pass copies what was added or updated during the first. Then `PUT /{old}/_bl
 
 - If anything fails before the alias moved, or the old index is kept, it accepts writes again. If the process died, the next run allows them first. By hand: `PUT {old}/_settings { "index.blocks.write": false }`. A block you set yourself is removed as well.
 - `PatchAllAsync` with a `ScriptPatch` or `PartialPatch` doesn't throw when the block refuses documents, it only returns a lower count.
+- `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read from, not to the alias. One that runs during the switch can change only a kept old index. Run it again afterwards.
 - Deletes aren't copied: the counts differ and the old index is kept.
 - To drop docs in a reindex script, set `ctx.op = 'delete'`, not `noop`: a doc that is copied twice would stay in the new index. The old index is always kept if a script skipped docs.
 - With `index.disable_sequence_numbers: true` changes can't be found, so the reindex throws if the old index changes meanwhile.
