@@ -2018,6 +2018,30 @@ public sealed class QueryTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FindAsync_WithBeforeQueryHandlerThatReplacesTheExpression_KeepsTheCallersOnlyWhenTheSystemFilterHasOne(bool systemFilterHasExpression)
+    {
+        // Arrange
+        var (both, onlyFilter, onlySystemFilter) = await AddSystemFilterEmployeesAsync();
+        var systemFilter = new RepositoryQuery<Employee>();
+        if (systemFilterHasExpression)
+            systemFilter.FilterExpression("age:(19 OR 21)");
+        using var handler = _employeeRepository.BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.FilterExpression("age:>=19");
+            return Task.CompletedTask;
+        });
+
+        // Act
+        var results = await _employeeRepository.FindAsync(q => q.FilterExpression("age:(19 OR 20)").SystemFilter((ISystemFilter)systemFilter));
+
+        // Assert
+        string[] expected = systemFilterHasExpression ? [both.Id, onlyFilter.Id] : [both.Id, onlyFilter.Id, onlySystemFilter.Id];
+        Assert.Equal(expected.Order(), results.Documents.Select(e => e.Id).Order());
+    }
+
+    [Theory]
     [InlineData("field")]
     [InlineData("excludedId")]
     public async Task FindAsync_WithSharedSystemFilterAndBeforeQueryHandler_DoesNotKeepTheConditionOfAnotherCall(string condition)
