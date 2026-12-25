@@ -103,7 +103,7 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | `AddAsync` | `op_type=create` | No (a duplicate id raises `DuplicateDocumentException`) | 429/503/write block: `Retry(n)` times (default 10) |
 | `SaveAsync` | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | 429/503/write block: `Retry(n)` times (default 10). 409 is never retried |
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | 409: server-side, `Retry(n)` times (default 10). 429/503/write block: `Retry(n)` times (default 10) |
-| `PatchAsync(id)` / `PatchAsync(ids)` JsonPatch / ActionPatch, or Partial with a default pipeline | Read by ID, apply, index in the same place. `if_seq_no` **from that read** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh read (versioned only). **Non-versioned entities:** no check, so a change between the read and the write is silently overwritten | One ID: resilience policy, `Retry(n)` times, otherwise the policy default. Several IDs: `Retry(n)` times (default 10), only the documents that conflicted or were rejected |
+| `PatchAsync(id)` / `PatchAsync(ids)` JsonPatch / ActionPatch, or Partial with a default pipeline | Read by ID, apply, index in the same place. `if_seq_no` **from that read** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh read (versioned only). **Non-versioned entities:** no check, so a change between the read and the write is silently overwritten | `Retry(n)` times (default 10), only the documents that conflicted, were rejected or couldn't be read |
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch with a default pipeline | update-by-query, one request per ID | No | `Retry(n)` times (default 10), with an index refresh before each retry of a conflict |
 | `PatchAllAsync` JsonPatch / ActionPatch | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | Conflicting ids are re-run one at a time through `PatchAsync(id)`. **Known gap:** ignores `SkipVersionCheck()` |
 | `PatchAllAsync` PartialPatch with a default pipeline | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | None. **Known gap:** a conflict aborts processing, as in the next row |
@@ -123,15 +123,16 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID that don't use the resilience policy**: documents rejected with 429 or 503, or because the index is blocked for writes. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID**: documents rejected with 429 or 503, or because the index is blocked for writes. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
-- **Several IDs with JsonPatch, ActionPatch or pipeline Partial**: version conflicts. The documents that conflicted are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
+- **JsonPatch, ActionPatch and pipeline Partial patches by ID**: version conflicts and failed reads too. The documents that failed are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
 - **ScriptPatch with a default pipeline**: version conflicts, with the same default, delay and time limit. The index is refreshed first, because update-by-query finds the document by searching.
-- **Resilience policy** (one ID with JsonPatch, ActionPatch or pipeline Partial): the whole fetch, change and write, after a conflict, a rejection or another error. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
 - **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
 
+A write that may have been applied, for example after a timeout or a 502, is never sent again, and an `ActionPatch` callback that throws runs once.
+
 ::: warning Changed behavior
-On the resilience policy paths, `Retry(n)` used to be the total number of attempts. `Retry(3)` now makes up to four attempts instead of three, and `Retry(1)` retries once instead of not at all. Use `Retry(0)` for a single attempt.
+A JsonPatch, ActionPatch or pipeline Partial patch of one ID used the repository's resilience policy, by default 3 attempts with a delay that starts at 1 second. It now retries like every other write, 10 times by default, and a custom resilience policy (`IElasticConfiguration.ResiliencePolicyProvider`) no longer applies to it. `Retry(n)` used to be the number of attempts there. It is now the number of retries, so `Retry(3)` makes up to four attempts and `Retry(0)` makes one.
 :::
 
 ## Handling Version Conflicts

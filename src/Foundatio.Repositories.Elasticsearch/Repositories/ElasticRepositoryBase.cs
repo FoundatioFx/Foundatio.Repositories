@@ -6,7 +6,6 @@ using System.Linq.Expressions;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
@@ -25,7 +24,6 @@ using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
 using Foundatio.Repositories.Queries;
 using Foundatio.Repositories.Utility;
-using Foundatio.Resilience;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using Tasks = Elastic.Clients.Elasticsearch.Tasks;
@@ -213,7 +211,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         operation = PreparePatch(operation);
 
         var (targets, results) = await PatchWhereStoredAsync([id], options, ensureIndexes: true,
-            async pending => [await PatchOneAsync(pending[0], operation, options).AnyContext()]).AnyContext();
+            targets => WriteWithRetriesAsync(targets, "patching", options.GetRetryCount(), pending => SendPatchAsync(pending, operation, options, isBulk: false), retryConflicts: !UsesUpdateApi(operation))).AnyContext();
         ThrowForFailedPatches(targets, results);
 
         if (results[0].IsNoop)
@@ -423,29 +421,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return targets;
     }
 
-    private async Task<WriteResult> PatchOneAsync(PatchTarget target, IPatchOperation operation, ICommandOptions options)
-    {
-        if (UsesUpdateApi(operation) || operation is ScriptPatch)
-        {
-            var results = await WriteWithRetriesAsync([target], "patching", options.GetRetryCount(),
-                pending => SendPatchAsync(pending, operation, options, isBulk: false), retryConflicts: !UsesUpdateApi(operation)).AnyContext();
-            return results[0];
-        }
-
-        WriteResult result = default;
-        await GetPatchPolicy(options).ExecuteAsync(async ct =>
-        {
-            var results = await SendPatchAsync([target], operation, options, isBulk: false, ct).AnyContext();
-            result = results[0];
-
-            // Only throw what is worth another attempt. The caller reports the rest.
-            if (result.Status is WriteStatus.Conflict or WriteStatus.Rejected or WriteStatus.Failed)
-                ThrowForFailedPatches([target], results);
-        }).AnyContext();
-
-        return result;
-    }
-
     private async Task<WriteResult[]> PatchBatchesAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options)
     {
         bool usesUpdateApi = UsesUpdateApi(operation);
@@ -531,7 +506,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     }
 
     /// <summary>Makes one attempt to patch the documents. Returns one result per document, in order.</summary>
-    private async Task<WriteResult[]> SendPatchAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options, bool isBulk, CancellationToken cancellationToken = default)
+    private async Task<WriteResult[]> SendPatchAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options, bool isBulk)
     {
         WriteResult[] results;
         if (UsesUpdateApi(operation))
@@ -539,7 +514,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         else if (operation is ScriptPatch script)
             results = [await UpdateDocumentByQueryAsync(targets.Single(), script, options).AnyContext()];
         else
-            results = await ReadPatchAndIndexAsync(targets, operation, options, isBulk, cancellationToken).AnyContext();
+            results = await ReadPatchAndIndexAsync(targets, operation, options, isBulk).AnyContext();
 
         await InvalidateFailedPatchesAsync(targets.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList()).AnyContext();
         return results;
@@ -640,17 +615,23 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// Reads the current documents, patches them in memory and writes them back. Reads by ID, because a search can return an
     /// older document or only some of its fields, and those would be written back.
     /// </summary>
-    private async Task<WriteResult[]> ReadPatchAndIndexAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options, bool isBulk, CancellationToken cancellationToken)
+    private async Task<WriteResult[]> ReadPatchAndIndexAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options, bool isBulk)
     {
         var getRequest = new MultiGetRequest
         {
             Docs = targets.Select(t => new MultiGetOperation(t.Id.Value) { Index = t.Index, Routing = t.Id.Routing is null ? null : new Elastic.Clients.Elasticsearch.Routing(t.Id.Routing) }).ToList()
         };
-        var getResponse = await _client.MultiGetAsync<T>(getRequest, cancellationToken).AnyContext();
+        var getResponse = await _client.MultiGetAsync<T>(getRequest).AnyContext();
         _logger.LogRequest(getResponse, options.GetQueryLogLevel());
 
         if (WriteResult.GetFailure(getResponse, getResponse.Docs?.Count, targets.Count) is { } failure)
+        {
+            // Nothing was written, so a read that got no answer is safe to send again.
+            if (getResponse.ApiCallDetails.HttpStatusCode is null or >= 500)
+                failure = failure with { Status = WriteStatus.Rejected };
+
             return Enumerable.Repeat(failure, targets.Count).ToArray();
+        }
 
         var results = new WriteResult[targets.Count];
         var operations = new List<IBulkOperation>(targets.Count);
@@ -671,7 +652,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (operations.Count is 0)
             return results;
 
-        var response = await _client.BulkAsync(new BulkRequest { Operations = operations, Refresh = options.GetRefreshMode(DefaultConsistency) }, cancellationToken).AnyContext();
+        var response = await _client.BulkAsync(new BulkRequest { Operations = operations, Refresh = options.GetRefreshMode(DefaultConsistency) }).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
 
         var writeResults = WriteResult.From(response, operations.Count);
@@ -784,21 +765,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         ThrowForFailedWrites(targets, results, "patching", t => (t.Id.Value, t.Index, (t.Document as IVersioned)?.Version));
     }
-
-    private IResiliencePolicy GetPatchPolicy(ICommandOptions options)
-    {
-        if (!options.HasRetryCount())
-            return _resiliencePolicy;
-
-        if (_resiliencePolicy is ResiliencePolicy resiliencePolicy)
-            return resiliencePolicy.Clone(GetMaxAttempts(options));
-
-        _logger.LogWarning("Unable to override resilience policy max attempts");
-        return _resiliencePolicy;
-    }
-
-    /// <summary>Counts the first attempt, which Retry(n) doesn't.</summary>
-    private static int GetMaxAttempts(ICommandOptions options) => Math.Min(options.GetRetryCount(), Int32.MaxValue - 1) + 1;
 
     public Task RemoveAsync(Id id, CommandOptionsDescriptor<T>? options)
     {
@@ -1471,7 +1437,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // query at the application level until no conflicts remain or the retry budget is exhausted.
         var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
-        int maxAttempts = GetMaxAttempts(options);
+        long maxAttempts = options.GetRetryCount() + 1L;
         int attempt = 0;
         long totalDeleted = 0;
         long lastConflicts;

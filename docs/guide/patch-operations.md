@@ -588,11 +588,14 @@ See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full
 
 ### Automatic Retry Behavior
 
-- `o.Retry(n)` means n retries after the first attempt. The Update API paths retry conflicts on the server. `PatchAsync(ids)` and a `ScriptPatch` with a default pipeline retry them from the client. The default for these is 10.
-- One ID with a JsonPatch, ActionPatch or pipeline PartialPatch goes through the repository's resilience policy. When `Retry` isn't set, the policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second.
-- The resilience policy retries version conflicts and transient errors. It doesn't retry `DocumentNotFoundException`.
-- Patches that Elasticsearch rejects because of load (429 or 503) are retried the same way.
-- After a timeout or a lost response, only the resilience policy tries again. The first attempt may have been applied, so a patch like `e => e.Count++` can then run twice.
+These rules are the same for one ID and for several:
+
+- `o.Retry(n)` means n retries after the first attempt. The default is 10.
+- Version conflicts are retried. The Update API retries them on the server, the other patches read the document again and patch the new version.
+- Patches that Elasticsearch rejects because of load (429 or 503) or because the index is blocked for writes are retried, and so are documents that couldn't be read.
+- After a timeout, a lost response or a 502, the repository doesn't send the patch again, because it may have been applied. It throws `DocumentException`. Read the document again to see whether a patch like `e => e.Count++` was applied.
+- An `ActionPatch` callback that throws runs once. The patch isn't retried.
+- When the Elasticsearch client is configured with several nodes, it sends a failed request to the next node itself. If the first node applied the write of a JsonPatch, ActionPatch or pipeline PartialPatch, the second one reports a version conflict, which is retried. For `IVersioned` entities, such a patch can still run twice.
 
 ## Performance Considerations
 

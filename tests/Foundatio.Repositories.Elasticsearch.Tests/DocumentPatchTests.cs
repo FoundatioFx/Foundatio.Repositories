@@ -447,6 +447,123 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(1, 502)]
+    [InlineData(1, null)]
+    [InlineData(2, 502)]
+    [InlineData(2, null)]
+    public async Task PatchAsync_WhenAppliedButResponseIsLost_CountsOnce(int count, int? statusCode)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        int writes = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
+        _invoker.LoseResponse(HttpMethod.POST, "/_bulk", statusCode);
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.PatchAsync(GetIds(employees), new ActionPatch<Employee>(e => e.Age++)));
+
+        // Assert
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
+        var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
+        Assert.Equal(employees.Select(e => (e.Id, e.Age + 1)).Order(), stored.Select(e => (e.Id, e.Age)).Order());
+    }
+
+    [Theory]
+    [InlineData(PatchType.Json, false)]
+    [InlineData(PatchType.Partial, true)]
+    public async Task PatchAsync_WhenAppliedButResponseIsLost_SendsOneWrite(PatchType patchType, bool usePipeline)
+    {
+        // Arrange
+        IRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
+        var employee = await repository.AddAsync(NewEmployees(1)[0]);
+        int writes = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
+        _invoker.LoseResponse(HttpMethod.POST, "/_bulk", 502);
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(employee.Id, Set(patchType, "name", "patched")));
+
+        // Assert
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
+        Assert.Equal("patched", (await repository.GetByIdAsync(employee.Id, o => o.Cache(false)))?.Name);
+    }
+
+    [Theory]
+    [InlineData(1, 502)]
+    [InlineData(2, 502)]
+    [InlineData(1, 200)]
+    [InlineData(2, 200)]
+    public async Task PatchAsync_WhenReadFails_Retries(int count, int statusCode)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var errors = employees.Select(e => $$"""{"_index":"employees","_id":"{{e.Id}}","error":{"type":"no_shard_available_action_exception","reason":"no shard"} }""");
+        _invoker.Respond(HttpMethod.POST, "/_mget", statusCode, statusCode is 200 ? $$"""{"docs":[{{String.Join(",", errors)}}]}""" : "{}");
+
+        // Act
+        await _employeeRepository.PatchAsync(GetIds(employees), new ActionPatch<Employee>(e => e.Age++));
+
+        // Assert
+        var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
+        Assert.Equal(employees.Select(e => (e.Id, e.Age + 1)).Order(), stored.Select(e => (e.Id, e.Age)).Order());
+    }
+
+    [Fact]
+    public async Task PatchAsync_WhenReadIsForbidden_DoesNotRetry()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(NewEmployees(1)[0]);
+        _invoker.Respond(HttpMethod.POST, "/_mget", 403, """{"error":{"type":"security_exception","reason":"unauthorized"},"status":403}""");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.PatchAsync(employee.Id, new ActionPatch<Employee>(e => e.Age++)));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_mget"));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PatchAsync_WhenActionThrows_RunsItOnce(int count)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        int calls = 0;
+        Action<Employee> action = _ =>
+        {
+            calls++;
+            throw new InvalidOperationException("Bad document");
+        };
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _employeeRepository.PatchAsync(GetIds(employees), new ActionPatch<Employee>(action)));
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PatchAsync_WhenDocumentKeepsChanging_RetriesTenTimesByDefault(int count)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        int calls = 0;
+        var patch = new ActionPatch<Employee>(e =>
+        {
+            if (e.Id != employees[0].Id)
+                return;
+
+            calls++;
+            SaveConcurrently(e.Id, $"concurrent {calls}");
+        });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _employeeRepository.PatchAsync(GetIds(employees), patch));
+        Assert.Equal(11, calls);
+    }
+
+    [Theory]
     [InlineData(PatchType.Action, 1)]
     [InlineData(PatchType.Script, 1)]
     [InlineData(PatchType.Action, 2)]
@@ -599,23 +716,25 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(PatchType.Action, 1)]
-    [InlineData(PatchType.Json, 1)]
-    [InlineData(PatchType.Partial, 1)]
-    [InlineData(PatchType.Script, 1)]
-    [InlineData(PatchType.Action, 2)]
-    [InlineData(PatchType.Json, 2)]
-    [InlineData(PatchType.Partial, 2)]
-    [InlineData(PatchType.Script, 2)]
-    public async Task PatchAsync_WhenRejected_Retries(PatchType patchType, int count)
+    [InlineData(PatchType.Action, 1, 429)]
+    [InlineData(PatchType.Json, 1, 429)]
+    [InlineData(PatchType.Partial, 1, 429)]
+    [InlineData(PatchType.Script, 1, 429)]
+    [InlineData(PatchType.Action, 2, 429)]
+    [InlineData(PatchType.Json, 2, 429)]
+    [InlineData(PatchType.Partial, 2, 429)]
+    [InlineData(PatchType.Script, 2, 429)]
+    [InlineData(PatchType.Action, 1, 503)]
+    [InlineData(PatchType.Action, 2, 503)]
+    public async Task PatchAsync_WhenRejected_Retries(PatchType patchType, int count, int statusCode)
     {
         // Arrange
-        const string rejected = """{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":429}""";
+        string rejected = $$"""{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":{{statusCode}}}""";
         var employees = NewEmployees(count);
         await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
         if (patchType is PatchType.Action or PatchType.Json)
-            _invoker.Respond(HttpMethod.POST, "/_mget", 429, rejected);
-        _invoker.Respond(HttpMethod.POST, "/_bulk", 429, rejected);
+            _invoker.Respond(HttpMethod.POST, "/_mget", statusCode, rejected);
+        _invoker.Respond(HttpMethod.POST, "/_bulk", statusCode, rejected);
 
         // Act
         long modified = await _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"));
