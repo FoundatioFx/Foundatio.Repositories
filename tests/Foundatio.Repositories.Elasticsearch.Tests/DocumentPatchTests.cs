@@ -1425,12 +1425,14 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(PatchType.Action, false)]
-    [InlineData(PatchType.Json, false)]
-    [InlineData(PatchType.Partial, false)]
-    [InlineData(PatchType.Script, false)]
-    [InlineData(PatchType.Script, true)]
-    public async Task PatchAllAsync_WhenQueryNamesAnIndex_PatchesTheDocumentThere(PatchType patchType, bool useBeforeQuery)
+    [InlineData(PatchType.Action, true, false)]
+    [InlineData(PatchType.Json, true, false)]
+    [InlineData(PatchType.Partial, true, false)]
+    [InlineData(PatchType.Script, true, false)]
+    [InlineData(PatchType.Script, true, true)]
+    [InlineData(PatchType.Action, false, true)]
+    [InlineData(PatchType.Json, false, true)]
+    public async Task PatchAsyncAndPatchAllAsync_WhenQueryNamesAnIndex_PatchTheDocumentThere(PatchType patchType, bool byQuery, bool useBeforeQuery)
     {
         // Arrange: the alias of this day points to version 1, and version 2 has the same document
         var logEvent = await _logRepository.AddAsync(LogEventGenerator.Generate(date: DateTimeOffset.UtcNow), o => o.ImmediateConsistency());
@@ -1440,7 +1442,10 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
             _logRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Index(index));
 
         // Act
-        long modified = await _logRepository.PatchAllAsync(q => useBeforeQuery ? q : q.Index(index), Set(patchType, "message", "patched"));
+        var patch = Set(patchType, "message", "patched");
+        long modified = byQuery
+            ? await _logRepository.PatchAllAsync(q => useBeforeQuery ? q : q.Index(index), patch)
+            : await _logRepository.PatchAsync(new Ids(logEvent.Id), patch);
 
         // Assert
         Assert.Equal(1, modified);

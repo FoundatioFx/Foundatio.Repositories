@@ -428,10 +428,21 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// A reindex can replace the index that a search found a document in, so patch it through the alias that moves to the new one.
     /// When the query names indexes, that alias can point to another one with the same document, so patch the one that was found.
     /// </summary>
-    private PatchTarget CreateTarget(FindHit<T> hit, IRepositoryQuery query)
+    private async Task<bool> ShouldPatchThroughAliasAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        if (ElasticIndex is not VersionedIndex)
+            return false;
+
+        // The repository and its handlers can also name indexes, but only in the copy of the query that a search uses.
+        query = query.Clone<RepositoryQuery<T>>();
+        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        return ConfigureQuery(query.As<T>()).Unwrap().GetElasticIndexes().Count is 0;
+    }
+
+    private PatchTarget CreateTarget(FindHit<T> hit, bool useAlias)
     {
         string foundIndex = hit.GetIndex()!;
-        string index = ElasticIndex is VersionedIndex versionedIndex && query.GetElasticIndexes().Count is 0 ? versionedIndex.GetIndexAlias(foundIndex) : foundIndex;
+        string index = useAlias && ElasticIndex is VersionedIndex versionedIndex ? versionedIndex.GetIndexAlias(foundIndex) : foundIndex;
         return new PatchTarget(new Id(hit.Id!, hit.Routing), index) { IsAlias = index != foundIndex };
     }
 
@@ -441,12 +452,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var targets = new List<PatchTarget>(missingIds.Count);
         var query = NewQuery().Id(missingIds.Select(id => id.Value)).Include(_idField!.Value);
         var findOptions = options.Clone().Cache(false).ReadCache(false).SearchAfterPaging().PageLimit(1000);
+        bool useAlias = await ShouldPatchThroughAliasAsync(query, findOptions).AnyContext();
         var response = await FindAsync(query, findOptions).AnyContext();
         do
         {
             foreach (var hit in response.Hits)
             {
-                var target = CreateTarget(hit, query);
+                var target = CreateTarget(hit, useAlias);
                 bool isMissing = missingIds.Remove(target.Id);
                 bool isMissingWithoutRouting = missingIds.Remove(new Id(hit.Id!));
 
@@ -1112,13 +1124,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             handlerError ??= error;
         }
 
-        // The search adds the conditions of the repository to this query, which can also name indexes.
-        var pageQuery = query.Clone<RepositoryQuery<T>>().OnlyIds();
+        bool useAlias = await ShouldPatchThroughAliasAsync(query, options).AnyContext();
         try
         {
-            await BatchProcessAsync(pageQuery, async page =>
+            await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
             {
-                var targets = page.Hits.Select(h => CreateTarget(h, pageQuery)).ToList();
+                var targets = page.Hits.Select(h => CreateTarget(h, useAlias)).ToList();
 
                 // The patch can change a field that the query sorts by, and then a later page finds the same document again.
                 if (page.Hits.First().GetSorts() is { Length: > 1 })
