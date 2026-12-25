@@ -1286,7 +1286,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (affectedRecords > 0)
         {
             if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+            {
+                // Overrides can read conditions of the system filter, such as the tenant.
+                var invalidationQuery = query.Clone();
+                await OnBeforeQueryAsync(invalidationQuery, options, typeof(T)).AnyContext();
+                await InvalidateCacheByQueryAsync(invalidationQuery.As<T>()).AnyContext();
+            }
 
             // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
             // This fires the DocumentsChanged event so subscribers know documents were modified.
@@ -1302,7 +1307,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// <summary>Selects the same documents as a search. Update and delete by query don't go through one, so they need its filters, such as the system filter and the ones of BeforeQuery handlers.</summary>
     private async Task<(Indices Indices, Query Query)> PrepareByQueryAsync(IRepositoryQuery query, ICommandOptions options)
     {
-        query = query.Clone<RepositoryQuery<T>>();
+        query = query.Clone();
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
         query = ConfigureQuery(query.As<T>()).Unwrap();
 

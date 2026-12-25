@@ -201,7 +201,7 @@ public static class OptionsExtensions
 
     public static IRepositoryQuery Clone(this IRepositoryQuery source)
     {
-        return source.Clone<RepositoryQuery>();
+        return source.Unwrap() is RepositoryQuery query ? query.Copy() : source.Clone<RepositoryQuery>();
     }
 
     public static T MergeFrom<T>(this T target, IOptions source, bool overrideExisting = true) where T : IOptions

@@ -183,6 +183,10 @@ public class BeforeQueryEventArgs<T> : EventArgs
 }
 ```
 
+::: warning Add conditions, don't replace them
+Handlers run after the [system filter](/guide/querying#system-filter) is added. To narrow a query, use `FieldEquals` or another field condition, `ExcludedId`, `DateRange` or `ElasticFilter`. `FilterExpression` and `SearchExpression` replace the expression that the caller or the system filter set, and `Id` adds to their IDs. The query can then match more documents than before, also in `RemoveAllAsync`.
+:::
+
 #### AfterQueryEventArgs&lt;T&gt;
 
 Used for `AfterQuery` - provides access to the query result for post-processing:

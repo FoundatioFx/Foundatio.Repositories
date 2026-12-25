@@ -45,6 +45,16 @@ public class RepositoryQuery : OptionsBase, IRepositoryQuery, ISystemFilter, ISe
     {
         _documentType = documentType;
     }
+
+    /// <summary>
+    /// Copies the query with its own options. It keeps the class and the properties of a derived query.
+    /// </summary>
+    internal RepositoryQuery Copy()
+    {
+        var copy = (RepositoryQuery)MemberwiseClone();
+        copy.Values = new OptionsDictionary();
+        return copy.MergeFrom(this);
+    }
 }
 
 public class RepositoryQuery<T> : RepositoryQuery, ISetDocumentType, IRepositoryQuery<T> where T : class
