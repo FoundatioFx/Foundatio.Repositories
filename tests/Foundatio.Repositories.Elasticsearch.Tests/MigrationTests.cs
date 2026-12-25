@@ -264,7 +264,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         _migrationManager.AddMigration<Version1Migration>();
 
         // Act
-        var result = await new TestMigrationJob(_migrationManager, configuration, Log).RunAsync(TestCancellationToken);
+        var result = await new LoggingMigrationJob(_migrationManager, configuration, Log).RunAsync(TestCancellationToken);
 
         // Assert
         Assert.True(result.IsSuccess);
@@ -351,7 +351,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         }
     }
 
-    private sealed class TestMigrationJob(MigrationManager migrationManager, IElasticConfiguration configuration, ILoggerFactory loggerFactory)
+    private sealed class LoggingMigrationJob(MigrationManager migrationManager, IElasticConfiguration configuration, ILoggerFactory loggerFactory)
         : ElasticMigrationJobBase(migrationManager, configuration, loggerFactory);
 }
 
