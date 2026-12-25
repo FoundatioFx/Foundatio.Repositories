@@ -452,7 +452,7 @@ When adding, saving or removing multiple documents in a single call, some docume
 
 1. **Successful documents are fully processed** — events are fired, cache is populated, and change notifications are sent.
 2. **Failed documents are removed from the cache** if the stored document may differ from the cached one: after a conflict, or after a failure such as a timeout, which Elasticsearch may have applied anyway. See [Cache Behavior on Partial Failure](/guide/caching#cache-behavior-on-partial-failure).
-3. **A typed exception is thrown** after all successes are processed. Its message has the number of failed documents, the IDs of the first ten, how many failed in which way (for example `1 Conflict, 2 Failed`) and Elasticsearch's reason.
+3. **A typed exception is thrown** after all successes are processed. Its message has the number of failed documents, the IDs of the first ten, how many failed in which way (for example `1 Conflict, 2 Failed`) and Elasticsearch's reason. If an event handler throws as well, its exception is logged. It only reaches the caller when every document was written.
 
 Results are tracked per document, so if the same ID appears twice in one call, only the copy that was written is cached and notified.
 

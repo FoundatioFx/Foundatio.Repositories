@@ -274,7 +274,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     [InlineData(ChangeType.Added)]
     [InlineData(ChangeType.Saved)]
     [InlineData(ChangeType.Removed)]
-    public async Task WriteAsync_WhenHandlerThrows_InvalidatesConflictedDocument(ChangeType changeType)
+    public async Task WriteAsync_WhenHandlerThrowsAfterConflict_ReportsTheConflict(ChangeType changeType)
     {
         // Arrange
         var other = NewEmployee("other");
@@ -282,10 +282,10 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
             await _repository.AddAsync(other);
         var conflicted = await _repository.AddAsync(NewEmployee("cached"), o => o.Cache());
         await ChangeInElasticsearchAsync(conflicted, "newer");
-        _repository.DocumentsChanged.AddSyncHandler((_, _) => throw new InvalidOperationException());
+        _repository.DocumentsChanged.AddSyncHandler((_, _) => throw new InvalidOperationException("Handler failed"));
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => changeType switch
+        var exception = await Assert.ThrowsAnyAsync<DocumentException>(() => changeType switch
         {
             ChangeType.Added => _repository.AddAsync([other, conflicted]),
             ChangeType.Saved => _repository.SaveAsync([other, conflicted]),
@@ -293,6 +293,8 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         });
 
         // Assert
+        Assert.IsType(changeType is ChangeType.Added ? typeof(DuplicateDocumentException) : typeof(VersionConflictDocumentException), exception);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains("Handler failed"));
         Assert.Equal("newer", (await _repository.GetByIdAsync(conflicted.Id, o => o.Cache()))?.Name);
     }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Linq.Expressions;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -108,15 +109,19 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await InvalidateFailedWritesAsync(docs, results).AnyContext();
 
+        ExceptionDispatchInfo? handlerError = null;
         var successDocs = GetSuccessfulDocuments(docs, results);
         if (successDocs.Count > 0)
         {
-            await OnDocumentsAddedAsync(successDocs, options).AnyContext();
-            if (IsCacheEnabled && options.ShouldUseCache())
-                await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            handlerError = await RunHandlersAsync(async () =>
+            {
+                await OnDocumentsAddedAsync(successDocs, options).AnyContext();
+                if (IsCacheEnabled && options.ShouldUseCache())
+                    await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            }).AnyContext();
         }
 
-        ThrowForFailedWrites(docs, results, "adding", isCreateOperation: true);
+        ThrowForFailedWrites(docs, results, "adding", handlerError, isCreateOperation: true);
     }
 
     protected virtual Task ValidateAndThrowAsync(T document) { return Task.CompletedTask; }
@@ -166,6 +171,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await InvalidateFailedWritesAsync(docs, results, originalDocuments).AnyContext();
 
+        ExceptionDispatchInfo? handlerError = null;
         var successDocs = GetSuccessfulDocuments(docs, results);
         if (successDocs.Count > 0)
         {
@@ -176,12 +182,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 successOriginals = originalDocuments.Where(o => successIds.Contains(o.Id)).ToList();
             }
 
-            await OnDocumentsSavedAsync(successDocs, successOriginals, options).AnyContext();
-            if (IsCacheEnabled && options.ShouldUseCache())
-                await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            handlerError = await RunHandlersAsync(async () =>
+            {
+                await OnDocumentsSavedAsync(successDocs, successOriginals, options).AnyContext();
+                if (IsCacheEnabled && options.ShouldUseCache())
+                    await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            }).AnyContext();
         }
 
-        ThrowForFailedWrites(docs, results, "saving");
+        ThrowForFailedWrites(docs, results, "saving", handlerError);
     }
 
     public Task<bool> PatchAsync(Id id, IPatchOperation operation, CommandOptionsDescriptor<T>? options)
@@ -748,11 +757,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await InvalidateFailedWritesAsync(docs, results).AnyContext();
 
+        ExceptionDispatchInfo? handlerError = null;
         var removedDocs = GetSuccessfulDocuments(docs, results);
         if (removedDocs.Count > 0)
-            await OnDocumentsRemovedAsync(removedDocs, options).AnyContext();
+            handlerError = await RunHandlersAsync(() => OnDocumentsRemovedAsync(removedDocs, options)).AnyContext();
 
-        ThrowForFailedWrites(docs, results, "removing");
+        ThrowForFailedWrites(docs, results, "removing", handlerError);
     }
 
     private async Task<WriteResult[]> DeleteDocumentsAsync(IReadOnlyList<T> documents, ICommandOptions options)
@@ -2066,10 +2076,29 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
     }
 
-    private void ThrowForFailedWrites(IReadOnlyList<T> documents, WriteResult[] results, string action, bool isCreateOperation = false)
+    /// <summary>Runs what follows a write. Logs and returns its error, so that the caller can finish and report failed writes first.</summary>
+    private async Task<ExceptionDispatchInfo?> RunHandlersAsync(Func<Task> handlers)
+    {
+        try
+        {
+            await handlers().AnyContext();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error in the event handlers or the cache after writing {EntityType} documents: {Message}", EntityTypeName, ex.Message);
+            return ExceptionDispatchInfo.Capture(ex);
+        }
+    }
+
+    /// <summary>Throws the error of the failed writes, or the one of the handlers when all writes succeeded.</summary>
+    private void ThrowForFailedWrites(IReadOnlyList<T> documents, WriteResult[] results, string action, ExceptionDispatchInfo? handlerError = null, bool isCreateOperation = false)
     {
         if (Array.TrueForAll(results, r => r.Status is WriteStatus.Succeeded))
+        {
+            handlerError?.Throw();
             return;
+        }
 
         var failures = results.Where(r => r.Status is not WriteStatus.Succeeded).ToList();
         string counts = String.Join(", ", failures.CountBy(r => r.Status).Select(c => $"{c.Value} {c.Key}"));
