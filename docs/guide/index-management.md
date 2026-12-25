@@ -782,7 +782,7 @@ POST _aliases
 
 - **Changes since the upgrade are only in `employees-v2`.** Copy the ones you need before you delete it.
 - **Move every alias of the index, with its [settings](#alias-settings-during-an-upgrade).** Repeat both requests for each partition of a time-series index.
-- **Delete `employees-v2` before you upgrade again.** Otherwise it keeps the documents that you deleted in the meantime.
+- **Delete `employees-v2` before you upgrade again.** Otherwise it keeps the documents that you deleted in the meantime. Use the Elasticsearch API, because `DeleteAsync()` of the index class also deletes `employees-v1`.
 
 ### Reindex Progress Monitoring
 
@@ -828,7 +828,7 @@ A reindex that can't confirm that every document was copied throws a `ReindexInc
 
 What to do depends on whether the aliases have moved:
 
-- **The aliases still point to the old index** (the usual case). Nothing changed for your application. Fix the cause and run the reindex again. It writes to the same new index, so delete that index first if documents were deleted from the old one since, or if you changed a script to skip or delete documents. Otherwise they stay in the new index. `ReindexAsync` creates the new index again with its mappings. A queued work item doesn't and fails, so call `ConfigureAsync()` on the index first.
+- **The aliases still point to the old index** (the usual case). Nothing changed for your application. Fix the cause and run the reindex again. It writes to the same new index, so delete that index first if documents were deleted from the old one since, or if you changed a script to skip or delete documents. Otherwise they stay in the new index. Delete it with the Elasticsearch API (`DELETE employees-v2`). **Don't use `DeleteAsync()` of the index class**, which also deletes the old index that your application still uses. `ReindexAsync` creates the new index again with its mappings. A queued work item doesn't and fails, so call `ConfigureAsync()` on the index first.
 - **The message says that the aliases may have moved.** Elasticsearch didn't confirm the alias update. The old index still refuses writes, because they would be missing from the new one. Check which index the aliases point to. If it is the new one, everything was copied before they moved, and you can compare the two indexes and delete the old one. If it is the old one, your application can't write until you run the reindex again, which allows writes first. To allow them without a reindex, set `index.blocks.write` to `false` in the settings of the old index.
 
 A reindex reads the state of the cluster to confirm the result. If your API key or role is restricted, it needs the `monitor` cluster privilege to list tasks and `manage` to cancel one that is still running. `manage` on the index, which moving an alias needs anyway, covers the rest, including the write block.
