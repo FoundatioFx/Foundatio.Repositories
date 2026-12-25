@@ -86,7 +86,11 @@ public class CleanupSnapshotJob : IJob
         if (result.IsValidResponse)
             _logger.LogInformation("Retrieved list of {SnapshotCount} snapshots from {Repo} in {Duration:g}", snapshots.Count, repo, sw.Elapsed);
         else
+        {
+            // The client reports a request canceled by a shutdown as a failed response.
+            cancellationToken.ThrowIfCancellationRequested();
             _logger.LogErrorRequest(result, "Failed to retrieve list of snapshots from {Repo} in {Duration:g}", repo, sw.Elapsed);
+        }
 
         if (snapshots.Count == 0)
             return;

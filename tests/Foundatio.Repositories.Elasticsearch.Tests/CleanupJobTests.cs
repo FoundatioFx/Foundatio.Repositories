@@ -60,6 +60,48 @@ public sealed class CleanupJobTests : TestWithLoggingBase
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_WhenShutdownCancelsListing_ReturnsCancelledWithoutLoggingError(bool cleanupSnapshots)
+    {
+        // Arrange
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var handler = new CleanupHandler(_ => Task.CompletedTask, async token =>
+        {
+            shutdown.Cancel();
+            await Task.Delay(Timeout.Infinite, token);
+        });
+        var job = CreateJob(cleanupSnapshots, handler, throwExceptions: false);
+
+        // Act
+        var result = await job.TryRunAsync(shutdown.Token);
+
+        // Assert
+        Assert.True(result.IsCancelled);
+        Assert.Equal(0, handler.DeleteCount);
+        Assert.DoesNotContain(Log.LogEntries, e => e.LogLevel is LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenShutdownCancelsWaitingForLock_ReturnsCancelled()
+    {
+        // Arrange
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var lockProvider = new CacheLockProvider(new InMemoryCacheClient(), new InMemoryMessageBus(), Log);
+        await using var otherProcess = await lockProvider.AcquireAsync("es-delete-index", cancellationToken: TestCancellationToken);
+        var handler = new CleanupHandler(_ => Task.CompletedTask);
+        var job = new CleanupIndexesJob(CreateClient(handler, throwExceptions: false), lockProvider, TimeProvider.System, Log);
+        shutdown.CancelAfter(TimeSpan.FromMilliseconds(250));
+
+        // Act
+        var result = await job.TryRunAsync(shutdown.Token);
+
+        // Assert
+        Assert.True(result.IsCancelled);
+        Assert.Equal(0, handler.DeleteCount);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -120,7 +162,7 @@ public sealed class CleanupJobTests : TestWithLoggingBase
 
     private static bool IsDeleteFailure(LogEntry entry) => entry.Message.StartsWith("Failed to delete", StringComparison.Ordinal);
 
-    private sealed class CleanupHandler(Func<CancellationToken, Task> onDelete) : HttpMessageHandler
+    private sealed class CleanupHandler(Func<CancellationToken, Task> onDelete, Func<CancellationToken, Task>? onList = null) : HttpMessageHandler
     {
         public int DeleteCount { get; private set; }
 
@@ -130,6 +172,10 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             {
                 DeleteCount++;
                 await onDelete(cancellationToken);
+            }
+            else if (onList is not null)
+            {
+                await onList(cancellationToken);
             }
 
             string content = request.RequestUri!.AbsolutePath.StartsWith("/_snapshot", StringComparison.Ordinal) ? Snapshots : Indexes;
