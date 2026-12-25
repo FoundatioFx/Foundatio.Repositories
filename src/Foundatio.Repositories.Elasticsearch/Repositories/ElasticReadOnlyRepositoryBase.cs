@@ -346,6 +346,18 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public AsyncEvent<BeforeQueryEventArgs<T>> BeforeQuery { get; } = new AsyncEvent<BeforeQueryEventArgs<T>>();
 
+    /// <summary>
+    /// Adds the system filter to a copy of the query, so the caller can change its query and use it again.
+    /// </summary>
+    private protected async Task<IRepositoryQuery> PrepareQueryAsync(IRepositoryQuery query, ICommandOptions options, Type resultType)
+    {
+        if (query.GetSystemFilter() is not null)
+            query = query.Clone<RepositoryQuery<T>>();
+
+        await OnBeforeQueryAsync(query, options, resultType).AnyContext();
+        return query;
+    }
+
     protected async Task OnBeforeQueryAsync(IRepositoryQuery query, ICommandOptions options, Type resultType)
     {
         if (SupportsSoftDeletes && IsCacheEnabled && options.GetSoftDeleteMode() == SoftDeleteQueryMode.ActiveOnly)
@@ -357,7 +369,16 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         var systemFilter = query.GetSystemFilter();
         if (systemFilter != null)
-            query.MergeFrom(systemFilter.GetQuery());
+        {
+            var systemQuery = systemFilter.GetQuery();
+
+            // Merging replaces options that both queries set, so keep the caller's conditions to apply them as well.
+            // The query of a next page already has them.
+            if (query.GetCallerQuery() is null && systemQuery.Values.Any(o => query.Values.Contains(o.Key) && !ReferenceEquals(query.Values.Get<object>(o.Key), o.Value)))
+                query.BuildOption(QueryExpressionsExtensions.CallerQueryKey, query.Clone());
+
+            query.MergeFrom(systemQuery);
+        }
 
         if (BeforeQuery == null || !BeforeQuery.HasHandlers)
             return;
@@ -410,7 +431,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         // don't use caching with paged modes.
         bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal;
 
-        await OnBeforeQueryAsync(query, options, typeof(TResult)).AnyContext();
+        var callerQuery = query;
+        query = await PrepareQueryAsync(query, options, typeof(TResult)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 
@@ -422,7 +444,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             result = await GetCachedQueryResultAsync<FindResults<TResult>>(options!, cacheSuffix: cacheSuffix).AnyContext();
             if (result != null)
             {
-                ((IFindResults<TResult>)result).GetNextPageFunc = async previousResults => await GetNextPageFunc(previousResults, query, options!).AnyContext();
+                ((IFindResults<TResult>)result).GetNextPageFunc = async previousResults => await GetNextPageFunc(previousResults, callerQuery, options!).AnyContext();
                 return result;
             }
         }
@@ -513,7 +535,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (allowCaching && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
             await SetCachedQueryResultAsync(options, result, cacheSuffix: cacheSuffix).AnyContext();
 
-        ((IFindResults<TResult>)result).GetNextPageFunc = previousResults => GetNextPageFunc(previousResults, query, options);
+        ((IFindResults<TResult>)result).GetNextPageFunc = previousResults => GetNextPageFunc(previousResults, callerQuery, options);
 
         return result;
     }
@@ -573,7 +595,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (result != null)
             return result.FirstOrDefault() ?? FindHit<T>.Empty;
 
-        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        query = await PrepareQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 
@@ -615,7 +637,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 return result;
         }
 
-        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        query = await PrepareQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 
@@ -678,7 +700,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             throw new NotSupportedException("ExistsAsync requires the model type to implement IIdentity.");
 
         options = ConfigureOptions(options?.As<T>());
-        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        query = await PrepareQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 

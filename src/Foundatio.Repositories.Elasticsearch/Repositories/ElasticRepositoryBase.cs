@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
+using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Transport.Extensions;
 using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -1069,9 +1070,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             if (!IsCacheEnabled && operation is ScriptPatch scriptOperation)
             {
-                var request = new UpdateByQueryRequest(Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query))))
+                var (indices, esQuery) = await BuildByQueryAsync(query, options).AnyContext();
+                var request = new UpdateByQueryRequest(indices)
                 {
-                    Query = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext(),
+                    Query = esQuery,
                     Conflicts = Conflicts.Proceed,
                     Script = new Script { Source = scriptOperation.Script, Params = scriptOperation.Params },
                     Pipeline = DefaultPipeline,
@@ -1284,7 +1286,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (affectedRecords > 0)
         {
             if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+            {
+                // Overrides can read conditions of the system filter, such as the tenant.
+                var preparedQuery = await PrepareQueryAsync(query, options, typeof(T)).AnyContext();
+                await InvalidateCacheByQueryAsync(preparedQuery.As<T>()).AnyContext();
+            }
 
             // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
             // This fires the DocumentsChanged event so subscribers know documents were modified.
@@ -1295,6 +1301,19 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
 
         return affectedRecords;
+    }
+
+    /// <summary>
+    /// Selects the same documents as a search. Update and delete by query don't go through one, so they need the system filter,
+    /// the <see cref="ElasticReadOnlyRepositoryBase{T}.BeforeQuery"/> handlers and <see cref="ElasticReadOnlyRepositoryBase{T}.ConfigureQuery"/> too.
+    /// </summary>
+    private async Task<(Indices Indices, Query Query)> BuildByQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        query = await PrepareQueryAsync(query, options, typeof(T)).AnyContext();
+        query = ConfigureQuery(query.As<T>()).Unwrap();
+
+        var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
+        return (indices, await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext());
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -1331,8 +1350,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // whose version changed before the delete executes (counted as a version conflict via Conflicts.Proceed).
         // Unlike single-document updates, delete-by-query does not support retry_on_conflict, so we re-run the
         // query at the application level until no conflicts remain or the retry budget is exhausted.
-        var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
-        var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
+        var (indices, esQuery) = await BuildByQueryAsync(query, options).AnyContext();
         int maxAttempts = options.GetRetryCount() + 1;
         int attempt = 0;
         long totalDeleted = 0;
