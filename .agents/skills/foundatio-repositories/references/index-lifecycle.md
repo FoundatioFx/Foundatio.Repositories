@@ -391,6 +391,7 @@ A reindex reporting no progress for too long is treated as stalled and abandoned
 - Lock key: `reindex:{alias}` (e.g., `reindex:employees`)
 - Lock TTL: 20 minutes, auto-renewed during progress callbacks
 - Only one reindex per logical index can run at a time
+- The lock is kept in the `ICacheClient` of the configuration, so it only covers one process unless a distributed cache is configured
 - Sequential version transitions (v1→v2, then v2→v3) cannot overlap
 
 ### Crash Recovery
