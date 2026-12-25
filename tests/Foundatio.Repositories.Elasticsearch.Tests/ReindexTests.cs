@@ -726,6 +726,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         // The deleted document is still in the new index, so the old index is kept to show what was deleted.
         Assert.True(countResponse.IsValidResponse, countResponse.GetErrorMessage());
         Assert.Equal(0, countResponse.Count);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains("documents that were deleted from it may still be in the new index"));
 
         countResponse = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
         _logger.LogRequest(countResponse);
