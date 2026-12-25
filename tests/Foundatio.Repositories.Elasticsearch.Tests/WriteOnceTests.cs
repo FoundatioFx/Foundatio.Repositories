@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
+using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
@@ -26,7 +27,6 @@ public sealed class WriteOnceTests
     private const string Saved = """{"_index":"identity","_id":"1","_version":1,"result":"created","_seq_no":0,"_primary_term":1,"_shards":{"total":1,"successful":1,"failed":0}}""";
     private const string Stored = """{"_index":"identity","_id":"1","_seq_no":0,"_primary_term":1,"found":true,"_source":{"id":"1"}}""";
     private const string Found = """{"took":1,"timed_out":false,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"identity","_id":"1","_source":{"id":"1"}}]}}""";
-    private static readonly HttpRequestException _connectionRefused = new(HttpRequestError.ConnectionError, "Connection refused");
     private static readonly HttpRequestException _responseLost = new(HttpRequestError.ResponseEnded, "The response ended prematurely.");
 
     [Theory]
@@ -99,10 +99,26 @@ public sealed class WriteOnceTests
         using var repository = new FakeNodesRepository(configuration);
 
         repository.Client.Create(new CreateRequest<Identity>(new Identity { Id = "1" }, "identity", "1"));
-        repository.Client.Update(new UpdateRequest<Identity, Identity>("identity", "1") { RequestConfiguration = new RequestConfiguration { OpaqueId = "mine" } });
+        repository.Client.Update(new UpdateRequest<Identity, Identity>("identity", "1") { RequestConfiguration = new RequestConfiguration { OpaqueId = "mine", ForceNode = new Uri("http://node-1:9200") } });
 
-        Assert.Equal(2, nodes.Writes.Count);
-        Assert.Equal("mine", nodes.LastWrite?.OpaqueId);
+        // Without ForceNode the second write would skip the node that just failed.
+        Assert.Equal(["node-1", "node-1"], nodes.Writes);
+        Assert.Equal("mine", nodes.Configurations[^1].OpaqueId);
+    }
+
+    [Fact]
+    public async Task Client_WithBoundRequestConfiguration_SendsItUnchanged()
+    {
+        // Binding it again would send its opaque ID twice.
+        using var nodes = new FakeNodes(_ => new Answer(200, Saved));
+        using var configuration = new FakeNodesConfiguration(nodes);
+        using var repository = new FakeNodesRepository(configuration);
+        var bound = BoundConfiguration.Create(repository.Client.Transport, new RequestConfiguration { OpaqueId = "mine" });
+
+        await WriteAsync(repository, "Add");
+        repository.Client.Update(new UpdateRequest<Identity, Identity>("identity", "1") { RequestConfiguration = bound });
+
+        Assert.Same(bound, nodes.Configurations[^1]);
     }
 
     [Fact]
@@ -132,11 +148,14 @@ public sealed class WriteOnceTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AddAsync_WhenNodeIsDown_ReachesHealthyNode(bool ping)
+    [InlineData(HttpRequestError.ConnectionError, true)]
+    [InlineData(HttpRequestError.ConnectionError, false)]
+    [InlineData(HttpRequestError.NameResolutionError, false)]
+    [InlineData(HttpRequestError.ProxyTunnelError, false)]
+    [InlineData(HttpRequestError.SecureConnectionError, false)]
+    public async Task AddAsync_WhenNodeIsDown_ReachesHealthyNode(HttpRequestError error, bool ping)
     {
-        using var nodes = new FakeNodes(_ => new Answer(200, Saved)) { DownNode = "node-1" };
+        using var nodes = new FakeNodes(_ => new Answer(200, Saved)) { DownNode = "node-1", DownError = error };
         using var configuration = new FakeNodesConfiguration(nodes, configure: s => s.DisablePing(!ping));
         using var repository = new FakeNodesRepository(configuration);
 
@@ -236,24 +255,29 @@ public sealed class WriteOnceTests
     }
 
     [Fact]
+    public async Task AddAsync_WithMasterOnlyNode_SkipsIt()
+    {
+        using var nodes = new FakeNodes(_ => new Answer(200, Saved));
+        using var pool = new StaticNodePool([new Node(new Uri("http://node-1:9200"), ElasticsearchNodeFeatures.MasterEligibleOnly), new Node(new Uri("http://node-2:9200"))], randomize: false);
+        using var configuration = new FakeNodesConfiguration(nodes, pool);
+        using var repository = new FakeNodesRepository(configuration);
+
+        await WriteAsync(repository, "Add");
+        await WriteAsync(repository, "Add");
+
+        Assert.Equal(["node-2", "node-2"], nodes.Writes);
+    }
+
+    [Fact]
     public async Task AddAsync_WithCustomTransport_SendsWriteOnceThroughIt()
     {
         using var nodes = new FakeNodes(_ => new Answer(502, "{}"));
-        var transport = DispatchProxy.Create<ITransport<IElasticsearchClientSettings>, CountingTransport>();
-        var counter = (CountingTransport)transport;
-        using var configuration = new FakeNodesConfiguration(nodes)
-        {
-            CreateClient = settings =>
-            {
-                counter.Inner = new DistributedTransport<IElasticsearchClientSettings>(settings);
-                return new ElasticsearchClient(transport);
-            }
-        };
+        using var configuration = new FakeNodesConfiguration(nodes) { CreateClient = CountingTransport.CreateClient };
         using var repository = new FakeNodesRepository(configuration);
 
         await Assert.ThrowsAsync<DocumentException>(() => WriteAsync(repository, "Add"));
 
-        Assert.Equal(1, counter.Requests);
+        Assert.Equal(1, ((CountingTransport)configuration.Client.Transport).Requests);
         Assert.Single(nodes.Writes);
     }
 
@@ -273,22 +297,42 @@ public sealed class WriteOnceTests
     }
 
     [Fact]
+    public async Task Client_WithSeveralWrites_KeepsTheSettingsThatConnectionsBelongTo()
+    {
+        // Elastic.Transport 2.x keeps separate connections for every settings object, so a new one per write would connect each time.
+        using var nodes = new FakeNodes(_ => new Answer(200, Saved));
+        using var configuration = new FakeNodesConfiguration(nodes);
+        using var repository = new FakeNodesRepository(configuration);
+
+        await WriteAsync(repository, "Add");
+        repository.Client.Create(new CreateRequest<Identity>(new Identity { Id = "1" }, "identity", "1"));
+
+        // Both nodes got a ping first.
+        Assert.Equal(["node-1", "node-2"], nodes.Writes);
+        Assert.Equal(4, nodes.Configurations.Count);
+        Assert.All(nodes.Configurations, c => Assert.Same(configuration.Client.ElasticsearchClientSettings, c.ConnectionSettings));
+    }
+
+    [Fact]
     public async Task AddAsync_KeepsTheClientSettings()
     {
         using var nodes = new FakeNodes(_ => new Answer(200, Saved));
         using var configuration = new FakeNodesConfiguration(nodes, configure: s => s
             .Authentication(new BasicAuthentication("user", "password"))
             .RequestTimeout(TimeSpan.FromSeconds(37))
-            .ResponseBuilder(DispatchProxy.Create<IResponseBuilder, Broken>()));
+            .ResponseBuilder(DispatchProxy.Create<IResponseBuilder, Broken>()))
+        { CreateClient = CountingTransport.CreateClient };
         using var repository = new FakeNodesRepository(configuration);
 
         await WriteAsync(repository, "Add");
 
-        // Compares every setting, so that one added by a newer client isn't lost unnoticed.
+        // Compares every setting, so that one added by a newer client isn't lost unnoticed. Only the invoker, which gets the
+        // client's own settings, reads the meta header.
         ITransportConfiguration expected = configuration.Client.ElasticsearchClientSettings;
-        string[] replaced = [nameof(expected.RequestInvoker), nameof(expected.NodePredicate), nameof(expected.UrlFormatter)];
-        foreach (var property in typeof(ITransportConfiguration).GetProperties().Concat(typeof(IRequestConfiguration).GetProperties()).Where(p => !replaced.Contains(p.Name)))
-            Assert.True(Equals(property.GetValue(expected), property.GetValue(nodes.LastWrite?.ConnectionSettings)), property.Name);
+        var actual = ((CountingTransport)configuration.Client.Transport).LastConfiguration?.ConnectionSettings;
+        string[] ignored = [nameof(expected.RequestInvoker), nameof(expected.NodePredicate), nameof(expected.UrlFormatter), nameof(expected.MetaHeaderProvider)];
+        foreach (var property in typeof(ITransportConfiguration).GetProperties().Concat(typeof(IRequestConfiguration).GetProperties()).Where(p => !ignored.Contains(p.Name)))
+            Assert.True(Equals(property.GetValue(expected), property.GetValue(actual)), property.Name);
     }
 
     private static Task WriteAsync(FakeNodesRepository repository, string operation)
@@ -358,15 +402,27 @@ public sealed class WriteOnceTests
 
     private class CountingTransport : DispatchProxy
     {
-        public ITransport<IElasticsearchClientSettings>? Inner { get; set; }
+        private ITransport<IElasticsearchClientSettings>? _inner;
+
         public int Requests { get; private set; }
+        public BoundConfiguration? LastConfiguration { get; private set; }
+
+        public static ElasticsearchClient CreateClient(IElasticsearchClientSettings settings)
+        {
+            var transport = DispatchProxy.Create<ITransport<IElasticsearchClientSettings>, CountingTransport>();
+            ((CountingTransport)transport)._inner = new DistributedTransport<IElasticsearchClientSettings>(settings);
+            return new ElasticsearchClient(transport);
+        }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
             if (targetMethod!.Name is nameof(ITransport.RequestAsync))
+            {
                 Requests++;
+                LastConfiguration = args?.OfType<BoundConfiguration>().SingleOrDefault();
+            }
 
-            return targetMethod.Invoke(Inner, args);
+            return targetMethod.Invoke(_inner, args);
         }
     }
 
@@ -392,8 +448,10 @@ public sealed class WriteOnceTests
         private static readonly Dictionary<string, IEnumerable<string>> _headers = new() { ["x-elastic-product"] = ["Elasticsearch"] };
         private readonly InMemoryRequestInvoker _invoker = new();
 
-        /// <summary>The host that refuses connections, if any.</summary>
+        /// <summary>The host that can't be connected to, if any.</summary>
         public string? DownNode { get; init; }
+
+        public HttpRequestError DownError { get; init; } = HttpRequestError.ConnectionError;
 
         /// <summary>The host of every write, in order.</summary>
         public List<string> Writes { get; } = [];
@@ -403,7 +461,8 @@ public sealed class WriteOnceTests
 
         public int Sniffs { get; private set; }
 
-        public BoundConfiguration? LastWrite { get; private set; }
+        /// <summary>The configuration of every request, pings and sniffs included.</summary>
+        public List<BoundConfiguration> Configurations { get; } = [];
 
         public ResponseFactory ResponseFactory => _invoker.ResponseFactory;
 
@@ -421,6 +480,8 @@ public sealed class WriteOnceTests
 
         private Answer Respond(Endpoint endpoint, BoundConfiguration boundConfiguration)
         {
+            Configurations.Add(boundConfiguration);
+
             if (endpoint.PathAndQuery.StartsWith("_nodes", StringComparison.Ordinal))
             {
                 Sniffs++;
@@ -436,15 +497,13 @@ public sealed class WriteOnceTests
                 return new Answer(200, $$"""{"docs":[{{Stored}}]}""");
 
             bool isDown = endpoint.Uri.Host == DownNode;
+            var connectionFailed = new Answer(Error: new HttpRequestException(DownError, "Could not connect"));
             if (endpoint.Method is HttpMethod.HEAD)
-                return isDown ? new Answer(Error: _connectionRefused) : new Answer(200);
+                return isDown ? connectionFailed : new Answer(200);
 
             bool isRead = endpoint.Method is HttpMethod.GET || endpoint.PathAndQuery.Contains("_search", StringComparison.Ordinal);
             (isRead ? Reads : Writes).Add(endpoint.Uri.Host);
-            if (!isRead)
-                LastWrite = boundConfiguration;
-
-            return isDown ? new Answer(Error: _connectionRefused) : answer(endpoint);
+            return isDown ? connectionFailed : answer(endpoint);
         }
 
         public void Dispose() => ((IDisposable)_invoker).Dispose();

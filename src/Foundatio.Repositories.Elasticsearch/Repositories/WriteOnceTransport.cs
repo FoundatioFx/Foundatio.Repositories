@@ -60,7 +60,11 @@ internal sealed partial class WriteOnceTransport(ITransport<IElasticsearchClient
     {
         // A repeated delete finds nothing to delete, and the repository accepts that.
         bool isWrite = path.Method is not (HttpMethod.GET or HttpMethod.HEAD or HttpMethod.DELETE) && DocumentWriteRegex().IsMatch(path.PathAndQuery);
-        return isWrite ? new BoundConfiguration(new WriteConfiguration(Configuration), localConfiguration) : localConfiguration;
+        if (!isWrite)
+            return localConfiguration;
+
+        var original = localConfiguration as BoundConfiguration ?? new BoundConfiguration(Configuration, localConfiguration);
+        return new BoundConfiguration(new WriteConfiguration(original), localConfiguration);
     }
 
     [GeneratedRegex("^/?([^/?]+/)?_(bulk|create|delete_by_query|doc|update|update_by_query)([/?]|$)")]
@@ -71,21 +75,25 @@ internal sealed partial class WriteOnceTransport(ITransport<IElasticsearchClient
     {
         private readonly WriteOnceInvoker _invoker;
 
-        public WriteConfiguration(ITransportConfiguration settings) : base(settings)
+        public WriteConfiguration(BoundConfiguration original) : base(original.ConnectionSettings)
         {
-            _invoker = new WriteOnceInvoker(settings.RequestInvoker);
+            var settings = original.ConnectionSettings;
+            _invoker = new WriteOnceInvoker(settings.RequestInvoker, original);
             var isEligible = settings.NodePredicate ?? settings.ProductRegistration.NodePredicate;
             NodePredicate = node => !_invoker.MayHaveBeenApplied && isEligible(node);
 
-            // The base constructor doesn't copy these two.
-            MetaHeaderProvider = settings.MetaHeaderProvider;
+            // The base constructor doesn't copy them.
             ResponseBuilders = settings.ResponseBuilders;
         }
 
         IRequestInvoker ITransportConfiguration.RequestInvoker => _invoker;
     }
 
-    private sealed class WriteOnceInvoker(IRequestInvoker invoker) : IRequestInvoker
+    /// <summary>
+    /// Sends every request with the <paramref name="original"/> configuration. Elastic.Transport 2.x keeps separate connections
+    /// for every settings object, so with a <see cref="WriteConfiguration"/> each write would open its own.
+    /// </summary>
+    private sealed class WriteOnceInvoker(IRequestInvoker invoker, BoundConfiguration original) : IRequestInvoker
     {
         public bool MayHaveBeenApplied { get; private set; }
 
@@ -95,10 +103,10 @@ internal sealed partial class WriteOnceTransport(ITransport<IElasticsearchClient
             where TResponse : TransportResponse, new()
         {
             if (IsPingOrSniff(endpoint))
-                return invoker.Request<TResponse>(endpoint, boundConfiguration, postData);
+                return invoker.Request<TResponse>(endpoint, original, postData);
 
             BeforeWrite();
-            var response = invoker.Request<TResponse>(endpoint, boundConfiguration, postData);
+            var response = invoker.Request<TResponse>(endpoint, original, postData);
             AfterWrite(response);
             return response;
         }
@@ -107,10 +115,10 @@ internal sealed partial class WriteOnceTransport(ITransport<IElasticsearchClient
             where TResponse : TransportResponse, new()
         {
             if (IsPingOrSniff(endpoint))
-                return await invoker.RequestAsync<TResponse>(endpoint, boundConfiguration, postData, cancellationToken).AnyContext();
+                return await invoker.RequestAsync<TResponse>(endpoint, original, postData, cancellationToken).AnyContext();
 
             BeforeWrite();
-            var response = await invoker.RequestAsync<TResponse>(endpoint, boundConfiguration, postData, cancellationToken).AnyContext();
+            var response = await invoker.RequestAsync<TResponse>(endpoint, original, postData, cancellationToken).AnyContext();
             AfterWrite(response);
             return response;
         }
