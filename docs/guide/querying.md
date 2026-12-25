@@ -405,7 +405,8 @@ continue toward the first document, and `HasMore` tells you whether earlier docu
 one direction clears the other. Pages read with a cursor are never cached.
 
 If any shard fails or the query reaches its `Timeout()`, the search throws a `DocumentException` instead of returning
-a partial page, because the next page would start after the missing documents. The same applies to snapshot paging.
+a partial page, because the next page would start after the missing documents. Snapshot paging also throws if a shard fails,
+but Elasticsearch ignores the timeout of a snapshot.
 
 > [!WARNING]
 > **Avoid unstable sort keys (`_doc`, `_score`) with search after paging.** These keys are only

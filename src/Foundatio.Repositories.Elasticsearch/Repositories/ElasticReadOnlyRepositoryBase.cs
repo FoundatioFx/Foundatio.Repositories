@@ -866,7 +866,13 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         // Elasticsearch appends an ascending _shard_doc tiebreaker, which has to be reversed along with the other sorts.
         if (options.HasSearchBefore() && request.Sort?.Any(s => s.Field?.Field.Name is "_shard_doc") is not true)
+        {
+            // A cursor from a Live page has no _shard_doc value. Zero is the lowest one, so it excludes every document tied with the cursor.
+            if (request.SearchAfter?.Count == request.Sort?.Count)
+                search.SearchAfter([.. request.SearchAfter ?? [], 0]);
+
             search.Sort([.. request.Sort ?? [], new FieldSort { Field = "_shard_doc", Order = SortOrder.Desc }]);
+        }
 
         // A point-in-time pins the target index set at the moment it was opened, so the request must not also set
         // Indices(...) or IgnoreUnavailable() - doing so conflicts with the pinned context.

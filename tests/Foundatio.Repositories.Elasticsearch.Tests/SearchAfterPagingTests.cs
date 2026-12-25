@@ -195,20 +195,17 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task FindAsync_WhenQueryTimesOutWhilePaging_ThrowsDocumentException(bool snapshotPaging)
+    [InlineData(SearchAfterPagingMode.Live)]
+    [InlineData(SearchAfterPagingMode.PointInTime)]
+    public async Task FindAsync_WhenQueryTimesOutWhilePaging_ThrowsDocumentException(SearchAfterPagingMode mode)
     {
         // Arrange
-        await AddEmployeesAsync(Enumerable.Range(0, 100).Select(i => $"Employee {i}").ToArray());
-        var slowFilter = new ScriptQuery(new Script { Source = "long total = 0; for (int i = 0; i < 500000; i++) { total += i % 7 } return total > 0" });
+        // Elasticsearch checks the timeout against a clock that it updates every 200ms, so the query has to run longer than that.
+        await AddEmployeesAsync(Enumerable.Range(0, 500).Select(i => $"Employee {i}").ToArray());
+        var slowFilter = new ScriptQuery(new Script { Source = "long total = 0; for (int i = 0; i < 900000; i++) { total += (i % 7) * (i % 13) } return total > 0" });
 
         // Act & Assert
-        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.FindAsync(q => q.ElasticFilter(slowFilter), o =>
-        {
-            o.Timeout(TimeSpan.FromMilliseconds(1));
-            return snapshotPaging ? o.SnapshotPaging() : o.SearchAfterPaging();
-        }));
+        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.FindAsync(q => q.ElasticFilter(slowFilter), o => o.Timeout(TimeSpan.FromMilliseconds(1)).SearchAfterPaging(mode)));
     }
 
     [Fact]

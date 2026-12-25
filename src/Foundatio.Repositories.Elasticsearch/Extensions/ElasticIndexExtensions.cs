@@ -126,7 +126,7 @@ public static class ElasticIndexExtensions
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
 
-        if (!response.IsValidResponse)
+        if (IsFailedSubmit(response))
         {
             if (IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
@@ -181,6 +181,14 @@ public static class ElasticIndexExtensions
     }
 
     /// <summary>
+    /// The client reports a 404 as valid unless the body repeats the status, which a failed async search doesn't do.
+    /// </summary>
+    private static bool IsFailedSubmit<T>(SubmitAsyncSearchResponse<T> response)
+    {
+        return !response.IsValidResponse || response.ApiCallDetails is { HttpStatusCode: 404 };
+    }
+
+    /// <summary>
     /// A missing index has no results, but a missing point in time expired before paging finished.
     /// </summary>
     private static bool IsMissingIndex(ApiCallDetails? details, ICommandOptions options)
@@ -212,7 +220,7 @@ public static class ElasticIndexExtensions
 
     public static CountResult ToCountResult<T>(this SubmitAsyncSearchResponse<T> response, ICommandOptions options, ITextSerializer serializer, ILogger? logger = null) where T : class, new()
     {
-        if (!response.IsValidResponse)
+        if (IsFailedSubmit(response))
         {
             if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
                 return new FindResults<T>();
