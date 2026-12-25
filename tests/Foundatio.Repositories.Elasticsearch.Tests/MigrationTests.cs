@@ -11,6 +11,7 @@ using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -253,6 +254,68 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RunMigrationsAsync_WithMultipleMigrations_LogsEachMigrationWithinItsOwnScope()
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        _migrationManager.AddMigration<Version3Migration>();
+        _migrationManager.AddMigration<RepeatableMigration>();
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        string repeatableId = typeof(RepeatableMigration).FullName!;
+        foreach (string action in new[] { "Starting", "Completed" })
+        {
+            var versioned = GetScope($"{action} migration 3");
+            Assert.Equal("3", versioned["MigrationId"]);
+            Assert.Equal(MigrationType.Versioned, versioned["MigrationType"]);
+            Assert.Equal(3, versioned["MigrationVersion"]);
+
+            var repeatable = GetScope($"{action} migration {repeatableId}");
+            Assert.Equal(repeatableId, repeatable["MigrationId"]);
+            Assert.Equal(MigrationType.Repeatable, repeatable["MigrationType"]);
+            Assert.False(repeatable.ContainsProperty("MigrationVersion"));
+        }
+    }
+
+    [Fact]
+    public async Task ElasticMigrationJob_WithMultipleIndexes_ScopesParallelWorkToEachIndex()
+    {
+        // Arrange
+        using var configuration = new ElasticConfiguration(loggerFactory: Log);
+        configuration.AddIndex(new LoggingIndex(configuration, "first"));
+        configuration.AddIndex(new LoggingIndex(configuration, "second"));
+        _migrationManager.AddMigration<Version1Migration>();
+
+        // Act
+        var result = await new TestMigrationJob(_migrationManager, configuration, Log).RunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        foreach (string name in new[] { "first", "second" })
+        {
+            Assert.Equal(name, GetScope($"Configuring index {name}")["IndexName"]);
+            Assert.Equal(name, GetScope($"Reindexing index {name}")["IndexName"]);
+        }
+    }
+
+    private LogState GetScope(string message)
+    {
+        var entry = Assert.Single(Log.LogEntries, e => e.Message.StartsWith(message, StringComparison.Ordinal));
+        return Assert.IsType<LogState>(Assert.Single(entry.Scopes));
+    }
+
+    [Fact]
     public async Task WillRetryFailingMigration()
     {
         await _migrationStateRepository.AddAsync(new MigrationState
@@ -276,6 +339,8 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
 
         var failingMigration = _serviceProvider.GetRequiredService<FailingResumableMigration>();
         Assert.Equal(3, failingMigration.Attempts);
+        Assert.Equal("3", GetScope("Retrying 2nd attempt")["MigrationId"]);
+        Assert.Equal("3", GetScope("Failed running migration 3")["MigrationId"]);
 
         await _client.Indices.RefreshAsync(cancellationToken: TestCancellationToken);
 
@@ -892,7 +957,26 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         protected override ElasticsearchClient CreateElasticClient() => client;
     }
 
-    private sealed class TestMigrationJob(MigrationManager manager, IElasticConfiguration configuration) : ElasticMigrationJobBase(manager, configuration);
+    private sealed class LoggingIndex(IElasticConfiguration configuration, string name) : VersionedIndex(configuration, name, 2)
+    {
+        public override Task ConfigureAsync() => LogAsync("Configuring");
+
+        public override Task MaintainAsync(bool includeOptionalTasks = true) => Task.CompletedTask;
+
+        public override Task<int> GetCurrentVersionAsync() => Task.FromResult(1);
+
+        public override Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null) => LogAsync("Reindexing");
+
+        private async Task LogAsync(string action)
+        {
+            // Yield so the indexes run interleaved rather than one after another.
+            await Task.Yield();
+            _logger.LogInformation("{Action} index {Name}", action, Name);
+        }
+    }
+
+    private sealed class TestMigrationJob(MigrationManager migrationManager, IElasticConfiguration configuration, ILoggerFactory? loggerFactory = null)
+        : ElasticMigrationJobBase(migrationManager, configuration, loggerFactory);
 }
 
 public class VersionedWithoutVersionMigration : MigrationBase
