@@ -2,6 +2,7 @@ services:
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTICSEARCH_VERSION:-9.5.0}
     environment:
+      cluster.name: foundatio-repositories-tests # required by the integration tests, which delete indexes
       discovery.type: single-node
       xpack.security.enabled: "false"
       action.destructive_requires_name: false
