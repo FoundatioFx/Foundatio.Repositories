@@ -148,7 +148,7 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 1. New index created (`employees-v2`) with new mapping
 2. Elasticsearch reindex API copies data from v1 to v2
 3. Reindex scripts transform data during migration
-4. All aliases atomically switched from v1 to v2, with their filter, routing, `is_write_index` and `is_hidden` settings
+4. All aliases atomically switched from v1 to v2. Their definitions (filter, routing, `is_write_index`, `is_hidden`) are copied unchanged, except that an alias the new index already has, for example from `ConfigureIndexAliases`, keeps the new definition. If Elasticsearch rejects a copied filter because it doesn't fit the new mapping, the reindex logs an error and stops, and all aliases stay on v1
 5. Old index deleted (if `DiscardIndexesOnReindex = true`, no failures, and new count >= old count)
 
 **Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -10,6 +12,7 @@ using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Elastic.Clients.Elasticsearch.QueryDsl;
+using Elastic.Transport;
 using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
@@ -116,22 +119,31 @@ public class ElasticReindexer
                 return;
 
             if (!String.IsNullOrEmpty(workItem.Alias))
-                aliases.TryAdd(workItem.Alias, new AliasDefinition());
+                aliases.TryAdd(workItem.Alias, new JsonObject());
 
             if (aliases.Count > 0)
             {
-                // Build list of actions - each action is either an Add or Remove
-                var aliasActions = new List<IndexUpdateAliasesAction>();
+                var newAliases = await GetIndexAliasesAsync(workItem.NewIndex).AnyContext();
+                if (newAliases is null)
+                    return;
 
-                foreach (var (alias, definition) in aliases)
+                // Build list of actions - each action is either an Add or Remove
+                var aliasActions = new JsonArray();
+
+                foreach (var (alias, oldDefinition) in aliases)
                 {
                     // Remove from old index
-                    aliasActions.Add(new IndexUpdateAliasesAction { Remove = new RemoveAction { Alias = alias, Index = workItem.OldIndex } });
-                    // Add to new index
-                    aliasActions.Add(new IndexUpdateAliasesAction { Add = CreateAddAction(alias, workItem.NewIndex, definition) });
+                    aliasActions.Add(new JsonObject { ["remove"] = new JsonObject { ["index"] = workItem.OldIndex, ["alias"] = alias } });
+
+                    // Add to new index, which keeps its own definition if it already has the alias
+                    var definition = newAliases.GetValueOrDefault(alias, oldDefinition).DeepClone();
+                    definition["index"] = workItem.NewIndex;
+                    definition["alias"] = alias;
+                    aliasActions.Add(new JsonObject { ["add"] = definition });
                 }
 
-                var bulkResponse = await _client.Indices.UpdateAliasesAsync(x => x.Actions(aliasActions)).AnyContext();
+                string request = new JsonObject { ["actions"] = aliasActions }.ToJsonString();
+                var bulkResponse = await _client.Transport.PostAsync<UpdateAliasesResponse>("/_aliases", PostData.String(request)).AnyContext();
 
                 if (!bulkResponse.IsValidResponse)
                 {
@@ -522,42 +534,18 @@ public class ElasticReindexer
         }
     }
 
-    private static AddAction CreateAddAction(string alias, string index, AliasDefinition definition)
-    {
-        return new AddAction
-        {
-            Alias = alias,
-            Index = index,
-            Filter = definition.Filter,
-            Routing = definition.Routing is null ? null : new Routing(definition.Routing),
-            IndexRouting = definition.IndexRouting is null ? null : new Routing(definition.IndexRouting),
-            SearchRouting = definition.SearchRouting is null ? null : new Routing(definition.SearchRouting),
-            IsWriteIndex = definition.IsWriteIndex,
-            IsHidden = definition.IsHidden
-        };
-    }
-
     /// <summary>
     /// Returns the alias definitions of the index by alias name, or null if they could not be read.
     /// </summary>
-    private async Task<Dictionary<string, AliasDefinition>?> GetIndexAliasesAsync(string index)
+    private async Task<Dictionary<string, JsonObject>?> GetIndexAliasesAsync(string index)
     {
-        var aliasesResponse = await _client.Indices.GetAliasAsync(Indices.Index(index)).AnyContext();
+        var aliasesResponse = await _client.Transport.GetAsync<IndexAliasesResponse>($"/{Uri.EscapeDataString(index)}/_alias").AnyContext();
         _logger.LogRequest(aliasesResponse);
 
         if (aliasesResponse.IsValidResponse)
         {
-#if ELASTICSEARCH9
-            var indices = aliasesResponse.Aliases;
-#else
-            var indices = aliasesResponse.Values;
-#endif
-            if (indices != null && indices.Count > 0)
-            {
-                var aliases = indices.SingleOrDefault(a => String.Equals(a.Key, index));
-                if (aliases.Value?.Aliases != null)
-                    return aliases.Value.Aliases.ToDictionary(a => a.Key, a => a.Value);
-            }
+            if (aliasesResponse.Indexes?[index]?["aliases"] is JsonObject aliases)
+                return aliases.ToDictionary(a => a.Key, a => a.Value!.AsObject());
 
             return [];
         }
@@ -568,6 +556,15 @@ public class ElasticReindexer
         _logger.LogErrorRequest(aliasesResponse, "Error getting aliases for index {Index} during reindex", index);
 
         return null;
+    }
+
+    /// <summary>
+    /// Keeps alias definitions as Elasticsearch returned them. The client's own types change filters, for example by adding the local time zone to dates.
+    /// </summary>
+    private sealed class IndexAliasesResponse : ElasticsearchResponse
+    {
+        [JsonExtensionData]
+        public JsonObject? Indexes { get; set; }
     }
 
     private async Task<Query?> GetResumeQueryAsync(string newIndex, string? timestampField, DateTime? startTime)
