@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Fluent;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Exceptionless.DateTimeExtensions;
@@ -621,6 +622,28 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
         await index2.ConfigureAsync();
         Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Error && l.Message.Contains("requires a new index version"));
+    }
+
+    [Theory]
+    [InlineData("employees-adults")]
+    [InlineData("employees-alias")]
+    public async Task ConfigureAsync_WithDeclaredAliasAndNoExistingIndex_KeepsItsDefinition(string alias)
+    {
+        // Arrange
+        var index = new VersionedEmployeeIndexWithAlias(_configuration, alias);
+        await index.DeleteAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+
+        // Act
+        await index.ConfigureAsync();
+
+        // Assert
+        var response = await _client.Indices.GetAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        var aliases = Assert.Single(response.Indices).Value.Aliases;
+        Assert.NotNull(aliases);
+        Assert.Equal(new[] { alias, "employees-alias" }.Distinct(), aliases.Keys.Order());
+        Assert.NotNull(aliases[alias].Filter);
     }
 
     [Fact]
@@ -1882,5 +1905,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Act & Assert — VersionedEmployeeIndex uses the same "employees" alias
         var ex = Assert.Throws<ArgumentException>(() => config.AddIndex(new VersionedEmployeeIndex(config, 1)));
         Assert.Contains("employees", ex.Message);
+    }
+
+    private sealed class VersionedEmployeeIndexWithAlias(IElasticConfiguration configuration, string alias) : VersionedIndex<Employee>(configuration, "employees-alias")
+    {
+        public override void ConfigureIndexAliases(FluentDictionaryOfNameAlias aliases)
+        {
+            aliases.Add(alias, a => a.Filter(f => f.Range(r => r.Number(n => n.Field("age").Gte(18)))));
+        }
     }
 }
