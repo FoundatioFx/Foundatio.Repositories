@@ -132,6 +132,27 @@ public sealed class EmployeeIndexWithYearsEmployed : Index<Employee>
     }
 }
 
+public sealed class CustomMappingEmployeeIndex : Index<Employee>
+{
+    private readonly Action<TypeMappingDescriptor<Employee>> _createMappings;
+
+    public CustomMappingEmployeeIndex(IElasticConfiguration configuration, string name,
+        Action<TypeMappingDescriptor<Employee>> createMappings) : base(configuration, name)
+    {
+        _createMappings = createMappings;
+    }
+
+    public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
+    {
+        base.ConfigureIndex(idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1)));
+    }
+
+    public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
+    {
+        _createMappings(map);
+    }
+}
+
 public class UpgradeableEmployeeIndex : VersionedIndex<Employee>
 {
     public UpgradeableEmployeeIndex(IElasticConfiguration configuration, int version = 1)
