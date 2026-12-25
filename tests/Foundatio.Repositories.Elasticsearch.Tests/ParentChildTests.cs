@@ -1,5 +1,8 @@
+using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -82,6 +85,23 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetByIdsAsync_WithoutRoutingAndIdsDifferingOnlyByCase_ReturnsBoth()
+    {
+        // Arrange
+        var repository = new ChildWithRequiredRoutingRepository(_configuration);
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Generate(), o => o.ImmediateConsistency());
+        await repository.AddAsync(
+            [ChildGenerator.Generate("aB1", parent.Id), ChildGenerator.Generate("Ab1", parent.Id)],
+            o => o.ImmediateConsistency());
+
+        // Act
+        var results = await repository.GetByIdsAsync(new Ids("aB1", "Ab1"));
+
+        // Assert
+        Assert.Equal(["Ab1", "aB1"], results.Select(c => c.Id).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task DeletedParentWillFilterChild()
     {
         var parent = ParentGenerator.Default;
@@ -158,5 +178,14 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         await _childRepository.RemoveAsync(child.Id, o => o.ImmediateConsistency());
         var result = await _childRepository.GetByIdAsync(child.Id);
         Assert.Null(result);
+    }
+
+    /// <summary>Looks children up with an ID query when the parent routing is unknown.</summary>
+    private sealed class ChildWithRequiredRoutingRepository : ChildRepository
+    {
+        public ChildWithRequiredRoutingRepository(MyAppElasticConfiguration configuration) : base(configuration)
+        {
+            HasParent = true;
+        }
     }
 }
