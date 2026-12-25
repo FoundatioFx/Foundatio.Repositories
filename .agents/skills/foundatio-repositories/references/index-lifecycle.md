@@ -339,10 +339,10 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 
 | Cache layer | Lifetime | How to invalidate |
 |---|---|---|
-| `ElasticMappingResolver` field cache | Auto-refreshes ~60 seconds | `index.MappingResolver.RefreshMapping()` |
+| `ElasticMappingResolver` field cache | Until refreshed; a field that cannot be resolved triggers a reload, at most every 5 seconds | `index.MappingResolver.RefreshMapping()` |
 | `_isEnsured` flag (Index/VersionedIndex) | Process lifetime | App restart or index deletion |
 | `_ensuredDates` (DailyIndex) | Process lifetime per-date | `DeleteAsync(name)` or `Dispose()` |
-| `ConfigureIndexesAsync` cache marker | 5 minutes (distributed) | Expires automatically; or `ConfigureIndexesAsync(force: true)` |
+| `ConfigureIndexesAsync` cache marker | 5 minutes (distributed) | Expires automatically; passing the indexes explicitly bypasses it |
 
 ## Index Operations
 
@@ -353,8 +353,8 @@ Creates indexes and updates mappings. Protected by distributed lock + cache mark
 ```csharp
 await configuration.ConfigureIndexesAsync();
 
-// Bypass cache marker (after structural changes)
-await configuration.ConfigureIndexesAsync(force: true);
+// Bypass the lock and cache marker for every index (after structural changes)
+await configuration.ConfigureIndexesAsync(configuration.Indexes);
 
 // Configure specific indexes (bypasses lock and cache)
 await configuration.ConfigureIndexesAsync([myIndex]);

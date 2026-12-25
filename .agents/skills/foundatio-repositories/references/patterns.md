@@ -290,14 +290,14 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 After adding a mapping for a previously unmapped field, only **newly saved/indexed documents** will be searchable on that field. To make existing documents searchable:
 
 - **Foundatio migration** -- create a `MigrationBase` subclass that uses `PatchAllAsync` or `BatchProcessAsync` to touch all affected documents (recommended for production).
-- **`PatchAllAsync`** with a no-op `ScriptPatch` (e.g., `ctx.op = 'none'` -- still triggers re-index of `_source`).
+- **`PatchAllAsync`** with a script that leaves field values unchanged but still writes (for example, `ctx._source.id = ctx._source.id`). Do not set `ctx.op = 'noop'`, which skips reindexing.
 - **Elasticsearch Update By Query API** with no script: `POST /{index}/_update_by_query` re-indexes every document in place.
 
 For `DailyIndex`/`MonthlyIndex`, you must also apply the mapping to existing physical indexes before the update-by-query will help.
 
 **Trade-off for Daily/Monthly indexes**: Rolling forward (doing nothing to old partitions and waiting for retention to cycle out old data) is often the cheapest strategy.
 
-**Mapping resolver cache**: After applying a manual PUT Mapping, the in-process `ElasticMappingResolver` auto-refreshes from the server within ~60 seconds. To force immediate recognition, call `index.MappingResolver.RefreshMapping()`.
+**Mapping resolver cache**: After applying a manual PUT Mapping, the in-process `ElasticMappingResolver` picks up newly added fields the next time a query uses them (at most one reload every 5 seconds). For a change to an existing field, call `index.MappingResolver.RefreshMapping()`.
 
 ### Checklist: Adding a Queryable Model Field
 
