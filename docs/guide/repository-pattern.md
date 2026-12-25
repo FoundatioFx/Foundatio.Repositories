@@ -333,7 +333,7 @@ sequenceDiagram
 6. `BeforePublishEntityChanged`
 7. *EntityChanged published*
 
-After an add, save or remove, the cache is cleared before the first handler runs. A handler that reads the document gets the new version, and a handler that throws can't leave the old one in the cache.
+After an add, save or remove, the cache is cleared before the first handler runs. A handler that reads the document gets the new version, and a handler that throws can't leave the old one in the cache. If the cache fails, the handlers still run, because the document was written, and the cache error is thrown afterwards.
 
 **Save Operation:**
 1. `DocumentsSaving`

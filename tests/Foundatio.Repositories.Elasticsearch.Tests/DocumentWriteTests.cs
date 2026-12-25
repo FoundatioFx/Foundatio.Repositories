@@ -442,6 +442,36 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     [InlineData(ChangeType.Added)]
     [InlineData(ChangeType.Saved)]
     [InlineData(ChangeType.Removed)]
+    public async Task WriteAsync_WhenCacheFails_RaisesTheEventsAndThrows(ChangeType changeType)
+    {
+        // Arrange
+        var employee = NewEmployee("one");
+        if (changeType is not ChangeType.Added)
+            await _repository.AddAsync(employee);
+        using var repository = new FailingCacheRepository(_configuration);
+        List<string> events = [];
+        repository.DocumentsAdded.AddSyncHandler((_, _) => events.Add("Added"));
+        repository.DocumentsSaved.AddSyncHandler((_, _) => events.Add("Saved"));
+        repository.DocumentsRemoved.AddSyncHandler((_, _) => events.Add("Removed"));
+        repository.DocumentsChanged.AddSyncHandler((_, args) => events.Add($"Changed {args.ChangeType}"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => changeType switch
+        {
+            ChangeType.Added => repository.AddAsync(employee),
+            ChangeType.Saved => repository.SaveAsync(employee),
+            _ => repository.RemoveAsync(employee)
+        });
+
+        // Assert
+        Assert.Equal("Cache is down", exception.Message);
+        Assert.Equal([$"{changeType}", $"Changed {changeType}"], events);
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Added)]
+    [InlineData(ChangeType.Saved)]
+    [InlineData(ChangeType.Removed)]
     public async Task WriteAsync_WhenHandlerThrowsAfterConflict_ReportsTheConflict(ChangeType changeType)
     {
         // Arrange
@@ -893,6 +923,13 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
             return base.InvalidateCacheAsync(documents, changeType);
         }
+    }
+
+    /// <summary>Can't remove a written document from the cache.</summary>
+    private sealed class FailingCacheRepository(MyAppElasticConfiguration configuration) : EmployeeRepository(configuration)
+    {
+        protected override Task InvalidateCacheAsync(IReadOnlyCollection<ModifiedDocument<Employee>> documents, ChangeType? changeType = null)
+            => throw new InvalidOperationException("Cache is down");
     }
 
     /// <summary>A clock on which every request takes <paramref name="requestDuration"/>.</summary>

@@ -1747,13 +1747,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private async Task OnDocumentsAddedAsync(IReadOnlyCollection<T> documents, ICommandOptions options)
     {
         var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
-        await InvalidateCacheAsync(modifiedDocs, ChangeType.Added).AnyContext();
+        var cacheError = await RunHandlersAsync(() => InvalidateCacheAsync(modifiedDocs, ChangeType.Added)).AnyContext();
 
         if (DocumentsAdded is { HasHandlers: true })
             await DocumentsAdded.InvokeAsync(this, new DocumentsEventArgs<T>(documents, this, options)).AnyContext();
 
         await RaiseDocumentsChangedAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
+        cacheError?.Throw();
     }
 
     public AsyncEvent<ModifiedDocumentsEventArgs<T>> DocumentsSaving { get; } = new AsyncEvent<ModifiedDocumentsEventArgs<T>>();
@@ -1799,24 +1800,28 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 return new ModifiedDocument<T>(current, m.Modified is not null ? m.Original : null);
             }).ToList();
 
-        if (SupportsSoftDeletes && IsCacheEnabled)
+        var cacheError = await RunHandlersAsync(async () =>
         {
-            string[] deletedIds = modifiedDocs.Where(d => ((ISupportSoftDeletes)d.Value).IsDeleted).Select(m => m.Value.Id).ToArray();
-            if (deletedIds.Length > 0)
-                await Cache.ListAddAsync("deleted", deletedIds, TimeSpan.FromSeconds(30)).AnyContext();
+            if (SupportsSoftDeletes && IsCacheEnabled)
+            {
+                string[] deletedIds = modifiedDocs.Where(d => ((ISupportSoftDeletes)d.Value).IsDeleted).Select(m => m.Value.Id).ToArray();
+                if (deletedIds.Length > 0)
+                    await Cache.ListAddAsync("deleted", deletedIds, TimeSpan.FromSeconds(30)).AnyContext();
 
-            string[] undeletedIds = modifiedDocs.Where(d => ((ISupportSoftDeletes)d.Value).IsDeleted == false).Select(m => m.Value.Id).ToArray();
-            if (undeletedIds.Length > 0)
-                await Cache.ListRemoveAsync("deleted", undeletedIds).AnyContext();
-        }
+                string[] undeletedIds = modifiedDocs.Where(d => ((ISupportSoftDeletes)d.Value).IsDeleted == false).Select(m => m.Value.Id).ToArray();
+                if (undeletedIds.Length > 0)
+                    await Cache.ListRemoveAsync("deleted", undeletedIds).AnyContext();
+            }
 
-        await InvalidateCacheAsync(modifiedDocs, ChangeType.Saved).AnyContext();
+            await InvalidateCacheAsync(modifiedDocs, ChangeType.Saved).AnyContext();
+        }).AnyContext();
 
         if (DocumentsSaved is { HasHandlers: true })
             await DocumentsSaved.InvokeAsync(this, new ModifiedDocumentsEventArgs<T>(modifiedDocs, this, options)).AnyContext();
 
         await RaiseDocumentsChangedAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
+        cacheError?.Throw();
     }
 
     public AsyncEvent<DocumentsEventArgs<T>> DocumentsRemoving { get; } = new AsyncEvent<DocumentsEventArgs<T>>();
@@ -1834,13 +1839,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private async Task OnDocumentsRemovedAsync(IReadOnlyCollection<T> documents, ICommandOptions options)
     {
         var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
-        await InvalidateCacheAsync(modifiedDocs, ChangeType.Removed).AnyContext();
+        var cacheError = await RunHandlersAsync(() => InvalidateCacheAsync(modifiedDocs, ChangeType.Removed)).AnyContext();
 
         if (DocumentsRemoved is { HasHandlers: true })
             await DocumentsRemoved.InvokeAsync(this, new DocumentsEventArgs<T>(documents, this, options)).AnyContext();
 
         await RaiseDocumentsChangedAsync(ChangeType.Removed, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Removed, documents, options).AnyContext();
+        cacheError?.Throw();
     }
 
     public AsyncEvent<DocumentsChangeEventArgs<T>> DocumentsChanging { get; } = new AsyncEvent<DocumentsChangeEventArgs<T>>();
