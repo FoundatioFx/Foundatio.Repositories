@@ -406,6 +406,11 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     public virtual async Task<FindResults<TResult>> FindAsAsync<TResult>(IRepositoryQuery query, ICommandOptions? options = null) where TResult : class, new()
     {
         options = ConfigureOptions(options?.As<T>());
+
+        // Elasticsearch can't scroll an async query, but a point in time gives it the same unchanging view of the documents.
+        if (options.ShouldUseSnapshotPaging() && !options.HasSnapshotScrollId() && (options.ShouldUseAsyncQuery() || options.HasAsyncQueryId()))
+            options.SearchAfterPaging(SearchAfterPagingMode.PointInTime);
+
         var pagingStrategy = GetPagingStrategy(options);
         // don't use caching with paged modes or cursors, which aren't part of the cache key.
         bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal && !options.HasSearchAfter() && !options.HasSearchBefore();
@@ -485,6 +490,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                     var response = await _client.AsyncSearch.SubmitAsync<TResult>(asyncSearchRequest).AnyContext();
                     _logger.LogRequest(response, options.GetQueryLogLevel());
                     result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+
+                    // A running query doesn't report its point in time, and the caller needs the ID to close it.
+                    if (openedPointInTimeId is not null && result.IsAsyncQueryRunning())
+                        result.Data[ElasticDataKeys.PointInTimeId] = openedPointInTimeId;
                 }
                 else
                 {
@@ -508,7 +517,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (pagingStrategy is PagingStrategy.Snapshot && !result.HasMore)
             await ClearScrollAsync(result.GetScrollId()).AnyContext();
 
-        if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && options.IsRepoOwnedPointInTime())
+        if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && !result.IsAsyncQueryRunning() && options.IsRepoOwnedPointInTime())
             await CloseRepoOwnedPointInTimeAsync(result.GetPointInTimeId()).AnyContext();
 
         if (allowCaching && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
@@ -537,6 +546,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             return results;
         }
+
+        if (options.HasAsyncQueryId())
+            throw new InvalidOperationException("An async query ID only returns the page it was created for. To read the next page, run the original query again with the same paging options and the token of these results.");
 
         // Leave the options as they are, because the caller may retry this page or use them for another search.
         options = options.Clone();
