@@ -48,7 +48,7 @@ public sealed class JobLogScopeTests : TestWithLoggingBase
     public async Task CleanupSnapshotJob_WhenDeletesFail_ScopesRetriesAndFailuresToTheRepository()
     {
         // Arrange
-        var client = CreateClient("""{"snapshots":[{"snapshot":"old","uuid":"1","indices":[],"data_streams":[],"state":"SUCCESS","end_time":"2020-01-01T00:00:00.000Z"}],"total":1,"remaining":0}""");
+        var client = CreateClient("""{"snapshots":[{"snapshot":"old","uuid":"1","indices":[],"data_streams":[],"state":"FAILED","end_time":"2020-01-01T00:00:00.000Z"}],"total":1,"remaining":0}""");
         var job = new CleanupSnapshotJob(client, Log);
         job.AddRepository("first", TimeSpan.FromDays(1));
         job.AddRepository("second", TimeSpan.FromDays(1));
