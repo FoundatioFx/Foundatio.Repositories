@@ -129,6 +129,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         ThrowForFailedWrites(docs, results, "adding", handlerError, isCreateOperation: true);
     }
 
+    /// <summary>
+    /// Validates a document before it is written by an add, a save or an <see cref="ActionPatch{T}"/>. Throw a
+    /// <see cref="DocumentValidationException"/> to reject it. Other patch types are not validated.
+    /// </summary>
+    /// <remarks>
+    /// Keep this free of side effects. A patch that is retried, for example after a version conflict, validates the document again.
+    /// </remarks>
+    /// <param name="document">The document that is about to be written.</param>
     protected virtual Task ValidateAndThrowAsync(T document) { return Task.CompletedTask; }
 
     public Task<T> SaveAsync(T document, CommandOptionsDescriptor<T>? options)
@@ -214,7 +222,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         options = ConfigureOptions(options?.As<T>());
         operation = PreparePatch(operation);
 
-        var targets = await PatchWhereStoredAsync([id], options, ensureIndexes: true,
+        var targets = new List<PatchTarget>(1);
+        await PatchWhereStoredAsync([id], targets, options, ensureIndexes: true,
             pending => PatchWithRetriesAsync(pending, operation, options)).AnyContext();
         ThrowForFailedPatches(targets);
 
@@ -272,9 +281,20 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
 
         Task PatchTargetsAsync(IReadOnlyList<PatchTarget> pending) => PatchBatchesAsync(pending, operation, options, OnPatchedAsync);
-        var targets = operation is JsonPatch or ActionPatch<T>
-            ? await PatchWhereFoundAsync(ids.ToHashSet(), options, PatchTargetsAsync).AnyContext()
-            : await PatchWhereStoredAsync(ids.ToHashSet(), options, ensureIndexes: UsesUpdateApi(operation), PatchTargetsAsync).AnyContext();
+        var targets = new List<PatchTarget>(ids.Count);
+        try
+        {
+            if (operation is JsonPatch or ActionPatch<T>)
+                await PatchWhereFoundAsync(ids.ToHashSet(), targets, options, PatchTargetsAsync).AnyContext();
+            else
+                await PatchWhereStoredAsync(ids.ToHashSet(), targets, options, ensureIndexes: UsesUpdateApi(operation), PatchTargetsAsync).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            LogFailuresBefore(ex, targets.Where(t => t.Result.Status is not WriteStatus.Succeeded).Select(t => (t.Id.Value, t.Result)), targets.Count);
+            throw;
+        }
+
         ThrowForFailedPatches(targets, handlerError);
 
         return targets.Count(t => !t.Result.IsNoop);
@@ -291,6 +311,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         /// <summary>A search selected this document. It can lag behind, so check that the document isn't soft-deleted by now.</summary>
         public bool IsSearchResult { get; set; }
+
+        /// <summary>The patch or the validation of this document threw an exception, which stopped the call.</summary>
+        public bool HasThrown { get; set; }
 
         /// <summary>The result of the last attempt.</summary>
         public WriteResult Result { get; set; }
@@ -322,11 +345,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// <summary>
     /// Patches each document in the index its ID implies, then searches for the ones that aren't there: a child can be patched
     /// without its routing, and the date in an ID doesn't have to match the time-based index its document is in.
-    /// Returns one target per ID.
+    /// Fills <paramref name="targets"/> with one target per ID.
     /// </summary>
-    private async Task<List<PatchTarget>> PatchWhereStoredAsync(HashSet<Id> ids, ICommandOptions options, bool ensureIndexes, Func<IReadOnlyList<PatchTarget>, Task> patchAsync)
+    private async Task PatchWhereStoredAsync(HashSet<Id> ids, List<PatchTarget> targets, ICommandOptions options, bool ensureIndexes, Func<IReadOnlyList<PatchTarget>, Task> patchAsync)
     {
-        var targets = new List<PatchTarget>(ids.Count);
         var missingIds = new HashSet<Id>();
         foreach (var id in ids)
         {
@@ -339,11 +361,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await patchAsync(targets).AnyContext();
         if (!HasParent && !ElasticIndex.HasMultipleIndexes)
-            return targets;
+            return;
 
         missingIds.UnionWith(targets.Where(t => t.Result.Status is WriteStatus.NotFound).Select(t => t.Id));
         if (missingIds.Count is 0)
-            return targets;
+            return;
 
         targets.RemoveAll(t => t.Result.Status is WriteStatus.NotFound);
         var located = await LocateDocumentsAsync(missingIds, ids, options.Clone().IncludeSoftDeletes()).AnyContext();
@@ -352,39 +374,37 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (HasParent && missingIds.Any(id => id.Routing is null))
             located.AddRange(await LocateDocumentsAsync(missingIds, ids, options.Clone().IncludeSoftDeletes().ImmediateConsistency()).AnyContext());
 
-        await patchAsync(located).AnyContext();
-
         targets.AddRange(located);
         targets.AddRange(missingIds.Select(CreateMissingTarget));
-        return targets;
+        await patchAsync(located).AnyContext();
     }
 
     private PatchTarget CreateMissingTarget(Id id) => new(id, ElasticIndex.Name) { Result = new WriteResult(WriteStatus.NotFound) };
 
     /// <summary>
     /// Patches only the documents that a query finds, so every filter of the repository applies, for example one that hides the
-    /// documents of other tenants. Soft-deleted documents are skipped unless the options include them. Returns one target per ID.
+    /// documents of other tenants. Soft-deleted documents are skipped unless the options include them.
+    /// Fills <paramref name="targets"/> with one target per ID, before it patches the documents.
     /// </summary>
-    private async Task<List<PatchTarget>> PatchWhereFoundAsync(HashSet<Id> ids, ICommandOptions options, Func<IReadOnlyList<PatchTarget>, Task> patchAsync)
+    private async Task PatchWhereFoundAsync(HashSet<Id> ids, List<PatchTarget> targets, ICommandOptions options, Func<IReadOnlyList<PatchTarget>, Task> patchAsync)
     {
         var missingIds = new HashSet<Id>(ids);
-        var targets = await LocateDocumentsAsync(missingIds, ids, options).AnyContext();
+        var located = await LocateDocumentsAsync(missingIds, ids, options).AnyContext();
 
         // A document that was just added is only found after a refresh.
         if (missingIds.Count > 0)
-            targets.AddRange(await LocateDocumentsAsync(missingIds, ids, options.Clone().ImmediateConsistency()).AnyContext());
+            located.AddRange(await LocateDocumentsAsync(missingIds, ids, options.Clone().ImmediateConsistency()).AnyContext());
 
         var skipped = missingIds.Count > 0 && SupportsSoftDeletes && options.GetSoftDeleteMode() is not SoftDeleteQueryMode.All
             ? await LocateDocumentsAsync(missingIds, ids, options.Clone().IncludeSoftDeletes()).AnyContext()
             : [];
 
-        targets.ForEach(t => t.IsSearchResult = true);
-        await patchAsync(targets).AnyContext();
-
+        located.ForEach(t => t.IsSearchResult = true);
         skipped.ForEach(t => t.Result = new WriteResult(WriteStatus.Succeeded) { IsNoop = true });
+        targets.AddRange(located);
         targets.AddRange(skipped);
         targets.AddRange(missingIds.Select(CreateMissingTarget));
-        return targets;
+        await patchAsync(located).AnyContext();
     }
 
     private async Task<string?> GetPatchIndexAsync(Id id, bool ensureIndex)
@@ -461,35 +481,37 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         };
 
         PatchTarget? rejected = null;
-        try
+        foreach (var batch in targets.Chunk(batchSize))
         {
-            foreach (var batch in targets.Chunk(batchSize))
+            // Elasticsearch is still overloaded or the index is still blocked, and each of the other batches would wait just as long.
+            if (rejected is not null)
             {
-                // Elasticsearch is still overloaded or the index is still blocked, and each of the other batches would wait just as long.
-                if (rejected is not null)
-                {
-                    Array.ForEach(batch, t => t.Result = rejected.Result);
-                    continue;
-                }
-
-                // Report each attempt, so an exception in a later one doesn't hide what is already written.
-                await PatchWithRetriesAsync(batch, operation, options, onPatchedAsync).AnyContext();
-                rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
+                Array.ForEach(batch, t => t.Result = rejected.Result);
+                continue;
             }
-        }
-        catch (Exception ex)
-        {
-            LogFailuresBefore(ex, targets.Where(t => t.Result.Status is not (WriteStatus.Succeeded or WriteStatus.NotFound)).Select(t => (t.Id.Value, t.Result.Error)), targets.Count);
-            throw;
+
+            // Report each attempt, so an exception in a later one doesn't hide what is already written.
+            try
+            {
+                await PatchWithRetriesAsync(batch, operation, options, onPatchedAsync).AnyContext();
+            }
+            catch (Exception ex) when (Array.Find(batch, t => t.HasThrown) is { } target)
+            {
+                // The exception doesn't have to say which document it is about.
+                _logger.LogWarning(ex, "Patching stopped at {Index}/{Id}: {Error}", target.Index, target.Id.Value, ex.Message);
+                throw;
+            }
+
+            rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
         }
     }
 
     /// <summary>The caller only gets the exception that stopped the patch, for example one of an action, so log the documents that had already failed.</summary>
-    private void LogFailuresBefore(Exception exception, IEnumerable<(string Id, string? Error)> failures, long total)
+    private void LogFailuresBefore(Exception exception, IEnumerable<(string Id, WriteResult Result)> failures, long total)
     {
         var failed = failures.ToList();
         if (failed.Count > 0)
-            _logger.LogError(exception, "Patching stopped after {Failed} of {Total} documents had failed: {Failures}", failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")));
+            _logger.LogError(exception, "Patching stopped after {Failed} of {Total} documents had failed: {Failures}", failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Result.Error ?? f.Result.Status.ToString()})")));
     }
 
     /// <summary>Patches the documents in one request, and repeats it for the ones that are safe to send again.</summary>
@@ -569,16 +591,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// <summary>Makes one attempt to patch the documents. Returns one result per document, in order.</summary>
     private async Task<WriteResult[]> SendPatchAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options)
     {
-        var results = await SendWriteAsync(targets.Count, async () =>
-        {
-            if (UsesUpdateApi(operation))
-                return await UpdateDocumentsAsync(targets, operation, options).AnyContext();
-
-            if (operation is ScriptPatch script)
-                return [await UpdateDocumentByQueryAsync(targets.Single(), script, options).AnyContext()];
-
-            return await ReadPatchAndIndexAsync(targets, operation, options).AnyContext();
-        }).AnyContext();
+        WriteResult[] results;
+        if (UsesUpdateApi(operation))
+            results = await SendWriteAsync(targets.Count, () => UpdateDocumentsAsync(targets, operation, options)).AnyContext();
+        else if (operation is ScriptPatch script)
+            results = await SendWriteAsync(targets.Count, async () => [await UpdateDocumentByQueryAsync(targets.Single(), script, options).AnyContext()]).AnyContext();
+        else
+            results = await ReadPatchAndIndexAsync(targets, operation, options).AnyContext();
 
         await InvalidateFailedPatchesAsync(targets.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList()).AnyContext();
         return results;
@@ -710,6 +729,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             return Enumerable.Repeat(failure, targets.Count).ToArray();
         }
 
+        // A patch or a validation that throws ends this attempt without returning its results, so record the failed reads first.
+        foreach (var (item, target) in getResponse.Docs!.Zip(targets))
+        {
+            if (item.Value1 is not { Found: true })
+                target.Result = WriteResult.FromReadError(item.Value2?.Error);
+        }
+
         var results = new WriteResult[targets.Count];
         var operations = new List<IBulkOperation>(targets.Count);
         var positions = new List<int>(targets.Count);
@@ -717,7 +743,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         foreach (var item in getResponse.Docs!)
         {
             results[position] = PatchStoredDocument(item, targets[position], operation, options, out var indexOperation);
-            if (indexOperation is not null)
+            if (indexOperation is null)
+            {
+                targets[position].Result = results[position];
+            }
+            else
             {
                 operations.Add(indexOperation);
                 positions.Add(position);
@@ -729,21 +759,46 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (operations.Count is 0)
             return results;
 
+        if (operation is ActionPatch<T> && options.ShouldValidate())
+        {
+            foreach (int i in positions)
+                await ValidatePatchedDocumentAsync(targets[i]).AnyContext();
+        }
+
+        // Only the write itself: an exception of the patch or the validation goes to the caller.
+        var writeResults = await SendWriteAsync(operations.Count, () => IndexPatchedDocumentsAsync(operations, options)).AnyContext();
+        for (int i = 0; i < writeResults.Length; i++)
+        {
+            results[positions[i]] = writeResults[i];
+            SetVersionIfWritten(targets[positions[i]].Document!, writeResults[i]);
+        }
+
+        return results;
+    }
+
+    private async Task<WriteResult[]> IndexPatchedDocumentsAsync(List<IBulkOperation> operations, ICommandOptions options)
+    {
         var response = await _client.BulkAsync(new BulkRequest { Operations = operations, Refresh = options.GetRefreshMode(DefaultConsistency) }).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
 
         // The client sends a write again, to the next node, when one doesn't answer. A conflict can then be with that same write,
         // so the document can't be patched again.
         bool wasResent = response.ApiCallDetails.AuditTrail?.Any(a => a.Event is AuditEvent.BadResponse or AuditEvent.BadRequest) is true;
-        var writeResults = WriteResult.From(response, operations.Count);
-        for (int i = 0; i < writeResults.Length; i++)
-        {
-            bool isUnknown = wasResent && writeResults[i].Status is WriteStatus.Conflict;
-            results[positions[i]] = isUnknown ? writeResults[i] with { Status = WriteStatus.Failed } : writeResults[i];
-            SetVersionIfWritten(targets[positions[i]].Document!, writeResults[i]);
-        }
+        var results = WriteResult.From(response, operations.Count);
+        return wasResent ? Array.ConvertAll(results, r => r.Status is WriteStatus.Conflict ? r with { Status = WriteStatus.Failed } : r) : results;
+    }
 
-        return results;
+    private async Task ValidatePatchedDocumentAsync(PatchTarget target)
+    {
+        try
+        {
+            await ValidateAndThrowAsync(target.Document!).AnyContext();
+        }
+        catch
+        {
+            target.HasThrown = true;
+            throw;
+        }
     }
 
     /// <summary>Patches one document in memory. When there is nothing to write, there is no operation and the result says why.</summary>
@@ -767,7 +822,16 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             versionedDocument.Version = version;
 
         bool isSelected = !target.IsSearchResult || ShouldReturnDocument(stored.Source, options);
-        target.Document = isSelected ? ApplyPatch(stored.Source, operation) : null;
+        try
+        {
+            target.Document = isSelected ? ApplyPatch(stored.Source, operation) : null;
+        }
+        catch
+        {
+            target.HasThrown = true;
+            throw;
+        }
+
         if (target.Document is null)
             return new WriteResult(WriteStatus.Succeeded) { IsNoop = true };
 
@@ -1074,13 +1138,18 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (targets.Count is 0)
                     return true;
 
-                await PatchBatchesAsync(targets, operation, patchOptions, OnPagePatchedAsync).AnyContext();
-
-                total += targets.Count;
-                foreach (var target in targets.Where(t => t.Result is { IsMissingIndex: true } or { Status: not (WriteStatus.Succeeded or WriteStatus.NotFound) }))
+                try
                 {
-                    failedDocuments.Add(Describe(target));
-                    failures.Add(target.Result);
+                    await PatchBatchesAsync(targets, operation, patchOptions, OnPagePatchedAsync).AnyContext();
+                }
+                finally
+                {
+                    total += targets.Count;
+                    foreach (var target in targets.Where(t => t.Result is { IsMissingIndex: true } or { Status: not (WriteStatus.Succeeded or WriteStatus.NotFound) }))
+                    {
+                        failedDocuments.Add(Describe(target));
+                        failures.Add(target.Result);
+                    }
                 }
 
                 // The update callback of the caller cancelled the patch.
@@ -1093,7 +1162,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
         catch (Exception ex)
         {
-            LogFailuresBefore(ex, failedDocuments.Zip(failures, (d, f) => (d.Id, f.Error)), total);
+            LogFailuresBefore(ex, failedDocuments.Zip(failures, (d, r) => (d.Id, r)), total);
             exception = ExceptionDispatchInfo.Capture(ex);
         }
 

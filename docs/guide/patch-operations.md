@@ -197,6 +197,8 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
 `ActionPatch` fetches the document, applies the lambda, and saves it. For true partial updates without fetching, use `PartialPatch` or `ScriptPatch`.
 :::
 
+`ActionPatch` is the only patch type that runs the repository's `ValidateAndThrowAsync`. See [ActionPatch Validation](/guide/validation#actionpatch-validation).
+
 ## Return Values
 
 All `PatchAsync` overloads return status information:
@@ -302,7 +304,7 @@ await repository.PatchAsync(ids, new PartialPatch(new { Department = "Engineerin
 await repository.PatchAsync(ids, new ScriptPatch("ctx._source.reviewCount++"));
 ```
 
-Each document is patched once, even if its ID is listed twice. A document that fails doesn't stop the others: they are patched, invalidated in the cache and notified, and then the call throws an exception that names the failed IDs. See [Error Handling](#error-handling). An event handler that throws doesn't stop the other batches either. Its exception is logged, and it only reaches the caller when every document was patched. If the patch itself throws, for example in an `ActionPatch` callback, nothing in that batch is written and the call stops. The call also stops when Elasticsearch still rejects documents (429 or 503) after all retries, and reports the documents it didn't send as rejected too. For a `ScriptPatch` with a default pipeline, it stops as soon as Elasticsearch doesn't answer.
+Each document is patched once, even if its ID is listed twice. A document that fails doesn't stop the others: they are patched, invalidated in the cache and notified, and then the call throws an exception that names the failed IDs. See [Error Handling](#error-handling). An event handler that throws doesn't stop the other batches either. Its exception is logged, and it only reaches the caller when every document was patched. If the patch itself throws, for example in an `ActionPatch` callback, or if an `ActionPatch` leaves a document invalid, nothing in that batch is written, except by an earlier attempt, and the call stops. The call also stops when Elasticsearch still rejects documents (429, 503 or a write block) after all retries, and reports the documents it didn't send as rejected too. For a `ScriptPatch` with a default pipeline, it stops as soon as Elasticsearch doesn't answer.
 
 **Changed behavior:** `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch` used to skip IDs that don't exist. They now throw `DocumentNotFoundException` after the other documents are patched.
 
@@ -355,7 +357,7 @@ await repository.PatchAllAsync(
 - A document that was removed after the search found it is skipped. When its index or the daily alias is missing, that is a failure.
 - Each document is patched through the alias, so a reindex that ends in the meantime doesn't lose the patch. When the query names indexes, as in `q => q.Index("logs-v2-2025.12.01")`, the document is patched in the index where it was found.
 - The call stops when Elasticsearch still rejects documents (429, 503 or a write block) after all retries.
-- The call also stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match. Everything that was written before stays patched. That can include documents on the same page when the patch only throws on a retry after a conflict.
+- The call also stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match, and when an `ActionPatch` leaves a document invalid. Everything that was written before stays patched. That can include documents on the same page when that only happens on a retry after a conflict.
 - An `UpdateCallback` or an event handler that throws `OperationCanceledException` stops the call after the current page. Any other exception of the callback is only logged.
 - An event handler that throws anything else doesn't stop the other pages. Its exception is logged, and it only reaches the caller when every document was patched.
 - The query isn't checked again when a document changes between the search and the write.
@@ -383,6 +385,9 @@ await repository.PatchAsync(id, patch, o => o.SkipVersionCheck());
 
 // Change the conflict retry budget (default 10)
 await repository.PatchAsync(id, patch, o => o.Retry(3));
+
+// Skip document validation (only ActionPatch validates)
+await repository.PatchAsync(id, patch, o => o.SkipValidation());
 
 // Disable notifications
 await repository.PatchAsync(id, patch, o => o.Notifications(false));
@@ -581,14 +586,14 @@ catch (VersionConflictDocumentException ex)
 
 All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConflictDocumentException` (HTTP 409). Other Elasticsearch errors produce a `DocumentException`.
 
-`PatchAsync(ids)` and `PatchAllAsync` throw one exception after they have patched the documents they can. For `PatchAsync(ids)` it is a `DocumentNotFoundException` only when every failed ID is missing. `Ids` then holds the missing IDs, and `Id` is only set when there is exactly one. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind.
+`PatchAsync(ids)` and `PatchAllAsync` throw one exception after they have patched the documents they can. For `PatchAsync(ids)` it is a `DocumentNotFoundException` only when every failed ID is missing. `Ids` then holds the missing IDs, and `Id` is only set when there is exactly one. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind. A patch that throws or leaves a document invalid stops the call instead: the caller gets that exception. The document it stopped at is logged as a warning, and the other failed or missing documents as an error.
 
 | Patch Type | 404 (Not Found) | 409 (Version Conflict) | Notes |
 |------------|-----------------|------------------------|-------|
 | `PartialPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict` (with a default pipeline: get, merge, index) |
 | `ScriptPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Update API with `retry_on_conflict`; thrown only after the server-side retries run out |
 | `JsonPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies patch, then indexes |
-| `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, then indexes |
+| `ActionPatch` | `DocumentNotFoundException` | `VersionConflictDocumentException` | Fetches document, applies lambda, validates, then indexes. Also throws what `ValidateAndThrowAsync` throws |
 
 ::: tip
 `ScriptPatch` and `PartialPatch` execute on the Elasticsearch node via the Update API. On a conflict, Elasticsearch re-applies them to the latest document up to `o.Retry(n)` times (default 10) without a round trip. `JsonPatch` and `ActionPatch` perform a client-side fetch-mutate-index cycle. On a conflict the whole cycle runs again with a fresh fetch (see [Automatic Retry Behavior](#automatic-retry-behavior)).
@@ -613,7 +618,7 @@ These rules are the same for one ID, for several and for `PatchAllAsync`. Only a
 - Version conflicts are retried. The Update API retries them on the server, the other patches read the document again and patch the new version.
 - Patches that Elasticsearch rejects because of load (429 or 503) or because the index is blocked for writes are retried, and so are documents that couldn't be read.
 - After a timeout, a lost response or a 502, the repository doesn't send the patch again, because it may have been applied. It throws `DocumentException`. Read the document again to see whether a patch like `e => e.Count++` was applied.
-- An `ActionPatch` callback that throws runs once. The patch isn't retried.
+- An `ActionPatch` callback that throws runs once. The patch isn't retried. The same goes for a validation failure.
 - When the Elasticsearch client is configured with several nodes, it sends a failed request to the next node itself. A JsonPatch, ActionPatch or pipeline PartialPatch of an `IVersioned` entity is still applied once: the second node reports a conflict, and the repository throws `DocumentException` because the conflict can be with its own write. A script like `ctx._source.count++` can run twice.
 
 ## Performance Considerations

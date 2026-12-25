@@ -144,6 +144,35 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query) => throw new InvalidOperationException("Cache is down");
     }
 
+    private sealed class ValidatingEmployeeRepository : EmployeeRepository
+    {
+        private readonly Action<Employee> _validate;
+
+        public ValidatingEmployeeRepository(MyAppElasticConfiguration configuration, Action<Employee> validate, string? pipelineId = null) : base(configuration)
+        {
+            _validate = validate;
+            DefaultPipeline = pipelineId;
+        }
+
+        protected override Task ValidateAndThrowAsync(Employee document)
+        {
+            _validate(document);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>Requires a field that its reads leave out by default.</summary>
+    private sealed class RequiredCompanyLogEventRepository(MyAppElasticConfiguration configuration) : DailyLogEventWithCompanyDefaultExcludeRepository(configuration)
+    {
+        public int Validations { get; private set; }
+
+        protected override Task ValidateAndThrowAsync(LogEvent document)
+        {
+            Validations++;
+            return document.CompanyId is null ? throw new DocumentValidationException("Company is required") : Task.CompletedTask;
+        }
+    }
+
     [Theory]
     [InlineData(PatchType.Action, false)]
     [InlineData(PatchType.Json, false)]
@@ -2014,6 +2043,307 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.All((await _pipelineRepository.GetAllAsync()).Documents, e => Assert.Equal("patched", e.Name));
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    public async Task PatchAsync_WhenActionMakesDocumentInvalid_ThrowsWithoutWritingOrRetrying(int count, bool byQuery)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var validated = new List<string>();
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
+        {
+            validated.Add(e.Id);
+            if (e.Id == employees[^1].Id)
+                throw new DocumentValidationException($"{e.Name} is not valid");
+        });
+
+        var patch = new ActionPatch<Employee>(e =>
+        {
+            if (e.Name is "employee 2")
+                return false;
+
+            e.Name = "patched";
+            return true;
+        });
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentValidationException>(() => PatchAsync(repository, employees, patch, byQuery));
+
+        // Assert: the unmodified document isn't validated
+        Assert.Equal("patched is not valid", exception.Message);
+        Assert.Equal(employees.Where(e => e.Name is not "employee 2").Select(e => e.Id), validated);
+        Assert.Equal(count is 1 ? 0 : 1, Log.LogEntries.Count(l => l.LogLevel is LogLevel.Warning && l.Message.Contains(employees[^1].Id)));
+        var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
+        Assert.Equal(employees.Select(e => e.Name), stored.Select(e => e.Name).Order());
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task PatchAsync_WhenDocumentIsSavedDuringValidation_ValidatesTheNewVersion(int count, bool byQuery)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var validatedCompanies = new List<string?>();
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
+        {
+            if (e.Id != employees[0].Id)
+                return;
+
+            validatedCompanies.Add(e.CompanyName);
+            if (validatedCompanies.Count is 1)
+                SaveConcurrently(e.Id, "concurrent");
+        });
+
+        // Act
+        long modified = await PatchAsync(repository, employees, Set(PatchType.Action, "name", "patched"), byQuery);
+
+        // Assert
+        Assert.Equal(count, modified);
+        Assert.Equal([employees[0].CompanyName, "concurrent"], validatedCompanies);
+        var stored = await _employeeRepository.GetByIdAsync(employees[0].Id, o => o.Cache(false));
+        Assert.Equal("patched", stored?.Name);
+        Assert.Equal("concurrent", stored?.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task PatchAsync_WithInvalidDocuments_OnlyValidatesActionPatchesUnlessSkipped(int count, bool byQuery)
+    {
+        // Arrange: with a pipeline, the repository also applies partial patches itself
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, _ => throw new DocumentValidationException("Invalid"), PipelineId);
+        var patch = Set(PatchType.Action, "name", "patched");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentValidationException>(() => PatchAsync(repository, employees, patch, byQuery));
+        Assert.Equal(count, await PatchAsync(repository, employees, patch, byQuery, o => o.SkipValidation()));
+        Assert.Equal(0, await PatchAsync(repository, employees, new ActionPatch<Employee>(_ => false), byQuery));
+        Assert.Equal(count, await PatchAsync(repository, employees, Set(PatchType.Json, "name", "patched"), byQuery));
+        Assert.Equal(count, await PatchAsync(repository, employees, Set(PatchType.Partial, "name", "patched"), byQuery));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAsync_WhenDocumentIsInvalidAfterConflict_ReportsTheWrittenDocuments(bool byQuery)
+    {
+        // Arrange
+        var employees = NewEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency().Cache());
+        int validations = 0;
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
+        {
+            if (e.Id != employees[1].Id)
+                return;
+
+            if (++validations is 2)
+                throw new DocumentValidationException("Invalid");
+
+            SaveConcurrently(e.Id, "concurrent");
+        });
+        _notified.Clear();
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => PatchAsync(repository, employees, Set(PatchType.Action, "name", "patched"), byQuery));
+
+        // Assert
+        Assert.Equal(2, validations);
+        Assert.Equal([employees[0].Id], _notified);
+        Assert.Equal("patched", (await _employeeRepository.GetByIdAsync(employees[0].Id, o => o.Cache()))?.Name);
+        Assert.Equal("concurrent", (await _employeeRepository.GetByIdAsync(employees[1].Id, o => o.Cache()))?.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAsync_WhenDocumentIsInvalidAfterAnotherFailed_LogsTheFailure(bool byQuery)
+    {
+        // Arrange: the first document fails, and the second one conflicts and is invalid when it is patched again
+        var employees = NewEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"index":{"_index":"employees","_id":"{{employees[0].Id}}","status":400,"error":{"type":"document_parsing_exception","reason":"Bad name"} } },
+              {"index":{"_index":"employees","_id":"{{employees[1].Id}}","status":409,"error":{"type":"version_conflict_engine_exception","reason":"conflict"} } }
+            ]}
+            """);
+        int validations = 0;
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, _ =>
+        {
+            if (++validations is 3)
+                throw new DocumentValidationException("Invalid");
+        });
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => PatchAsync(repository, employees, Set(PatchType.Action, "name", "patched"), byQuery));
+
+        // Assert
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[0].Id) && l.Message.Contains("Bad name"));
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task PatchAsync_WhenValidationLosesItsConnection_StopsWithTheOriginalException(int count, bool byQuery)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        int validations = 0;
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
+        {
+            validations++;
+            _invoker.DropResponse(HttpMethod.GET, "/_doc/");
+            _faultConfiguration.Client.GetAsync<Employee>("employees", e.Id).GetAwaiter().GetResult();
+        });
+
+        // Act
+        await Assert.ThrowsAsync<UnexpectedTransportException>(() => PatchAsync(repository, employees, Set(PatchType.Action, "name", "patched"), byQuery, o => o.PageLimit(1)));
+
+        // Assert
+        Assert.Equal(1, validations);
+        var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
+        Assert.Equal(employees.Select(e => e.Name), stored.Select(e => e.Name).Order());
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, 1, false, 0)]
+    [InlineData(PatchType.Action, 2, false, 1)]
+    [InlineData(PatchType.Action, 1, true, 1)]
+    [InlineData(PatchType.Action, 2, true, 1)]
+    [InlineData(PatchType.Json, 1, false, 0)]
+    [InlineData(PatchType.Json, 2, false, 1)]
+    [InlineData(PatchType.Json, 1, true, 1)]
+    [InlineData(PatchType.Json, 2, true, 1)]
+    public async Task PatchAsync_WhenPatchThrows_LogsTheDocumentUnlessPatchedByItsId(PatchType patchType, int count, bool byQuery, int expectedEntries)
+    {
+        // Arrange: only the last document has another name
+        var employees = NewEmployees(count);
+        employees[^1].Name = "other";
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        IPatchOperation patch = patchType is PatchType.Json
+            ? new JsonPatch(new PatchDocument(new TestOperation { Path = "/name", Value = "employee 1" }))
+            : new ActionPatch<Employee>(e => e.Age = e.Name is "employee 1" ? 40 : throw new InvalidOperationException("Not employee 1"));
+
+        // Act
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => PatchAsync(_employeeRepository, employees, patch, byQuery));
+
+        // Assert
+        var entries = Log.LogEntries.Where(l => l.LogLevel >= LogLevel.Warning && l.Message.Contains(employees[^1].Id)).ToList();
+        Assert.Equal(expectedEntries, entries.Count);
+        Assert.All(entries, l => Assert.Same(exception, l.Exception));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PatchAsync_WhenPatchStopsAndAnotherDocumentCannotBeRead_LogsTheFailure(bool byQuery, bool actionThrows)
+    {
+        // Arrange
+        var employees = NewEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        _invoker.Respond(HttpMethod.POST, "/_mget", 200, $$"""
+            {"docs":[
+              {"_index":"employees","_id":"{{employees[0].Id}}","found":true,"_version":1,"_seq_no":1,"_primary_term":1,"_source":{"id":"{{employees[0].Id}}","name":"employee 1"} },
+              {"_index":"employees","_id":"{{employees[1].Id}}","error":{"type":"no_shard_available_action_exception","reason":"no shard"} }
+            ]}
+            """);
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, _ => throw new DocumentValidationException("Invalid"));
+        var patch = new ActionPatch<Employee>(e => e.Name = actionThrows ? throw new DocumentValidationException("Invalid") : "patched");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => PatchAsync(repository, employees, patch, byQuery));
+
+        // Assert
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[1].Id) && l.Message.Contains("no shard"));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(11)]
+    public async Task PatchAsync_WhenDocumentIsInvalidAndOthersAreMissing_LogsTheMissingIds(int missing)
+    {
+        // Arrange
+        var employees = NewEmployees(missing + 2);
+        await _employeeRepository.AddAsync(employees.Skip(missing), o => o.ImmediateConsistency());
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
+        {
+            if (e.Id == employees[^1].Id)
+                throw new DocumentValidationException("Invalid");
+        });
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => repository.PatchAsync(GetIds(employees), Set(PatchType.Action, "name", "patched")));
+
+        // Assert
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains($"after {missing} of {employees.Count} documents") && l.Message.Contains($"{employees[0].Id} (NotFound)"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAsync_WhenDocumentInLaterBatchIsInvalid_ReportsEarlierBatchesAndStops(bool byQuery)
+    {
+        // Arrange
+        var employees = NewEmployees(3);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency().Cache());
+        using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
+        {
+            if (e.Id == employees[1].Id)
+                throw new DocumentValidationException("Invalid");
+        });
+        int changes = 0;
+        repository.DocumentsChanged.AddSyncHandler((_, _) =>
+        {
+            changes++;
+            throw new NotSupportedException();
+        });
+
+        // Act
+        await Assert.ThrowsAsync<DocumentValidationException>(() => PatchAsync(repository, employees, Set(PatchType.Action, "name", "patched"), byQuery, o => o.PageLimit(1)));
+
+        // Assert
+        Assert.Equal(1, changes);
+        var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache());
+        Assert.Equal(["employee 2", "employee 3", "patched"], stored.Select(e => e.Name).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAsync_WithExcludedFields_ValidatesTheCompleteDocument(bool byQuery)
+    {
+        // Arrange
+        using var repository = new RequiredCompanyLogEventRepository(_faultConfiguration);
+        var logs = new List<LogEvent> { LogEventGenerator.Generate(companyId: "company"), LogEventGenerator.Generate(companyId: "company") };
+        await _logRepository.AddAsync(logs, o => o.ImmediateConsistency());
+        var patch = Set(PatchType.Action, "message", "patched");
+
+        // Act
+        long modified = byQuery
+            ? await repository.PatchAllAsync(q => q.Company("company").Exclude(l => l.CompanyId), patch)
+            : await repository.PatchAsync(GetIds(logs), patch);
+
+        // Assert
+        Assert.Equal(2, modified);
+        Assert.Equal(2, repository.Validations);
+        var stored = await _logRepository.GetByIdsAsync(GetIds(logs), o => o.Cache(false));
+        Assert.All(stored, l => Assert.Equal(("patched", "company"), (l.Message, l.CompanyId)));
+    }
+
     /// <summary>The next update by query finds the added document and conflicts with the save.</summary>
     private async Task<Employee> AddThenSaveUnsearchableAsync()
     {
@@ -2054,6 +2384,11 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
             return await repository.PatchAsync(documents[0].Id, patch, options) ? 1 : 0;
 
         return await repository.PatchAsync(GetIds(documents), patch, options);
+    }
+
+    private static Task<long> PatchAsync(EmployeeRepository repository, IReadOnlyList<Employee> employees, IPatchOperation patch, bool byQuery, CommandOptionsDescriptor<Employee>? options = null)
+    {
+        return byQuery ? repository.PatchAllAsync(q => q, patch, options) : PatchAsync(repository, employees, patch, options);
     }
 
     private void SaveConcurrently(string id, string companyName)

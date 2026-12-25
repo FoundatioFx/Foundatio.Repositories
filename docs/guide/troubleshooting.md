@@ -510,7 +510,7 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 | `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists, and no document in the call failed for another reason | No — remove the existing document or use `SaveAsync` |
 | `VersionConflictDocumentException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` / `PatchAllAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
 | `DocumentNotFoundException` | `PatchAsync` when a target document doesn't exist (HTTP 404). With several IDs, the others are patched first | No — verify the document ID |
-| `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
+| `DocumentValidationException` | `AddAsync`, `SaveAsync` or an `ActionPatch` when document validation fails | No — fix the document data |
 | `DocumentVersioningNotSupportedException` | `SaveAsync` / `RemoveAsync(document)` with a document from an add, save or search on an index with sequence numbers disabled, or `PatchAsync` / `PatchAllAsync` there with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` | No — see [Indexes Without Sequence Numbers](/guide/versioning#indexes-without-sequence-numbers-elasticsearch-9-4) |
 | `DocumentException` | Other Elasticsearch errors not covered above | Depends on the underlying cause |
 
