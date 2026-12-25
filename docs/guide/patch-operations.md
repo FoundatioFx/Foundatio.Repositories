@@ -203,7 +203,7 @@ All `PatchAsync` overloads return status information:
 
 - **`PatchAsync(Id, ...)`** returns `Task<bool>` -- `true` if the document was modified, `false` if the operation was treated as a no-op.
   - For `PartialPatch`, Elasticsearch's automatic noop detection reports `false` when the update does not change any field values (e.g., setting a field to its current value). However, models implementing `IHaveDates` have `UpdatedUtc` injected automatically on partial updates, so most `PartialPatch` calls will return `true` unless date tracking is disabled or the caller explicitly supplies an `UpdatedUtc` value that does not change.
-  - For `ScriptPatch`, the operation is only a no-op when the script explicitly sets `ctx.op = 'none'`; simply reassigning the same value in a script is treated as a modification by Elasticsearch. The automatic date tracking script is appended after your script, but Elasticsearch evaluates `ctx.op` at the end of execution — so `ctx.op = 'none'` correctly prevents the write even with the appended timestamp assignment.
+  - For `ScriptPatch`, the operation is only a no-op when the script explicitly sets `ctx.op = 'noop'`; simply reassigning the same value in a script is treated as a modification by Elasticsearch. The automatic date tracking script is appended after your script, but Elasticsearch evaluates `ctx.op` at the end of execution — so `ctx.op = 'noop'` correctly prevents the write even with the appended timestamp assignment.
   - For `ActionPatch`, noop detection depends on the overload used. The `Func<T, bool>` overload respects the return value — `false` skips the Elasticsearch write entirely (no Index API call, no date tracking, no cache invalidation). The document is still fetched and the delegate executes, but the reindex step is avoided. The `Action<T>` overload always assumes the document was modified. Empty actions (no callbacks) return `false`.
   - For `JsonPatch`, operations always return `true` (the get-modify-reindex pattern always writes). Empty operations (no patches) return `false`.
 - **`PatchAsync(Ids, ...)`** returns `Task<long>` -- the number of documents actually modified (excludes no-ops as reported by the backend).
@@ -213,14 +213,14 @@ Errors (document not found, version conflicts) throw exceptions rather than retu
 
 ::: warning Noop Detection Limitations
 - **Date tracking**: Models implementing `IHaveDates` have `UpdatedUtc` set automatically on partial updates. This injected timestamp change means `PartialPatch` will almost always report `true` even when no other field values changed.
-- **Script patches**: Elasticsearch does not detect noops for script-based updates automatically. Your script must explicitly set `ctx.op = 'none'` to signal a no-op. See [Script Noop Example](#script-noop-example) below.
+- **Script patches**: Elasticsearch does not detect noops for script-based updates automatically. Your script must explicitly set `ctx.op = 'noop'` to signal a no-op. Don't use `ctx.op = 'none'`: Elasticsearch rejects it in an update by query, which `PatchAllAsync` uses on a repository without a cache. See [Script Noop Example](#script-noop-example) below.
 - **JsonPatch**: Uses a get-modify-reindex pattern (Index API), so a write always occurs and `true` is always returned.
 - **ActionPatch (`Action<T>`)**: The `Action<T>` overload always assumes the document was modified. Use the `Func<T, bool>` overload and return `false` from your function to skip the reindex step for unchanged documents.
 :::
 
 ### Script Noop Example
 
-Use `ctx.op = 'none'` in your Painless script to conditionally skip the update. Elasticsearch evaluates `ctx.op` after the entire script executes, so placing it anywhere in the script works — even when automatic date tracking appends a timestamp assignment.
+Use `ctx.op = 'noop'` in your Painless script to conditionally skip the update. Elasticsearch evaluates `ctx.op` after the entire script executes, so placing it anywhere in the script works — even when automatic date tracking appends a timestamp assignment.
 
 > **Note:** Painless uses `==` for equality comparison (Java-style), not `===` (JavaScript-style). The `===` operator is not valid in Painless.
 
@@ -229,7 +229,7 @@ Use `ctx.op = 'none'` in your Painless script to conditionally skip the update. 
 bool modified = await repository.PatchAsync(id, new ScriptPatch(
     """
     if (ctx._source.status == params.newStatus) {
-        ctx.op = 'none';
+        ctx.op = 'noop';
     } else {
         ctx._source.status = params.newStatus;
     }
@@ -249,7 +249,7 @@ long modifiedCount = await repository.PatchAsync(
     new ScriptPatch(
         """
         if (ctx._source.status == params.newStatus) {
-            ctx.op = 'none';
+            ctx.op = 'noop';
         } else {
             ctx._source.status = params.newStatus;
         }
@@ -659,7 +659,7 @@ await repository.PatchAsync(id, new ScriptPatch("ctx._source.name = 'Changed';")
 // EntityChanged { Type = "Employee", Id = "<id>", ChangeType = Saved }
 ```
 
-No-op patches (e.g., `ScriptPatch` with `ctx.op = 'none'`, `ActionPatch` returning `false`, or empty operations) do **not** send notifications.
+No-op patches (e.g., `ScriptPatch` with `ctx.op = 'noop'`, `ActionPatch` returning `false`, or empty operations) do **not** send notifications.
 
 ::: warning DocumentsChanged fires with an empty document list
 For `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch`, the `DocumentsChanged` event fires but `args.Documents` is **empty** because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) provides the full document in `DocumentsChanged`. Bulk operations (`PatchAllAsync` and `PatchAsync(Ids)`) also fire `DocumentsChanged` with an **empty** documents list. If your `DocumentsChanged` handler iterates over `args.Documents`, it will see zero items for all patch types except single-document `ActionPatch`.
@@ -667,7 +667,7 @@ For `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch`, the `DocumentsCha
 
 ### PatchAsync (Multi-ID)
 
-`PatchAsync(Ids, ...)` sends one `EntityChanged` message **per modified ID**. IDs that result in a noop (e.g., `ScriptPatch` with `ctx.op = 'none'`) or that failed are excluded:
+`PatchAsync(Ids, ...)` sends one `EntityChanged` message **per modified ID**. IDs that result in a noop (e.g., `ScriptPatch` with `ctx.op = 'noop'`) or that failed are excluded:
 
 ```csharp
 await repository.PatchAsync(new Ids(id1, id2, id3), new ScriptPatch("ctx._source.name = 'Changed';"));

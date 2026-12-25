@@ -529,7 +529,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             b.Refresh(options.GetRefreshMode(DefaultConsistency));
             foreach (var target in targets)
             {
-                // ScriptPatch: noop detection requires the script to explicitly set ctx.op = 'none'.
+                // ScriptPatch: noop detection requires the script to explicitly set ctx.op = 'noop'.
                 // Simply reassigning the same value is treated as a modification by Elasticsearch.
                 if (operation is ScriptPatch scriptOperation)
                     b.Update<T>(u =>
@@ -539,7 +539,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                           .Script(s => s.Source(scriptOperation.Script).Params(scriptOperation.Params))
                           .RetriesOnConflict(options.GetRetryCount());
 
-                        if (target.Id.Routing != null)
+                        if (target.Id.Routing is not null)
                             u.Routing(target.Id.Routing);
                     });
                 // PartialPatch: Elasticsearch's detect_noop (enabled by default) reports noop when no
@@ -553,7 +553,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                             .Doc(partialOperation.Document)
                             .RetriesOnConflict(options.GetRetryCount());
 
-                        if (target.Id.Routing != null)
+                        if (target.Id.Routing is not null)
                             u.Routing(target.Id.Routing);
                     });
             }
@@ -578,7 +578,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
             WaitForCompletion = true
         };
-        if (target.Id.Routing != null)
+        if (target.Id.Routing is not null)
             request.Routing = new Elastic.Clients.Elasticsearch.Routing(target.Id.Routing);
 
         var response = await _client.UpdateByQueryAsync(request).AnyContext();
@@ -2562,7 +2562,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         // Date tracking is appended AFTER the user's script. This is safe for noop detection
         // because ES evaluates ctx.op after the entire script executes — if the user set
-        // ctx.op = 'none', the write is skipped regardless of source modifications.
+        // ctx.op = 'noop', the write is skipped regardless of source modifications.
         return new ScriptPatch($"{script.Script} {scriptSuffix}") { Params = patchParams };
     }
 
