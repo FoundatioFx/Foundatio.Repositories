@@ -138,6 +138,7 @@ IReadOnlyRepository<T>
 - **`PatchAllAsync` ScriptPatch without cache can skip documents**: It uses update-by-query with `conflicts=proceed`; documents modified concurrently are skipped and only a warning is logged.
 - **Register repositories as singletons**: Repository instances maintain internal state (index configuration, cache references).
 - **`SystemFilter` is combined with the query by AND**: A document must match both, also in `PatchAllAsync` and `RemoveAllAsync`. For options that aren't conditions, such as the sort or `Index`, the system filter wins. Child and parent queries ignore system filters. In a `BeforeQuery` handler, add conditions with `FieldEquals`: `FilterExpression` and `SearchExpression` replace the ones of the caller and the system filter, and `Id` adds IDs. Details in `docs/guide/querying.md`.
+- **IDs are case-sensitive**: `emp-1` and `EMP-1` are different documents, also in `.Id(...)`, `.ExcludedId(...)` and the sets that `GetIds()` and `GetExcludedIds()` return.
 - **`FieldEquals` with multiple values is OR**: `.FieldEquals(e => e.Field, "A", "B")` produces an OR filter, not AND.
 - **`FieldContains` is token matching, NOT wildcard**: `FieldContains(f => f.Name, "Er")` will NOT match "Eric". Use `FilterExpression("field:pattern*")` for prefix/wildcard matching.
 - **`FieldNot` is AND-NOT**: Multiple conditions inside `FieldNot` mean NOT A AND NOT B. For NOT (A AND B), nest `FieldAnd` inside `FieldNot`.
