@@ -543,7 +543,7 @@ catch (VersionConflictDocumentException ex)
 `AddAsync`, `SaveAsync` and `RemoveAsync` retry documents that Elasticsearch rejected, up to `o.Retry(n)` times (default 10):
 
 - **HTTP 429** (Too Many Requests) — retried with exponential backoff
-- **HTTP 503** (Service Unavailable) — retried with exponential backoff if Elasticsearch reported it. The repository doesn't retry a 503 from a gateway or proxy, because the write may have been applied. The Elasticsearch client does send it to the next node when it is configured with several nodes
+- **HTTP 503** (Service Unavailable) — retried with exponential backoff if Elasticsearch reported it. The repository doesn't retry a 503 from a gateway or proxy, because the write may have been applied. See [Gateway errors and lost responses on writes](#gateway-errors-and-lost-responses-on-writes)
 - **HTTP 403** (Forbidden) — retried with exponential backoff only if the index is blocked for writes (`index.blocks.write`) and the write doesn't check a version. Missing permissions and other blocks are **not** retried
 - **HTTP 409** (Version Conflict) — **not** retried; the caller must handle conflict resolution
 - `DuplicateDocumentException` — **not** retried
@@ -553,6 +553,17 @@ The first retry is always sent, the others only start within 30 seconds of the f
 ::: info Reindex task-status polling uses its own backoff
 This resilience policy covers the initial reindex kickoff request. Once reindexing has started, progress is monitored by repeatedly polling the Elasticsearch task status API, which is a plain "did this succeed" response rather than a thrown exception — so it isn't covered by the policy above. That polling loop has its own dedicated exponential backoff (1 second, doubling up to a 30 second cap, with +/-25% jitter so concurrent reindex operations failing for the same reason don't retry in lockstep) on failure. See [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) for the scenario this protects against.
 :::
+
+### Gateway Errors and Lost Responses on Writes
+
+When a gateway or proxy answers a write with 502, 503 or 504, or the connection drops before the response arrives, Elasticsearch may already have applied the write. The Elasticsearch client normally sends such a request again to the next node. Repositories turn that off for writes, because it can run a script twice, or report a save that worked as a version conflict. The write is sent once and the call throws a `DocumentException`. It also throws one when the connection drops in the middle of the response.
+
+- Read the document again before you repeat the write.
+- Reads still move on to the next node. So does a write when the client couldn't connect, because nothing was sent. A connect timeout that you set on your own HTTP handler doesn't count as that, because .NET reports it like any other timeout.
+- Removing a single document still moves on too, because a repeated delete does no harm.
+- A 503 that Elasticsearch itself reports, for example from a node that hasn't joined its cluster yet, isn't sent to the next node either. Adds, saves, removes and patches by ID are [retried by the repository](#transient-error-retries) instead. Update and delete by query throw.
+- Requests you send yourself through `configuration.Client` and reindexing keep the client's behavior.
+- If `CreateElasticClient` returns a subclass of `ElasticsearchClient`, repositories can't turn it off, and a patch can be applied twice. The repository logs a warning.
 
 ## Aggregation Warnings
 

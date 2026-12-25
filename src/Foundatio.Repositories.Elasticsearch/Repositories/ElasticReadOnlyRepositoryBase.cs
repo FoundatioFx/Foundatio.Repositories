@@ -70,10 +70,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             _isDeletedField = new Lazy<Field>(() => new Field(InferField(d => ((ISupportSoftDeletes)d).IsDeleted) ?? "isDeleted"));
             _requiredFields.Add(_isDeletedField);
         }
-        _lazyClient = new Lazy<ElasticsearchClient>(() => index.Configuration.Client);
 
         SetCacheClient(index.Configuration.Cache);
         _logger = index.Configuration.LoggerFactory.CreateLogger(GetType());
+        _lazyClient = new Lazy<ElasticsearchClient>(() => WriteOnceTransport.Wrap(index.Configuration.Client, _logger));
 
         _resiliencePolicyProvider = index.Configuration.ResiliencePolicyProvider;
         _resiliencePolicy = _resiliencePolicyProvider.GetPolicy([GetType()], fallback => fallback.WithUnhandledException<DocumentNotFoundException>().WithUnhandledException<DuplicateDocumentException>().WithUnhandledException<DocumentVersioningNotSupportedException>(), _logger, ElasticIndex.Configuration.TimeProvider);

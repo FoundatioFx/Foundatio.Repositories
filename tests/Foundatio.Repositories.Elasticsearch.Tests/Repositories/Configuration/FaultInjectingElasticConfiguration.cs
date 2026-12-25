@@ -29,9 +29,15 @@ public sealed class FaultInjectingElasticConfiguration(IQueue<WorkItemData> work
     /// <summary>Gives the client a second address of the test cluster, so it sends a request that fails on one node to the other.</summary>
     public bool HasTwoNodes { get; init; }
 
+    /// <summary>A node that the client tries before the test cluster.</summary>
+    public Uri? FirstNode { get; init; }
+
     protected override NodePool CreateConnectionPool()
     {
         var pool = base.CreateConnectionPool();
+        if (FirstNode is not null)
+            return new StaticNodePool([FirstNode, pool.Nodes.First().Uri], randomize: false);
+
         if (!HasTwoNodes)
             return pool;
 
