@@ -24,4 +24,6 @@ public class ReindexIncompleteException : RepositoryException
 
     /// <summary>Why the reindex did not complete.</summary>
     public string Reason { get; }
+
+    internal bool MayHaveMovedAliases { get; init; }
 }

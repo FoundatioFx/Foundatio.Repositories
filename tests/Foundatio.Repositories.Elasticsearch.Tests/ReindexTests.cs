@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
@@ -1617,6 +1618,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Equal(["age35"], await GetIdsAsync(alias));
         Assert.Equal(["age25", "age35"], await GetIdsAsync(version2Index.Name));
         Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains(alias) && l.Message.Contains("\"prefix\""));
         Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
     }
 
@@ -1741,6 +1743,34 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Empty(await GetAliasDefinitionsAsync(version2Index.VersionedName));
     }
 
+    [Fact]
+    public async Task ReindexAsync_WithPathAndQueryStringInClientSettings_MovesAliases()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+
+        var node = _client.ElasticsearchClientSettings.NodePool.Nodes.First().Uri;
+        var requestInvoker = new HttpRequestInvoker((handler, _) => new GatewayHandler(handler));
+        using var settings = new ElasticsearchClientSettings(new SingleNodePool(new Uri(node, "/gateway")), requestInvoker)
+            .GlobalQueryStringParameters(new NameValueCollection { ["human"] = "true" });
+        var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer, _logger);
+
+        // Act
+        await reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1));
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+    }
+
     private async Task AssertReindexKeepsAliasDefinitionsAsync(IIndex version1Index, IIndex version2Index, string oldIndex, string newIndex, DateTime createdUtc)
     {
         string companyId = ObjectId.GenerateNewId().ToString();
@@ -1851,6 +1881,21 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         _logger.LogRequest(response);
         Assert.True(response.IsValidResponse, response.GetErrorMessage());
         return response.Count;
+    }
+
+    /// <summary>Only forwards requests that have the path and the query string of the client settings.</summary>
+    private sealed class GatewayHandler(HttpMessageHandler innerHandler) : DelegatingHandler(innerHandler)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = new UriBuilder(request.RequestUri!);
+            if (!uri.Path.StartsWith("/gateway/") || !uri.Query.Contains("human=true"))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request, Content = new StringContent("not found") });
+
+            uri.Path = uri.Path["/gateway".Length..];
+            request.RequestUri = uri.Uri;
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 
     private sealed class FailedAliasLookupHandler(HttpMessageHandler innerHandler, string index) : DelegatingHandler(innerHandler)
