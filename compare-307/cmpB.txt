@@ -1,0 +1,60 @@
+--- seeded
+cmpd-v1-2026.11.28  created=8  docs=75  aliases=cmpd, cmpd-2026.11.28
+cmpd-v1-2026.12.22  created=8  docs=51  aliases=cmpd, cmpd-2026.12.22, cmpd-recent
+cmpd-v1-2026.12.23  created=8  docs=50  aliases=cmpd, cmpd-2026.12.23, cmpd-recent
+cmpf-v1  created=8  docs=1  aliases=cmpf
+cmpm-v1-2026.11  created=8  docs=61  aliases=cmpm, cmpm-2026.11
+cmpm-v1-2026.12  created=8  docs=60  aliases=cmpm, cmpm-2026.12
+cmpp  created=8  docs=100  aliases=cmpp-custom (filter)
+cmpv-v1  created=8  docs=2500  aliases=cmpv, cmpv-custom (filter)
+=== Solution B on 9.5.0, 1 node(s), 2500 documents in cmpv
+--- before
+cmpd-v1-2026.11.28  created=8  docs=75  aliases=cmpd, cmpd-2026.11.28
+cmpd-v1-2026.12.22  created=8  docs=51  aliases=cmpd, cmpd-2026.12.22, cmpd-recent
+cmpd-v1-2026.12.23  created=8  docs=50  aliases=cmpd, cmpd-2026.12.23, cmpd-recent
+cmpf-v1  created=8  docs=1  aliases=cmpf
+cmpm-v1-2026.11  created=8  docs=61  aliases=cmpm, cmpm-2026.11
+cmpm-v1-2026.12  created=8  docs=60  aliases=cmpm, cmpm-2026.12
+cmpp  created=8  docs=100  aliases=cmpp-custom (filter)
+cmpv-v1  created=8  docs=2500  aliases=cmpv, cmpv-custom (filter)
+report, still to recreate: cmpp, cmpv-v1, cmpd-v1-2026.11.28, cmpd-v1-2026.12.22, cmpd-v1-2026.12.23, cmpm-v1-2026.11, cmpm-v1-2026.12, cmpf-v1
+RecreateIndexesForMajorUpgradeAsync: ok [33.6s]
+--- after the upgrade
+cmpd-v1-2026.11.28  created=9  docs=75  aliases=cmpd, cmpd-2026.11.28
+cmpd-v1-2026.12.22  created=9  docs=51  aliases=cmpd, cmpd-2026.12.22, cmpd-recent
+cmpd-v1-2026.12.23  created=9  docs=50  aliases=cmpd, cmpd-2026.12.23, cmpd-recent
+cmpf-v1  created=9  docs=1  aliases=cmpf
+cmpm-v1-2026.11  created=9  docs=61  aliases=cmpm, cmpm-2026.11
+cmpm-v1-2026.12  created=9  docs=60  aliases=cmpm, cmpm-2026.12
+cmpp  created=9  docs=100  aliases=cmpp-custom (filter)
+cmpv-v1  created=9  docs=2500  aliases=cmpv, cmpv-custom (filter)
+report, still to recreate: none
+routed get: r3 [0.0s]
+filtered alias counts (1 is right): cmpv-custom 1, cmpp-custom 1 [0.0s]
+start application again: ok [0.3s]
+next custom field slot (2 is right): 2 [0.6s]
+later schema change to version 2: versioned is on 2 [10.7s]
+--- after the schema change
+cmpd-v2-2026.11.28  created=9  docs=75  aliases=cmpd, cmpd-2026.11.28
+cmpd-v2-2026.12.22  created=9  docs=51  aliases=cmpd, cmpd-2026.12.22, cmpd-recent
+cmpd-v2-2026.12.23  created=9  docs=50  aliases=cmpd, cmpd-2026.12.23, cmpd-recent
+cmpf-v1  created=9  docs=2  aliases=cmpf
+cmpm-v2-2026.11  created=9  docs=61  aliases=cmpm, cmpm-2026.11
+cmpm-v2-2026.12  created=9  docs=60  aliases=cmpm, cmpm-2026.12
+cmpp  created=9  docs=100  aliases=cmpp-custom (filter)
+cmpv-v2  created=9  docs=2500  aliases=cmpv, cmpv-custom
+retention, 10 days later (the partition from 25 days ago should go): ok [0.3s]
+--- after retention
+cmpd-v2-2026.12.22  created=9  docs=51  aliases=cmpd, cmpd-2026.12.22
+cmpd-v2-2026.12.23  created=9  docs=50  aliases=cmpd, cmpd-2026.12.23
+cmpf-v1  created=9  docs=2  aliases=cmpf
+cmpm-v2-2026.11  created=9  docs=61  aliases=cmpm, cmpm-2026.11
+cmpm-v2-2026.12  created=9  docs=60  aliases=cmpm, cmpm-2026.12
+cmpp  created=9  docs=100  aliases=cmpp-custom (filter)
+cmpv-v2  created=9  docs=2500  aliases=cmpv, cmpv-custom
+cmpp DeleteAsync: ok [0.1s]
+cmpv DeleteAsync: ok [0.1s]
+cmpd DeleteAsync: ok [0.1s]
+cmpm DeleteAsync: ok [0.1s]
+cmpf DeleteAsync: ok [0.1s]
+--- after DeleteAsync (nothing should be left)

@@ -1,0 +1,175 @@
+// Throwaway comparison for PR 307. Never commit.
+#pragma warning disable xUnit1051
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.IndexManagement;
+using Elastic.Transport;
+using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Models;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace Foundatio.Repositories.Elasticsearch.Tests;
+
+public class CDoc : IIdentity, IHaveDates { public string Id { get; set; } = ""; public string Name { get; set; } = ""; public DateTime CreatedUtc { get; set; } public DateTime UpdatedUtc { get; set; } }
+public sealed class CTime(TimeSpan offset) : TimeProvider { public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + offset; }
+
+public sealed class CConfig : ElasticConfiguration
+{
+    public static int Replicas = Int32.Parse(Environment.GetEnvironmentVariable("EXP_REPLICAS") ?? "0");
+    public CConfig(int version, ILoggerFactory log) : base(loggerFactory: log)
+    {
+        AddIndex(Plain = new CPlain(this)); AddIndex(Versioned = new CVersioned(this, version)); AddIndex(Daily = new CDaily(this, version)); AddIndex(Monthly = new CMonthly(this, version));
+        AddCustomFieldIndex("cmpf", Replicas);
+    }
+    public CPlain Plain { get; } public CVersioned Versioned { get; } public CDaily Daily { get; } public CMonthly Monthly { get; }
+    protected override NodePool CreateConnectionPool() => new SingleNodePool(new Uri(Environment.GetEnvironmentVariable("ELASTICSEARCH_URL")!));
+}
+public sealed class CPlain(IElasticConfiguration c) : Index<CDoc>(c, "cmpp") { public override void ConfigureIndex(CreateIndexRequestDescriptor i) { base.ConfigureIndex(i); i.Settings(s => s.NumberOfReplicas(CConfig.Replicas)); } }
+public sealed class CVersioned(IElasticConfiguration c, int v) : VersionedIndex<CDoc>(c, "cmpv", v) { public override void ConfigureIndex(CreateIndexRequestDescriptor i) { base.ConfigureIndex(i); i.Settings(s => s.NumberOfReplicas(CConfig.Replicas).NumberOfShards(3)); } }
+public sealed class CDaily : DailyIndex<CDoc>
+{
+    public CDaily(IElasticConfiguration c, int v) : base(c, "cmpd", v) { MaxIndexAge = TimeSpan.FromDays(30); AddAlias("cmpd-recent", TimeSpan.FromDays(3)); }
+    public Task EnsureAsync(DateTime d) => EnsureDateIndexAsync(d);
+    public override void ConfigureIndex(CreateIndexRequestDescriptor i) { base.ConfigureIndex(i); i.Settings(s => s.NumberOfReplicas(CConfig.Replicas)); }
+}
+public sealed class CMonthly(IElasticConfiguration c, int v) : MonthlyIndex<CDoc>(c, "cmpm", v)
+{
+    public Task EnsureAsync(DateTime d) => EnsureDateIndexAsync(d);
+    public override void ConfigureIndex(CreateIndexRequestDescriptor i) { base.ConfigureIndex(i); i.Settings(s => s.NumberOfReplicas(CConfig.Replicas)); }
+}
+
+public class ZzCompare(ITestOutputHelper output) : Foundatio.Xunit.TestWithLoggingBase(output)
+{
+    private static readonly HttpClient Http = new() { BaseAddress = new Uri(Environment.GetEnvironmentVariable("ELASTICSEARCH_URL")!), Timeout = TimeSpan.FromMinutes(10) };
+    private static readonly string Solution = Environment.GetEnvironmentVariable("EXP_SOLUTION") ?? "";
+    private static readonly int Big = Int32.Parse(Environment.GetEnvironmentVariable("EXP_DOCS") ?? "2500");
+    private static void Say(string s) => File.AppendAllText(Environment.GetEnvironmentVariable("EXP_OUT")!, s + "\n");
+
+    private static async Task<JsonNode> Es(string method, string path, string? body = null)
+    {
+        using var r = new HttpRequestMessage(new System.Net.Http.HttpMethod(method), path);
+        if (body is not null) r.Content = new StringContent(body, Encoding.UTF8, path.Contains("_bulk") ? "application/x-ndjson" : "application/json");
+        using var x = await Http.SendAsync(r);
+        string t = await x.Content.ReadAsStringAsync();
+        if (!x.IsSuccessStatusCode) throw new Exception($"{method} {path}: {(int)x.StatusCode} {t}");
+        return JsonNode.Parse(t)!;
+    }
+
+    private static async Task Seed(string target, int count, DateTime date)
+    {
+        for (int start = 0; start < count; start += 5000)
+        {
+            var sb = new StringBuilder();
+            for (int i = start; i < Math.Min(count, start + 5000); i++)
+            {
+                string stamp = date.AddSeconds(i % 80000).ToString("yyyy-MM-ddTHH:mm:ssZ");
+                sb.Append(new JsonObject { ["index"] = new JsonObject { ["_id"] = $"d{i}", ["routing"] = $"r{i % 7}" } }.ToJsonString()).Append('\n');
+                sb.Append(new JsonObject { ["id"] = $"d{i}", ["name"] = $"n{i}", ["createdUtc"] = stamp, ["updatedUtc"] = stamp }.ToJsonString()).Append('\n');
+            }
+            Assert.False((bool)(await Es("POST", $"/{target}/_bulk", sb.ToString()))["errors"]!);
+        }
+        await Es("POST", $"/{target}/_refresh");
+    }
+
+    private static async Task<string> Dump(string title)
+    {
+        var sb = new StringBuilder($"--- {title}\n");
+        foreach (var (name, s) in (await Es("GET", "/cmp*,reindexed-*,foundatio-upgrade-*?expand_wildcards=all&ignore_unavailable=true")).AsObject().OrderBy(k => k.Key, StringComparer.Ordinal))
+            sb.Append($"{name}  created={s!["settings"]!["index"]!["version"]!["created"]!.ToString()[0]}  docs={(await Es("GET", $"/{name}/_count"))["count"]}  aliases={String.Join(", ", s["aliases"]!.AsObject().Select(a => a.Key + (a.Value!["filter"] is null ? "" : " (filter)")))}\n");
+        Say(sb.ToString().TrimEnd());
+        return sb.ToString();
+    }
+
+    /// The requests Kibana 8.19 and 9.5 send (reindex_service.ts, deleteOldIndex: true).
+    private static async Task UpgradeAssistant(string index)
+    {
+        string target = $"reindexed-v9-{index}";
+        await Es("PUT", $"/{index}/_settings", """{"blocks":{"write":true}}""");
+        await Es("POST", $"/_create_from/{index}/{target}", """{"settings_override":{"index.number_of_replicas":0,"index.refresh_interval":-1}}""");
+        var r = await Es("POST", "/_reindex?refresh=true&slices=auto", new JsonObject { ["source"] = new JsonObject { ["index"] = index }, ["dest"] = new JsonObject { ["index"] = target } }.ToJsonString());
+        Assert.Empty(r["failures"]!.AsArray());
+        await Es("PUT", $"/{target}/_settings", new JsonObject { ["index.number_of_replicas"] = CConfig.Replicas, ["index.refresh_interval"] = null }.ToJsonString());
+        var actions = new JsonArray { new JsonObject { ["add"] = new JsonObject { ["index"] = target, ["alias"] = index, ["is_hidden"] = false } }, new JsonObject { ["remove_index"] = new JsonObject { ["index"] = index } } };
+        foreach (var (a, d) in (await Es("GET", $"/{index}"))[index]!["aliases"]!.AsObject()) { var add = d!.DeepClone().AsObject(); add["index"] = target; add["alias"] = a; actions.Add(new JsonObject { ["add"] = add }); }
+        await Es("POST", "/_aliases", new JsonObject { ["actions"] = actions }.ToJsonString());
+    }
+
+    private static async Task Try(string what, Func<Task<object?>> f)
+    {
+        var sw = Stopwatch.StartNew();
+        try { Say($"{what}: {await f()} [{sw.Elapsed.TotalSeconds:F1}s]"); }
+        catch (Exception ex) { Say($"{what}: THREW {ex.GetType().Name}: {ex.Message.Split('\n')[0]} [{sw.Elapsed.TotalSeconds:F1}s]"); }
+    }
+
+    private static async Task Report(ElasticConfiguration c)
+    {
+        var left = new List<string>();
+        foreach (var index in c.Indexes.OfType<IIndexCompatibility>()) left.AddRange((await index.GetIndexCompatibilityAsync()).Where(i => i.RequiresReindex).Select(i => i.Name));
+        Say($"report, still to recreate: {(left.Count is 0 ? "none" : String.Join(", ", left))}");
+    }
+
+    [Fact]
+    public async Task SeedPhase()
+    {
+        if (Solution != "seed") return;
+        var today = DateTime.UtcNow.Date;
+        using var c = new CConfig(1, Log);
+        await c.ConfigureIndexesAsync(null, false);
+        foreach (int d in new[] { 0, 1, 25 }) { await c.Daily.EnsureAsync(today.AddDays(-d)); await Seed($"cmpd-{today.AddDays(-d):yyyy.MM.dd}", 50 + d, today.AddDays(-d)); }
+        foreach (int m in new[] { 0, 1 }) { await c.Monthly.EnsureAsync(today.AddMonths(-m)); await Seed($"cmpm-{today.AddMonths(-m):yyyy.MM}", 60 + m, today.AddMonths(-m)); }
+        await Seed("cmpv", Big, today.AddDays(-3));
+        await Seed("cmpp", 100, today.AddDays(-3));
+        await c.CustomFieldDefinitionRepository!.AddFieldAsync("E", "1", "F1", "string");
+        await Es("POST", "/_aliases", """{"actions":[{"add":{"index":"cmpv-v1","alias":"cmpv-custom","filter":{"term":{"name.keyword":"n1"}}}},{"add":{"index":"cmpp","alias":"cmpp-custom","filter":{"term":{"name.keyword":"n1"}}}}]}""");
+        await Es("POST", "/cmp*/_refresh");
+        await Dump("seeded");
+    }
+
+    [Fact]
+    public async Task RunPhase()
+    {
+        if (Solution is not ("A" or "B")) return;
+        Say($"=== Solution {Solution} on {(await Es("GET", "/"))["version"]!["number"]}, {(await Es("GET", "/_cluster/health"))["number_of_nodes"]} node(s), {Big} documents in cmpv");
+        int upgraded = Solution is "A" ? 2 : 1;
+        await Dump("before");
+        using (var c = new CConfig(upgraded, Log))
+        {
+            await Report(c);
+            if (Solution is "A")
+            {
+                await Try("ConfigureIndexesAsync + ReindexAsync (version 2)", async () => { await c.ConfigureIndexesAsync(null, false); await c.ReindexAsync(); return "ok"; });
+                await Report(c);
+                await Try("Upgrade Assistant requests for cmpp and cmpf-v1", async () => { await UpgradeAssistant("cmpp"); await UpgradeAssistant("cmpf-v1"); return "ok"; });
+            }
+#if SOLUTION_B
+            else
+                await Try("RecreateIndexesForMajorUpgradeAsync", async () => { await c.RecreateIndexesForMajorUpgradeAsync(); return "ok"; });
+#endif
+            await Dump("after the upgrade");
+            await Report(c);
+            await Try("routed get", async () => (await Es("GET", "/cmpv/_doc/d3?routing=r3"))["_routing"]);
+            await Try("filtered alias counts (1 is right)", async () => $"cmpv-custom {(await Es("GET", "/cmpv-custom/_count"))["count"]}, cmpp-custom {(await Es("GET", "/cmpp-custom/_count"))["count"]}");
+            await Try("start application again", async () => { await c.ConfigureIndexesAsync(null, false); await c.MaintainIndexesAsync(); return "ok"; });
+            await Try("next custom field slot (2 is right)", async () => (await c.CustomFieldDefinitionRepository!.AddFieldAsync("E", "1", "F2", "string")).IndexSlot);
+        }
+        using (var c = new CConfig(upgraded + 1, Log))
+        {
+            await Try($"later schema change to version {upgraded + 1}", async () => { await c.ConfigureIndexesAsync(null, false); await c.ReindexAsync(); return $"versioned is on {await c.Versioned.GetCurrentVersionAsync()}"; });
+            await Dump("after the schema change");
+            c.TimeProvider = new CTime(TimeSpan.FromDays(10));
+            await Try("retention, 10 days later (the partition from 25 days ago should go)", async () => { await c.Daily.MaintainAsync(); return "ok"; });
+            await Dump("after retention");
+            foreach (var i in c.Indexes) await Try($"{i.Name} DeleteAsync", async () => { await i.DeleteAsync(); return "ok"; });
+            await Dump("after DeleteAsync (nothing should be left)");
+        }
+    }
+}
