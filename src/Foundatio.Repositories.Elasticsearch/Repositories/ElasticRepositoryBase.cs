@@ -549,13 +549,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (!options.HasRetryCount())
             return _resiliencePolicy;
 
-        // MaxAttempts counts the first attempt, Retry(n) doesn't.
         if (_resiliencePolicy is ResiliencePolicy resiliencePolicy)
-            return resiliencePolicy.Clone(options.GetRetryCount() + 1);
+            return resiliencePolicy.Clone(GetMaxAttempts(options));
 
         _logger.LogWarning("Unable to override resilience policy max attempts");
         return _resiliencePolicy;
     }
+
+    /// <summary>Counts the first attempt, which Retry(n) doesn't.</summary>
+    private static int GetMaxAttempts(ICommandOptions options) => Math.Min(options.GetRetryCount(), Int32.MaxValue - 1) + 1;
 
     public Task<long> PatchAsync(Ids ids, IPatchOperation operation, CommandOptionsDescriptor<T>? options)
     {
@@ -1333,7 +1335,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // query at the application level until no conflicts remain or the retry budget is exhausted.
         var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
-        int maxAttempts = options.GetRetryCount() + 1;
+        int maxAttempts = GetMaxAttempts(options);
         int attempt = 0;
         long totalDeleted = 0;
         long lastConflicts;
@@ -1987,7 +1989,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     /// <summary>
     /// Sends the documents, then resends the ones Elasticsearch rejected because of load, up to <paramref name="retries"/> times
-    /// and for as long as <see cref="_maxWriteRetryTime"/> allows.
+    /// and for as long as <see cref="_maxWriteRetryTime"/> allows. The first retry is always sent, because Elasticsearch can take
+    /// a minute to report that a shard is unavailable.
     /// Conflicts are never retried: the caller has to read the document again. Returns one result per document, in order.
     /// </summary>
     private async Task<WriteResult[]> WriteWithRetriesAsync(IReadOnlyList<T> documents, string action, int retries, Func<IReadOnlyList<T>, Task<WriteResult[]>> sendAsync)
@@ -1998,12 +2001,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         for (int retry = 1; retry <= retries; retry++)
         {
-            if (!Array.Exists(results, r => r.Status is WriteStatus.Rejected))
+            int[] rejected = Enumerable.Range(0, results.Length).Where(i => results[i].Status is WriteStatus.Rejected).ToArray();
+            if (rejected.Length is 0)
                 break;
 
-            int[] rejected = Enumerable.Range(0, results.Length).Where(i => results[i].Status is WriteStatus.Rejected).ToArray();
             var delay = GetWriteRetryDelay(retry);
-            if (timeProvider.GetElapsedTime(startTimestamp) + delay > _maxWriteRetryTime)
+            if (retry > 1 && timeProvider.GetElapsedTime(startTimestamp) + delay > _maxWriteRetryTime)
                 break;
 
             _logger.LogWarning("Elasticsearch rejected {RejectedCount} of {DocumentCount} documents while {Action} {EntityType}, retry {Retry} of {Retries} in {Delay:g}: {Error}",
@@ -2036,14 +2039,22 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return documents.Where((_, i) => results[i].Status is WriteStatus.Succeeded).ToList();
     }
 
-    private Task InvalidateFailedWritesAsync(IReadOnlyList<T> documents, WriteResult[] results, IReadOnlyCollection<T>? originalDocuments = null)
+    private async Task InvalidateFailedWritesAsync(IReadOnlyList<T> documents, WriteResult[] results, IReadOnlyCollection<T>? originalDocuments = null)
     {
         var failed = documents.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList();
         if (failed.Count is 0)
-            return Task.CompletedTask;
+            return;
 
         var originals = (originalDocuments ?? []).ToLookup(o => o.Id);
-        return InvalidateCacheAsync(failed.Select(d => new ModifiedDocument<T>(d, originals[d.Id].FirstOrDefault())).ToList());
+        try
+        {
+            await InvalidateCacheAsync(failed.Select(d => new ModifiedDocument<T>(d, originals[d.Id].FirstOrDefault())).ToList()).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            // The caller has to see why the write failed, and which documents were written.
+            _logger.LogError(ex, "Error removing {FailedCount} {EntityType} documents from the cache after a failed write: {Message}", failed.Count, EntityTypeName, ex.Message);
+        }
     }
 
     private void ThrowForFailedWrites(IReadOnlyList<T> documents, WriteResult[] results, string action, bool isCreateOperation = false)

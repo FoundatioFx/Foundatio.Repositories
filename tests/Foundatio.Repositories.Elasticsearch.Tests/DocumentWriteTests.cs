@@ -20,15 +20,16 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     private const string RejectedError = """{"type":"es_rejected_execution_exception","reason":"queue full"}""";
     private const string UnavailableError = """{"type":"unavailable_shards_exception","reason":"primary shard is not active"}""";
 
+    private readonly FaultInjectingElasticConfiguration _faultConfiguration;
     private readonly FaultInjectingRequestInvoker _invoker;
     private readonly EmployeeRepository _repository;
     private readonly List<string?> _notified = [];
 
     public DocumentWriteTests(ITestOutputHelper output) : base(output)
     {
-        var configuration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
-        _invoker = configuration.Invoker;
-        _repository = new EmployeeRepository(configuration);
+        _faultConfiguration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        _invoker = _faultConfiguration.Invoker;
+        _repository = new EmployeeRepository(_faultConfiguration);
         _repository.DocumentsChanged.AddSyncHandler((_, args) => _notified.AddRange(args.Documents.Select(d => d.Value.Name)));
     }
 
@@ -117,18 +118,51 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
     }
 
-    [Fact]
-    public async Task SaveAsync_WhenRequestsAreSlow_StopsRetryingAfterTimeLimit()
+    [Theory]
+    [InlineData(20)]
+    [InlineData(60)]
+    public async Task SaveAsync_WhenRequestsAreSlow_RetriesOnceThenStopsAtTimeLimit(int secondsPerRequest)
     {
         // Arrange
         var employee = await _repository.AddAsync(NewEmployee("one"));
         int putsBefore = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
-        _repository.TimeProvider = new SlowRequestTimeProvider(() => _invoker.CountRequests(HttpMethod.PUT, "/_doc/"), TimeSpan.FromSeconds(20));
+        _repository.TimeProvider = new SlowRequestTimeProvider(() => _invoker.CountRequests(HttpMethod.PUT, "/_doc/"), TimeSpan.FromSeconds(secondsPerRequest));
         _invoker.Respond(HttpMethod.PUT, "/_doc/", 503, $$"""{"error":{{UnavailableError}},"status":503}""", count: 11);
 
         // Act & Assert
         await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employee));
         Assert.Equal(2, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenPrimaryShardIsUnavailableForAMinute_AddsAll()
+    {
+        // Arrange: Elasticsearch waits a minute for the shard before it answers
+        Employee[] employees = [NewEmployee("one"), NewEmployee("two")];
+        _repository.TimeProvider = new SlowRequestTimeProvider(() => _invoker.CountRequests(HttpMethod.POST, "/_bulk"), TimeSpan.FromMinutes(1));
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":60000,"items":[
+              {"create":{"_index":"employees","_id":"{{employees[0].Id}}","status":503,"error":{{UnavailableError}} } },
+              {"create":{"_index":"employees","_id":"{{employees[1].Id}}","status":503,"error":{{UnavailableError}} } }
+            ]}
+            """);
+
+        // Act
+        await _repository.AddAsync(employees);
+
+        // Assert
+        Assert.Equal(["one", "two"], _notified);
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenNotFoundHasNoErrorBody_Throws()
+    {
+        // Arrange
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 404, "{}");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.AddAsync(NewEmployee("one")));
+        Assert.Empty(_notified);
     }
 
     [Theory]
@@ -168,6 +202,72 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal("newer", (await _repository.GetByIdAsync(employee.Id, o => o.Cache()))?.Name);
+    }
+
+    [Fact]
+    public async Task SaveAsync_WhenRejected_KeepsCachedDocument()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("cached"), o => o.Cache());
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 429, $$"""{"error":{{RejectedError}},"status":429}""");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employee, o => o.Retry(0)));
+
+        // Assert
+        Assert.True(await _cache.ExistsAsync($"Employee:{employee.Id}"));
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Added)]
+    [InlineData(ChangeType.Saved)]
+    [InlineData(ChangeType.Removed)]
+    public async Task WriteAsync_WhenCacheFailsAfterConflict_ReportsTheConflictAndTheWrittenDocument(ChangeType changeType)
+    {
+        // Arrange
+        var other = NewEmployee("other");
+        if (changeType is not ChangeType.Added)
+            await _repository.AddAsync(other);
+        var conflicted = await _repository.AddAsync(NewEmployee("conflicted"));
+        await ChangeInElasticsearchAsync(conflicted, "newer");
+        using var repository = new FailedWriteRepository(_configuration, _ => throw new InvalidOperationException("Cache is down"));
+        repository.DocumentsChanged.AddSyncHandler((_, args) => _notified.AddRange(args.Documents.Select(d => d.Value.Name)));
+        _notified.Clear();
+
+        // Act
+        var exception = await Assert.ThrowsAnyAsync<DocumentException>(() => changeType switch
+        {
+            ChangeType.Added => repository.AddAsync([other, conflicted]),
+            ChangeType.Saved => repository.SaveAsync([other, conflicted]),
+            _ => repository.RemoveAsync([other, conflicted])
+        });
+
+        // Assert
+        Assert.IsType(changeType is ChangeType.Added ? typeof(DuplicateDocumentException) : typeof(VersionConflictDocumentException), exception);
+        Assert.Equal(["other"], _notified);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains("Cache is down"));
+    }
+
+    [Fact]
+    public async Task SaveAsync_WithOriginalsAndConflict_PassesEachOriginalOnce()
+    {
+        // Arrange
+        var saved = await _repository.AddAsync(NewEmployee("old"));
+        var conflicted = await _repository.AddAsync(NewEmployee("cached"));
+        await ChangeInElasticsearchAsync(conflicted, "newer");
+        saved.Name = "saved";
+        conflicted.Name = "conflicted";
+        List<(string?, string?)> savedNames = [];
+        List<(string?, string?)> failedNames = [];
+        using var repository = new FailedWriteRepository(_configuration, documents => failedNames.AddRange(documents.Select(d => (d.Value.Name, d.Original?.Name))));
+        repository.DocumentsSaved.AddSyncHandler((_, args) => savedNames.AddRange(args.Documents.Select(d => (d.Value.Name, d.Original?.Name))));
+
+        // Act
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => repository.SaveAsync([saved, conflicted], o => o.Originals()));
+
+        // Assert
+        Assert.Equal([("saved", "old")], savedNames);
+        Assert.Equal([("conflicted", "newer")], failedNames);
     }
 
     [Theory]
@@ -506,6 +606,41 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAsync_WithMaxRetryCount_RetriesConflict()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        int attempts = 0;
+        var patch = new ActionPatch<Employee>(e =>
+        {
+            if (++attempts is 1)
+                ChangeInElasticsearchAsync(employee, "newer").GetAwaiter().GetResult();
+
+            e.CompanyName = "patched";
+        });
+
+        // Act
+        await _repository.PatchAsync(employee.Id, patch, o => o.Retry(Int32.MaxValue));
+
+        // Assert
+        var stored = await _repository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.Equal("newer", stored?.Name);
+        Assert.Equal("patched", stored?.CompanyName);
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithMaxRetryCount_RetriesConflict()
+    {
+        // Arrange
+        using var repository = new IdentityWithNoCachingRepository(_faultConfiguration);
+        await repository.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"deleted":0,"version_conflicts":1}""");
+
+        // Act & Assert
+        Assert.Equal(1, await repository.RemoveAllAsync(o => o.Retry(Int32.MaxValue)));
+    }
+
+    [Fact]
     public void GetWriteRetryDelay_ForAnyRetry_StaysWithinCap()
     {
         double[] caps = [50, 100, 200, 400, 800, 1600, 2000, 2000, 2000, 2000];
@@ -527,6 +662,18 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var changed = EmployeeGenerator.Generate(employee.Id, name);
         var response = await _client.IndexAsync(changed, i => i.Index(_configuration.Employees.Name).Id(changed.Id), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
+    }
+
+    /// <summary>Tells the test which documents are removed from the cache because their write failed.</summary>
+    private sealed class FailedWriteRepository(MyAppElasticConfiguration configuration, Action<IReadOnlyCollection<ModifiedDocument<Employee>>> onInvalidating) : EmployeeRepository(configuration)
+    {
+        protected override Task InvalidateCacheAsync(IReadOnlyCollection<ModifiedDocument<Employee>> documents, ChangeType? changeType = null)
+        {
+            if (changeType is null)
+                onInvalidating(documents);
+
+            return base.InvalidateCacheAsync(documents, changeType);
+        }
     }
 
     /// <summary>A clock on which every request takes <paramref name="requestDuration"/>.</summary>

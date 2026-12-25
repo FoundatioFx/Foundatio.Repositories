@@ -125,7 +125,7 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503. Default **10**, within a time limit of 30 seconds. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
 - **Resilience policy** (JsonPatch, ActionPatch, pipeline Partial): the whole fetch, change and write. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
 - **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
@@ -251,12 +251,17 @@ catch (VersionConflictDocumentException ex)
 
 Elasticsearch 9.4 disables sequence numbers by default (`index.disable_sequence_numbers=true`, a final setting) for new **time_series data stream backing indexes**. On those indexes:
 
-- Responses carry the sentinel values `_seq_no: -2, _primary_term: 0`.
+- Writes and searches return the sentinel values `_seq_no: -2, _primary_term: 0`. A read by ID returns neither.
 - Writes with `if_seq_no` fail with HTTP **400** (`o_c_c_not_supported_exception`), not 409.
 - The Update API fails with HTTP 400 (`update_not_supported_exception`).
 - Update-by-query and delete-by-query run with no conflict detection.
 
-Saving or removing a document with those sentinel values throws `DocumentVersioningNotSupportedException`, because Elasticsearch would accept them as a write without any check. It is never retried.
+So what happens to a document depends on where you got it:
+
+- **From an add, save or search**: `SaveAsync` and `RemoveAsync(document)` throw `DocumentVersioningNotSupportedException`, because Elasticsearch would accept the sentinel values as a write without any check. It is never retried.
+- **From `GetByIdAsync` or `GetByIdsAsync`**: its `Version` is `0:0`. `SaveAsync` fails with a `DocumentException` (HTTP 400), and `RemoveAsync(document)` deletes **without a check**.
+
+A `JsonPatch` or `ActionPatch` for one ID also reads the document by ID, so it fails with that `DocumentException`, after the retries of the resilience policy.
 
 **`IVersioned` repositories aren't supported on such indexes.** Either don't implement `IVersioned` for time-series data, or set `index.disable_sequence_numbers: false` in the index template. Standard and logsdb indexes keep sequence numbers. They may use `index.seq_no.index_options=doc_values_only` (9.1+), where OCC still works.
 

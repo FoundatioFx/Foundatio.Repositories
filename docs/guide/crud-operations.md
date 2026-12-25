@@ -463,7 +463,7 @@ Results are tracked per document, so if the same ID appears twice in one call, o
 | `AddAsync` | Every document that failed has an ID that already exists | `DuplicateDocumentException` |
 | `AddAsync` | At least one document failed for another reason | `DocumentException` |
 | `SaveAsync`, `RemoveAsync` | At least one version conflict | `VersionConflictDocumentException` |
-| `SaveAsync`, `RemoveAsync` | The index has sequence numbers disabled, so the version can't be checked | `DocumentVersioningNotSupportedException` |
+| `SaveAsync`, `RemoveAsync` | The document came from an add, save or search on an index with sequence numbers disabled, so its version can't be checked | `DocumentVersioningNotSupportedException` |
 | `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
 | Any | Other Elasticsearch error | `DocumentException` |
@@ -490,10 +490,10 @@ catch (DuplicateDocumentException ex)
 
 - **HTTP 429**, and **HTTP 503** reported by Elasticsearch itself, are retried up to 10 times. In a batch, only the rejected documents are sent again.
 - The wait doubles from 50 ms up to 2 seconds, partly random so that writers don't all retry together. With the default, the waits add up to about 6 to 11 seconds. The time each request takes comes on top.
-- No retry starts more than **30 seconds** after the first request, even if retries are left. Elasticsearch can hold a request for a minute before it reports unavailable shards, so one such request can use up the whole limit.
+- The first retry is always sent. The others only start within **30 seconds** of the first request, even if retries are left. Elasticsearch can hold a request for a minute before it reports unavailable shards, so after such a request there is one more attempt.
 - `o.Retry(n)` changes the number of retries, not the time limit. `o.Retry(0)` fails right away.
 - **Version conflicts and duplicates (409)** are **never** retried; the caller has to re-read and re-apply.
-- Timeouts and a 503 from a gateway or proxy are **not** retried here, because the write may have been applied.
+- Timeouts and a 503 from a gateway or proxy are **not** retried by the repository, because the write may have been applied. The Elasticsearch client has its own rule: when it is configured with several nodes, it sends a request that got a 502, 503 or 504 to the next node. `o.Retry(n)` doesn't change that.
 
 ::: tip
 For operations where version conflicts are expected (e.g., high-contention counters), use a `ScriptPatch` instead of `SaveAsync`. Script patches run on the Elasticsearch node and conflicts are retried server-side (`retry_on_conflict`, set with `o.Retry(n)`, default 10).
