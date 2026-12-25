@@ -216,7 +216,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 
 ### NotificationDeliveryDelay
 
-Delay notification delivery to allow Elasticsearch indexing to complete:
+Delay notification delivery to allow Elasticsearch indexing to complete. The delay applies to adds, saves, removes and patches of several documents. A `PatchAsync` call with one ID still notifies right away:
 
 ```csharp
 public class EmployeeRepository : ElasticRepositoryBase<Employee>

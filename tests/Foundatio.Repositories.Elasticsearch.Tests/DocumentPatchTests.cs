@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -10,6 +11,7 @@ using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
@@ -68,6 +70,28 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     private sealed class CompanyLogEventRepository(MyAppElasticConfiguration configuration, string companyId) : DailyLogEventRepository(configuration)
     {
         protected override IRepositoryQuery<LogEvent> NewQuery() => base.NewQuery().Company(companyId);
+    }
+
+    /// <summary>Records messages instead of publishing them.</summary>
+    private sealed class DelayedNotificationRepository : EmployeeRepository
+    {
+        public DelayedNotificationRepository(MyAppElasticConfiguration configuration) : base(configuration)
+        {
+            NotificationDeliveryDelay = TimeSpan.FromMinutes(1);
+        }
+
+        public ConcurrentQueue<(string? Id, TimeSpan? Delay)> Messages { get; } = new();
+
+        protected override Task PublishMessageAsync(EntityChanged message, TimeSpan? delay = null)
+        {
+            Messages.Enqueue((message.Id, delay));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FailingCacheRepository(MyAppElasticConfiguration configuration) : EmployeeRepository(configuration)
+    {
+        protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query) => throw new InvalidOperationException("Cache is down");
     }
 
     [Theory]
@@ -423,6 +447,102 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(PatchType.Action, 1)]
+    [InlineData(PatchType.Script, 1)]
+    [InlineData(PatchType.Action, 2)]
+    [InlineData(PatchType.Script, 2)]
+    public async Task PatchAsync_WhenPatchAndCacheFail_ReportsThePatchFailure(PatchType patchType, int count)
+    {
+        // Arrange
+        using var repository = new FailingCacheRepository(_faultConfiguration);
+        var employees = NewEmployees(count);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency());
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 504, "{}");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.Retry(0)));
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains("Cache is down"));
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    public async Task PatchAsync_WithIds_InvalidatesCustomCacheKeys(PatchType patchType)
+    {
+        // Arrange
+        var employees = NewEmployees(2);
+        employees[0].EmailAddress = "one@example.com";
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        await _employeeRepository.GetByEmailAddressAsync("one@example.com");
+        const string emailCacheKey = "Employee:email:one@example.com";
+        Assert.True(await _cache.ExistsAsync(emailCacheKey));
+
+        // Act
+        await _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"));
+
+        // Assert
+        Assert.False(await _cache.ExistsAsync(emailCacheKey));
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAsync_WithIds_RaisesDocumentsChangedAndDelaysNotifications(PatchType patchType)
+    {
+        // Arrange
+        using var repository = new DelayedNotificationRepository(_faultConfiguration);
+        var employees = NewEmployees(2);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency().Notifications(false));
+        List<ChangeType> changes = [];
+        repository.DocumentsChanged.AddSyncHandler((_, args) => changes.Add(args.ChangeType));
+
+        // Act
+        await repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"));
+
+        // Assert
+        Assert.Equal([ChangeType.Saved], changes);
+        Assert.Equal(employees.Select(e => ((string?)e.Id, (TimeSpan?)TimeSpan.FromMinutes(1))).Order(), repository.Messages.Order());
+    }
+
+    [Fact]
+    public async Task PatchAsync_WithActionPatch_GivesHandlersTheNewVersion()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(NewEmployees(1)[0]);
+        string? version = null;
+        _employeeRepository.DocumentsChanged.AddSyncHandler((_, args) => version = args.Documents.Single().Value.Version);
+
+        // Act
+        await _employeeRepository.PatchAsync(employee.Id, Set(PatchType.Action, "name", "patched"));
+
+        // Assert
+        Assert.NotEqual(employee.Version, version);
+        Assert.Equal((await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false)))?.Version, version);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    public async Task PatchAsync_WhenSearchIsBehindSoftDelete_SkipsTheDeletedDocument(PatchType patchType)
+    {
+        // Arrange
+        var employees = NewEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        await DisableRefreshAsync();
+        var response = await _client.UpdateAsync<Employee, object>("employees", employees[0].Id, u => u.Doc(new { isDeleted = true }), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Act
+        long modified = await _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"));
+
+        // Assert
+        Assert.Equal(1, modified);
+        Assert.Equal(employees[0].Name, (await _employeeRepository.GetByIdAsync(employees[0].Id, o => o.Cache(false).IncludeSoftDeletes()))?.Name);
+    }
+
+    [Theory]
     [InlineData(PatchType.Action, false)]
     [InlineData(PatchType.Json, false)]
     [InlineData(PatchType.Action, true)]
@@ -536,6 +656,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var response = await _client.Indices.CreateAsync<Employee>("employees", c => c
             .Mappings(m => m.Properties(p => p.Keyword(e => e.Id)))
             .Settings(s => s.AddOtherSetting("index.disable_sequence_numbers", true)), TestCancellationToken);
+        Assert.SkipWhen(response.ElasticsearchServerError?.Error?.Reason?.Contains("unknown setting [index.disable_sequence_numbers]") is true, "This setting was added in Elasticsearch 9.4");
         Assert.True(response.IsValidResponse, response.DebugInformation);
         var employees = NewEmployees(count);
         await repository.AddAsync(employees, o => o.ImmediateConsistency());
@@ -677,6 +798,80 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.All(stored, c => Assert.Equal("patched", c.ChildProperty));
     }
 
+    [Theory]
+    [InlineData(PatchType.Action, 1)]
+    [InlineData(PatchType.Json, 1)]
+    [InlineData(PatchType.Partial, 1)]
+    [InlineData(PatchType.Script, 1)]
+    [InlineData(PatchType.Action, 2)]
+    [InlineData(PatchType.Json, 2)]
+    [InlineData(PatchType.Partial, 2)]
+    [InlineData(PatchType.Script, 2)]
+    public async Task PatchAsync_WithChildIdsWithoutRoutingNotYetSearchable_PatchesAll(PatchType patchType, int count)
+    {
+        // Arrange
+        var children = await AddChildrenAsync(count, isSearchable: false);
+
+        // Act
+        long modified = await _childRepository.PatchAsync(GetIds(children), Set(patchType, "childProperty", "patched"));
+
+        // Assert
+        Assert.Equal(count, modified);
+        var stored = await _childRepository.GetByIdsAsync(new Ids(children.Select(c => new Id(c.Id, c.ParentId))), o => o.Cache(false));
+        Assert.Equal(count, stored.Count);
+        Assert.All(stored, c => Assert.Equal("patched", c.ChildProperty));
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAsync_WithChildIdWithoutRoutingHiddenByBeforeQuery_ThrowsNotFound(PatchType patchType)
+    {
+        // Arrange
+        var child = (await AddChildrenAsync(1))[0];
+        _childRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.ExcludedId(child.Id));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentNotFoundException>(() => _childRepository.PatchAsync(child.Id, Set(patchType, "childProperty", "patched")));
+        Assert.True(await _childRepository.PatchAsync(new Id(child.Id, child.ParentId), Set(patchType, "childProperty", "patched")));
+    }
+
+    [Fact]
+    public async Task PatchAsync_WithIdWithoutRouting_KeepsStoredRouting()
+    {
+        // Arrange: the index has one shard, so the document is found without its routing
+        var employee = NewEmployees(1)[0];
+        var response = await _client.IndexAsync(employee, i => i.Index("employees").Id(employee.Id).Routing("stored"), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Act
+        await _employeeRepository.PatchAsync(employee.Id, Set(PatchType.Action, "name", "patched"));
+
+        // Assert
+        var stored = await _client.GetAsync<Employee>("employees", employee.Id, TestCancellationToken);
+        Assert.Equal("patched", stored.Source?.Name);
+        Assert.Equal("stored", stored.Routing);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SaveAsync_WithChild_PassesItsOriginal(bool isSearchable)
+    {
+        // Arrange
+        var child = (await AddChildrenAsync(1, isSearchable: isSearchable))[0];
+        await _cache.RemoveAllAsync();
+        child.ChildProperty = "saved";
+        List<string?> originals = [];
+        _childRepository.DocumentsSaved.AddSyncHandler((_, args) => originals.AddRange(args.Documents.Select(d => d.Original?.Id)));
+
+        // Act
+        await _childRepository.SaveAsync(child, o => o.Originals());
+
+        // Assert
+        Assert.Equal([child.Id], originals);
+    }
+
     [Fact]
     public async Task PatchAsync_WithSameChildWithAndWithoutRouting_PatchesItOnce()
     {
@@ -748,10 +943,15 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     private async Task<Employee> AddThenSaveUnsearchableAsync()
     {
         var employee = await _pipelineRepository.AddAsync(NewEmployees(1)[0], o => o.ImmediateConsistency());
-        var response = await _client.Indices.PutSettingsAsync("employees", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
-        Assert.True(response.IsValidResponse, response.DebugInformation);
+        await DisableRefreshAsync();
         employee.CompanyName = "saved";
         return await _pipelineRepository.SaveAsync(employee);
+    }
+
+    private async Task DisableRefreshAsync()
+    {
+        var response = await _client.Indices.PutSettingsAsync("employees", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 
     private static List<Employee> NewEmployees(int count)
@@ -778,14 +978,14 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     /// <summary>Adds children to an index with several shards, where a child can't be found by its ID alone.</summary>
-    private async Task<List<Child>> AddChildrenAsync(int count, bool isParentDeleted = false)
+    private async Task<List<Child>> AddChildrenAsync(int count, bool isParentDeleted = false, bool isSearchable = true)
     {
         var index = _faultConfiguration.ParentChild;
         await _client.Indices.DeleteAsync(index.VersionedName, TestCancellationToken);
         var response = await _client.Indices.CreateAsync(index.VersionedName, c =>
         {
             index.ConfigureIndex(c);
-            c.Settings(s => s.NumberOfReplicas(0).NumberOfShards(3)).AddAlias(index.Name, new Elastic.Clients.Elasticsearch.IndexManagement.Alias());
+            c.Settings(s => s.NumberOfReplicas(0).NumberOfShards(3).RefreshInterval(Duration.MinusOne)).AddAlias(index.Name, new Elastic.Clients.Elasticsearch.IndexManagement.Alias());
         }, TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
 
@@ -794,7 +994,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         parent.IsDeleted = isParentDeleted;
         await parentRepository.AddAsync(parent, o => o.ImmediateConsistency());
         var children = Enumerable.Range(0, count).Select(_ => ChildGenerator.Generate(ObjectId.GenerateNewId().ToString(), parent.Id)).ToList();
-        await _childRepository.AddAsync(children, o => o.ImmediateConsistency().Cache());
+        await _childRepository.AddAsync(children, o => o.Consistency(isSearchable ? Consistency.Immediate : Consistency.Eventual).Cache());
         _notified.Clear();
 
         return children;

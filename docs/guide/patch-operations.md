@@ -307,12 +307,14 @@ Each document is patched once, even if its ID is listed twice. A document that f
 **Changed behavior:** several IDs with a `JsonPatch` or `ActionPatch` used to skip IDs that don't exist. They now throw `DocumentNotFoundException` after the other documents are patched.
 
 ::: warning Query filters only apply to some patches by ID
-`PatchAsync(ids)` with several IDs and a `JsonPatch` or `ActionPatch` first searches for the documents, so it only patches the ones that `BeforeQuery` handlers and the repository's other query filters let through. An ID they hide is reported as not found, like one that doesn't exist. If the search doesn't find every ID, the index is refreshed and searched again. The filters aren't checked again when a document changes between the search and the write.
+`PatchAsync(ids)` with several IDs and a `JsonPatch` or `ActionPatch` first searches for the documents, so it only patches the ones that `BeforeQuery` handlers and the repository's other query filters let through. An ID they hide is reported as not found, like one that doesn't exist. The filters aren't checked again when a document changes between the search and the write.
 
-One ID, and any number of IDs with a `ScriptPatch` or `PartialPatch`, are patched directly, without the filters. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
+One ID, and any number of IDs with a `ScriptPatch` or `PartialPatch`, are patched directly, without the filters. Only an ID that has to be searched for is filtered here too: a child ID without its routing, or an ID in a time-based index that isn't in the index its date implies. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
 :::
 
-A child document can be patched without its routing, and a document in a time-based index can have an ID with another date. The repository then searches for the document, so it isn't found until it is searchable.
+A child document can be patched without its routing, and a document in a time-based index can have an ID with another date. The repository then searches for the document. A child that isn't searchable yet is found after an index refresh. A document in another time-based index is only found once it is searchable.
+
+IDs that don't exist are expensive. With several IDs and a `JsonPatch` or `ActionPatch`, a single missing ID adds an index refresh and up to two more searches to the call. With child IDs without routing it adds a refresh and one search. For a time-based index, the refresh covers every index behind the alias.
 
 `JsonPatch`, `ActionPatch` and pipeline `PartialPatch` read and write 500 documents at a time. Change that with `o.PageLimit(n)`.
 
