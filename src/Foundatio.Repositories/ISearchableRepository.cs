@@ -51,6 +51,8 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <c>o.Retry(n)</c> more passes (default 10) are made until no conflicts remain. They only delete documents
     /// that matched when the call started and still match. The returned count is the cumulative number of
     /// documents deleted across all passes.</para>
+    /// <para>Delete-by-query has no runtime fields. If the query uses any, the documents are searched for first and
+    /// deleted one page at a time.</para>
     /// <para>If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown.</para>
     /// <para>Finds documents like a search does, so it can miss changes that were saved just before.
     /// <c>o.ImmediateConsistency()</c> refreshes the index first.</para>
