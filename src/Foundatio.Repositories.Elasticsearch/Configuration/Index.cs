@@ -104,6 +104,7 @@ public class Index : IIndex, IHaveLogger
             config.UseMappings(_mappingResolver.Value);
             Configuration.ConfigureGlobalQueryParsers(config);
             ConfigureQueryParser(config);
+            config.AddVisitorAfter<ValidationVisitor>(new AllowedFieldsVisitor(this));
         });
 
         return parser;
@@ -115,9 +116,63 @@ public class Index : IIndex, IHaveLogger
 
     public string Name { get; init; }
     public bool HasMultipleIndexes { get; init; } = false;
+
+    /// <summary>
+    /// The fields that filter and search expressions may use. An empty set, the default, allows every field.
+    /// Fill it in the constructor of the index.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Covers the text given to <c>FilterExpression</c> and <c>SearchExpression</c>, including expressions in child and
+    /// parent queries. If the text uses a field that is not listed, the operation fails with a
+    /// <see cref="Foundatio.Parsers.LuceneQueries.QueryValidationException"/> that names the field, and no search is sent.
+    /// The check cannot tell who wrote an expression, so expressions in your own code are covered too.
+    /// </para>
+    /// <para>
+    /// List each name exactly as expressions write it; only case is ignored, so two fields that differ only in case are
+    /// both allowed. Names are compared before they are resolved, so list the alias or custom field name that is written,
+    /// not the field behind it. A visitor of your own that replaces fields needs a priority above 31; otherwise the names
+    /// it writes are checked. Listing an object or a multi-field does not allow the fields inside it, and wildcard
+    /// patterns are not supported.
+    /// </para>
+    /// <para>
+    /// <c>@include</c> expressions are checked after they are expanded. A term without a field searches the default fields
+    /// of the query parser, so all of them must be listed. If the parser has no default fields, Elasticsearch searches
+    /// every field, and such terms are rejected unless <c>*</c> is listed. The same applies to <c>*</c> on its own, and
+    /// <c>*:*</c> always needs <c>*</c>. To match everything, leave the expression empty.
+    /// </para>
+    /// <para>
+    /// Not covered: typed query methods such as <c>FieldEquals</c>, raw queries given to <c>ElasticFilter</c>, the soft
+    /// delete filter, everything supplied by a <c>SystemFilter</c>, and the fields that returned documents contain.
+    /// Expressions are also not checked if the index overrides <see cref="CreateQueryBuilder"/> or
+    /// <see cref="CreateQueryParser"/> without using the base implementation.
+    /// </para>
+    /// </remarks>
     public ISet<string> AllowedQueryFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The fields that aggregation expressions may use. An empty set, the default, allows every field.
+    /// Fill it in the constructor of the index.
+    /// </summary>
+    /// <remarks>
+    /// Covers the text given to <c>AggregationsExpression</c>, at every nesting level. Parameters such as <c>@include</c>
+    /// and <c>@exclude</c> are not fields. <c>tophits</c> returns whole documents no matter which field is written, so it
+    /// is rejected unless <c>_</c> is listed. Names, errors, and exceptions work as described for
+    /// <see cref="AllowedQueryFields"/>.
+    /// </remarks>
     public ISet<string> AllowedAggregationFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The fields that sort expressions may use. An empty set, the default, allows every field.
+    /// Fill it in the constructor of the index.
+    /// </summary>
+    /// <remarks>
+    /// Covers the text given to <c>SortExpression</c>. The typed <c>Sort</c>, <c>SortAscending</c>, and
+    /// <c>SortDescending</c> methods and the ID sort that the repository adds are not covered. Names, errors, and
+    /// exceptions work as described for <see cref="AllowedQueryFields"/>.
+    /// </remarks>
     public ISet<string> AllowedSortFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
     public IElasticConfiguration Configuration { get; }
     public ILogger Logger => _logger;
 

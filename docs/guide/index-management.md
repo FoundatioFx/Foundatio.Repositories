@@ -290,6 +290,28 @@ public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
 }
 ```
 
+### Allowed Fields in Expressions
+
+When expressions come from users, list the fields they may use in the constructor of the index:
+
+```csharp
+public EmployeeIndex(IElasticConfiguration configuration) : base(configuration, "employees")
+{
+    AllowedQueryFields.UnionWith(["name", "age"]);      // FilterExpression and SearchExpression
+    AllowedAggregationFields.UnionWith(["age"]);        // AggregationsExpression
+    AllowedSortFields.UnionWith(["age"]);               // SortExpression
+}
+```
+
+An expression that uses any other field fails with the `QueryValidationException` from `Foundatio.Parsers.LuceneQueries`, which names the field. An empty set, the default, allows every field.
+
+- List names as expressions write them (case is ignored, so two fields that differ only in case are both allowed). Aliases, custom fields, nested fields, and sub-fields such as `name.keyword` each need their own entry; wildcard patterns are not supported.
+- A term without a field needs every default field of the query parser to be listed. Without default fields it searches all fields and needs `*`.
+- `*:*` needs `*` too. To match everything, leave the expression empty instead.
+- If a visitor that you add in `ConfigureQueryParser` replaces fields, give it a priority above 31. Otherwise the names it writes are checked, not the names in the expression.
+- `tophits` returns whole documents and needs `_` in `AllowedAggregationFields`.
+- The check applies to every expression, including those in your own code. Typed methods such as `FieldEquals` and `Sort`, `ElasticFilter`, soft deletes, and everything in a `SystemFilter` are not restricted, and the sets do not hide fields in returned documents.
+
 ### Index Mapping
 
 ```csharp
@@ -1196,15 +1218,13 @@ public interface IIndex : IDisposable
 public class Index<T>
 {
     public string Name { get; }
+    public ISet<string> AllowedQueryFields { get; }        // see Allowed Fields in Expressions
+    public ISet<string> AllowedAggregationFields { get; }
+    public ISet<string> AllowedSortFields { get; }
     public bool HasMultipleIndexes { get; }
     public int BulkBatchSize { get; set; } = 1000;
     public int? ReindexBatchSize { get; set; }
     public float? ReindexRequestsPerSecond { get; set; }
-
-    // Query field restrictions
-    public ISet<string> AllowedQueryFields { get; }
-    public ISet<string> AllowedAggregationFields { get; }
-    public ISet<string> AllowedSortFields { get; }
 }
 ```
 

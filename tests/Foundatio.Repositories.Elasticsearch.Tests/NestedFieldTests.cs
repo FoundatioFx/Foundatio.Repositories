@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Exceptionless.DateTimeExtensions;
+using Foundatio.Parsers.LuceneQueries;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Models;
@@ -663,6 +664,42 @@ public sealed class NestedFieldTests : ElasticRepositoryTestBase
         Assert.Equal(2, ratingTermsAgg.Buckets.First(b => b.Key == 4).Total);
         Assert.Equal(1, ratingTermsAgg.Buckets.First(b => b.Key == 3).Total);
         Assert.Equal(1, ratingTermsAgg.Buckets.First(b => b.Key == 2).Total);
+    }
+
+    [Fact]
+    public async Task FindAsync_WithAllowedFields_RestrictsNestedFields()
+    {
+        // Arrange
+        await _employeeRepository.AddAsync([
+            EmployeeGenerator.Generate("alice_123", "Alice", peerReviews: [new PeerReview { ReviewerEmployeeId = "bob_456", Rating = 5 }]),
+            EmployeeGenerator.Generate("bob_456", "Bob", peerReviews: [new PeerReview { ReviewerEmployeeId = "alice_123", Rating = 4 }])
+        ], o => o.ImmediateConsistency());
+        var index = _configuration.Employees;
+        index.AllowedQueryFields.Add("peerReviews.rating");
+        index.AllowedSortFields.Add("peerReviews.rating");
+        index.AllowedAggregationFields.Add("peerReviews.rating");
+
+        // Act & Assert
+        var results = await _employeeRepository.FindAsync(q => q.FilterExpression("peerReviews.rating:5").SortExpression("peerReviews.rating").AggregationsExpression("terms:peerReviews.rating"));
+        Assert.Equal("Alice", Assert.Single(results.Documents).Name);
+
+        await AssertRejectedAsync("'peerReviews.reviewerEmployeeId'", q => q.FilterExpression("peerReviews.reviewerEmployeeId:bob_456"));
+        await AssertRejectedAsync("'peerReviews'", q => q.FilterExpression("peerReviews:(peerReviews.rating:5)"));
+        await AssertRejectedAsync("'peerReviews'", q => q.FilterExpression("_exists_:peerReviews"));
+        await AssertRejectedAsync("'peerReviews.reviewerEmployeeId'", q => q.SortExpression("peerReviews.reviewerEmployeeId"));
+        await AssertRejectedAsync("'peerReviews.reviewerEmployeeId'", q => q.AggregationsExpression("terms:peerReviews.reviewerEmployeeId"));
+
+        // Listing the nested object does not open up the fields inside it.
+        index.AllowedQueryFields.Add("peerReviews");
+        results = await _employeeRepository.FindAsync(q => q.FilterExpression("peerReviews:(peerReviews.rating:5)"));
+        Assert.Equal("Alice", Assert.Single(results.Documents).Name);
+        await AssertRejectedAsync("'peerReviews.reviewerEmployeeId'", q => q.FilterExpression("peerReviews:(peerReviews.rating:5 peerReviews.reviewerEmployeeId:bob_456)"));
+    }
+
+    private async Task AssertRejectedAsync(string expectedField, RepositoryQueryDescriptor<Employee> query)
+    {
+        var ex = await Assert.ThrowsAsync<QueryValidationException>(() => _employeeRepository.FindAsync(query));
+        Assert.Contains($"Field {expectedField} is not allowed", ex.Message);
     }
 
     private static IReadOnlyDictionary<string, IAggregate> FlattenSingleBucketAggregations(IReadOnlyDictionary<string, IAggregate> aggregations)

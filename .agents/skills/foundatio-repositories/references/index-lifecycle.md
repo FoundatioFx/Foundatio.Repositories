@@ -431,6 +431,29 @@ public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
 }
 ```
 
+### Allowed Fields in Expressions
+
+```csharp
+public EmployeeIndex(IElasticConfiguration configuration) : base(configuration, "employees", version: 1)
+{
+    AllowedQueryFields.UnionWith(["companyId", "name", "age"]);   // FilterExpression, SearchExpression
+    AllowedAggregationFields.UnionWith(["companyId", "age"]);     // AggregationsExpression
+    AllowedSortFields.UnionWith(["createdUtc", "name"]);          // SortExpression
+}
+```
+
+An empty set allows every field. With a non-empty set, an expression that uses another field throws
+`Foundatio.Parsers.LuceneQueries.QueryValidationException` naming the field.
+
+- Names are matched as written in the expression (case-insensitive), before alias, field resolver, and custom field
+  resolution. Aliases, nested fields, and sub-fields need their own entries; no wildcard patterns.
+- A term without a field needs every parser default field listed, or `*` if there are no default fields. `*:*` needs
+  `*`; leave the expression empty to match everything.
+- Custom visitors that replace fields need a priority above 31, otherwise the names they write are checked.
+- `tophits` needs `_` because it returns whole documents.
+- Expressions in application code are checked too. Typed methods (`FieldEquals`, `Sort`), `ElasticFilter`, soft
+  deletes, and everything from `SystemFilter` are not. Returned documents are not filtered.
+
 ### In-Place Analysis Upgrades (analyzers/tokenizers/filters)
 
 When a `VersionedIndex` already exists and `ConfigureAsync` runs again, dynamic settings (including the
@@ -455,18 +478,6 @@ So the in-place diff compares desired root `Settings.Analysis` (from `ConfigureI
 `Settings.Index.Analysis` (from `GetSettingsAsync`). Reading the current set from the root `Settings.Analysis`
 returns nothing, which makes every existing component look new and falsely warns on every upgrade — always
 read current analysis from `Settings.Index.Analysis`.
-
-### Query Field Restrictions
-
-```csharp
-public class EmployeeIndex : VersionedIndex<Employee>
-{
-    // Restrict which fields can be queried via FilterExpression
-    public override ISet<string> AllowedQueryFields { get; } = new HashSet<string> { "company_id", "name", "age" };
-    public override ISet<string> AllowedAggregationFields { get; } = new HashSet<string> { "company_id", "age" };
-    public override ISet<string> AllowedSortFields { get; } = new HashSet<string> { "created_utc", "name" };
-}
-```
 
 ## Failure Log Messages
 

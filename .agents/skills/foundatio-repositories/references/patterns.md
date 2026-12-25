@@ -302,8 +302,7 @@ For `DailyIndex`/`MonthlyIndex`, you must also apply the mapping to existing phy
 ### Checklist: Adding a Queryable Model Field
 
 1. Add the property to the model class.
-2. Add the mapping in `ConfigureIndexMapping` (choose the correct field type from the table above).
+2. Add the mapping in `ConfigureIndexMapping` (choose the correct field type from the table above). If the index fills `AllowedQueryFields`, `AllowedAggregationFields`, or `AllowedSortFields`, add the field name there too.
 3. If changing an existing field's mapping, bump the index version and add a reindex script.
 4. If brand-new field, no version bump is needed.
-5. Add to `AllowedQueryFields` / `AllowedAggregationFields` / `AllowedSortFields` if the index restricts those sets.
-6. Decide whether existing documents need to be searchable on the new field immediately. If yes, create a Foundatio migration to backfill.
+5. Decide whether existing documents need to be searchable on the new field immediately. If yes, create a Foundatio migration to backfill.

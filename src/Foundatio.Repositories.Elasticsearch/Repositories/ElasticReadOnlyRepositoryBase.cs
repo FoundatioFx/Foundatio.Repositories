@@ -365,7 +365,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             if (query.GetCallerQuery() is null && systemQuery.Values.Any(o => query.Values.Contains(o.Key) && !ReferenceEquals(query.Values.Get<object>(o.Key), o.Value)))
                 query.BuildOption(QueryExpressionsExtensions.CallerQueryKey, query.Clone());
 
-            query.MergeFrom(systemQuery);
+            query.MergeFrom(systemQuery).BuildOption(AllowedFieldsVisitor.SystemQueryKey, systemQuery);
         }
 
         if (BeforeQuery == null || !BeforeQuery.HasHandlers)
