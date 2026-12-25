@@ -143,12 +143,15 @@ Earlier versions formatted the date with the process culture. Cultures whose def
 - `SaveAsync` throws `VersionConflictDocumentException`. Without a version check, it stores a second copy, and queries return both.
 - Maintenance reads the old dates as Gregorian. Thai years never expire. Hijri and Persian years look expired and are deleted when `MaxIndexAge` is set.
 
-Copy them as part of the upgrade, with all writers stopped and before calling `ConfigureIndexesAsync`, which runs maintenance:
+Copy them as part of the upgrade, with all writers stopped and before calling `ConfigureIndexesAsync`, which runs maintenance. Only delete an old index without copying it if you don't need any of its documents.
 
-1. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. Hijri and Persian months overlap two Gregorian months, so for those monthly indexes call it once for each. It throws `ArgumentException` for a day or month past `MaxIndexAge`: skip only that one, because the other month can still be within retention.
-2. Copy the documents into each new index. `create` keeps documents that are already there:
+1. Set `index.MaxIndexAge` to `null` until the copy is finished. Otherwise the next step throws for dates past that age.
+2. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. Hijri and Persian months overlap two Gregorian months, so for those monthly indexes call it once for each.
+3. Refresh the old index, because `_reindex` skips writes that are not searchable yet. Then copy the documents. `create` keeps documents that are already in the new index:
 
    ```json
+   POST logs-v1-2567.01.15/_refresh
+
    POST _reindex
    {
      "conflicts": "proceed",
@@ -157,7 +160,7 @@ Copy them as part of the upgrade, with all writers stopped and before calling `C
    }
    ```
 
-   When the old index overlaps two months, run this once for each new index and add a range query on the document date to `source`, so each one gets only its own month:
+   When the old index overlaps two months, run `_reindex` once for each new index and add a range query on the document date to `source`, so each one gets only its own month:
 
    ```json
    "source": {
@@ -165,7 +168,8 @@ Copy them as part of the upgrade, with all writers stopped and before calling `C
      "query": { "range": { "createdUtc": { "gte": "2026-10-01", "lt": "2026-11-01" } } }
    }
    ```
-3. Check that every document still within retention is in a new index, then delete the old index. If every day or month it covers was skipped in step 1, delete it without copying.
+4. Add up `created` and `version_conflicts` from the `_reindex` responses. Delete the old index only if the total equals the old index's document count.
+5. Restore `MaxIndexAge`. The next maintenance run applies retention to the new indexes by their real dates.
 
 Raising the schema version does not help, because `ReindexAsync` keeps the old date in the new name.
 :::
