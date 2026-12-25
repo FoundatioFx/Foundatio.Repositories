@@ -750,7 +750,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await OnDocumentsRemovingAsync(docs, options).AnyContext();
 
-        var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(), pending => DeleteDocumentsAsync(pending, options)).AnyContext();
+        var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(), pending => DeleteDocumentsAsync(pending, options),
+            hasVersionCheck: d => GetVersionToRemove(d, options) is not null).AnyContext();
 
         await InvalidateFailedWritesAsync(docs, results).AnyContext();
 
@@ -1905,7 +1906,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         return await WriteWithRetriesAsync(documents, isCreateOperation ? "adding" : "saving", retries, pending => pending.Count is 1
             ? IndexSingleDocumentAsync(pending[0], isCreateOperation, options)
-            : IndexDocumentsBulkAsync(pending, isCreateOperation, options)).AnyContext();
+            : IndexDocumentsBulkAsync(pending, isCreateOperation, options),
+            hasVersionCheck: d => !isCreateOperation && GetVersionToCheck(d, options) is not null).AnyContext();
     }
 
     private async Task<WriteResult[]> IndexSingleDocumentAsync(T document, bool isCreateOperation, ICommandOptions options)
@@ -2009,15 +2011,18 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// a minute to report that a shard is unavailable.
     /// Conflicts are never retried: the caller has to read the document again. Returns one result per document, in order.
     /// </summary>
-    private async Task<WriteResult[]> WriteWithRetriesAsync(IReadOnlyList<T> documents, string action, int retries, Func<IReadOnlyList<T>, Task<WriteResult[]>> sendAsync)
+    private async Task<WriteResult[]> WriteWithRetriesAsync(IReadOnlyList<T> documents, string action, int retries, Func<IReadOnlyList<T>, Task<WriteResult[]>> sendAsync, Func<T, bool> hasVersionCheck)
     {
         var timeProvider = ElasticIndex.Configuration.TimeProvider;
         long startTimestamp = timeProvider.GetTimestamp();
         var results = await sendAsync(documents).AnyContext();
 
+        // After a write block, the alias can point to a new index. A version of the old index can belong to a newer change there.
+        bool ShouldRetry(int i) => results[i].Status is WriteStatus.Rejected || (results[i].Status is WriteStatus.Blocked && !hasVersionCheck(documents[i]));
+
         for (int retry = 1; retry <= retries; retry++)
         {
-            int[] rejected = Enumerable.Range(0, results.Length).Where(i => results[i].Status is WriteStatus.Rejected).ToArray();
+            int[] rejected = Enumerable.Range(0, results.Length).Where(ShouldRetry).ToArray();
             if (rejected.Length is 0)
                 break;
 

@@ -5,10 +5,12 @@ using System.Threading.Tasks;
 using Elastic.Transport;
 using Foundatio.Caching;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
+using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -124,8 +126,8 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var write = changeType switch
         {
             ChangeType.Added => _repository.AddAsync(employees),
-            ChangeType.Saved => _repository.SaveAsync(employees),
-            _ => _repository.RemoveAsync(employees)
+            ChangeType.Saved => _repository.SaveAsync(employees, o => o.SkipVersionCheck()),
+            _ => _repository.RemoveAsync(employees, o => o.SkipVersionCheck())
         };
         await Task.Delay(500, TestCancellationToken);
         Assert.False(write.IsCompleted);
@@ -134,6 +136,49 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(changeType is ChangeType.Removed ? 0 : count, (await _repository.GetByIdsAsync(new Ids(employees.Select(e => e.Id)), o => o.Cache(false))).Count);
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Saved, 1)]
+    [InlineData(ChangeType.Removed, 1)]
+    [InlineData(ChangeType.Saved, 2)]
+    [InlineData(ChangeType.Removed, 2)]
+    public async Task WriteAsync_WhenReindexReplacesTheBlockedIndex_KeepsTheNewerChange(ChangeType changeType, int count)
+    {
+        // Arrange
+        await _client.Indices.DeleteAsync(_configuration.Employees.Name, TestCancellationToken);
+        var oldIndex = new VersionedEmployeeIndex(_faultConfiguration, 1);
+        var newIndex = new VersionedEmployeeIndex(_faultConfiguration, 2);
+        await using AsyncDisposableAction _ = new(async () =>
+        {
+            await oldIndex.DeleteAsync();
+            await newIndex.DeleteAsync();
+        });
+        await oldIndex.ConfigureAsync();
+        using var repository = new EmployeeRepository(oldIndex);
+        var employees = Enumerable.Range(0, count).Select(_ => NewEmployee("newer")).ToList();
+        await repository.AddAsync(employees);
+        var ids = new Ids(employees.Select(e => e.Id));
+        var staleEmployees = await repository.GetByIdsAsync(ids, o => o.Cache(false));
+        await repository.SaveAsync(employees, o => o.ImmediateConsistency());
+        await BlockWritesAsync(true, oldIndex.VersionedName);
+
+        // Act: sequence numbers start again in the new index, so there the newer documents get the versions of the stale ones
+        var write = changeType is ChangeType.Saved ? repository.SaveAsync(staleEmployees) : repository.RemoveAsync(staleEmployees);
+        await newIndex.ConfigureAsync();
+        var reindex = await _client.ReindexAsync(r => r.Source(s => s.Indices(oldIndex.VersionedName)).Dest(d => d.Index(newIndex.VersionedName)), TestCancellationToken);
+        Assert.Equal(count, reindex.Created);
+        var alias = await _client.Indices.UpdateAliasesAsync(a => a.Actions(
+            s => s.Remove(r => r.Index(oldIndex.VersionedName).Alias(oldIndex.Name)),
+            s => s.Add(r => r.Index(newIndex.VersionedName).Alias(newIndex.Name))), TestCancellationToken);
+        Assert.True(alias.IsValidResponse, alias.DebugInformation);
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => write);
+
+        // Assert
+        Assert.Contains("index write (api)", exception.Message);
+        var stored = await repository.GetByIdsAsync(ids, o => o.Cache(false));
+        Assert.Equal(staleEmployees.Select(e => e.Version).Order(), stored.Select(e => e.Version).Order());
+        Assert.Equal(employees.Select(e => e.UpdatedUtc).Order(), stored.Select(e => e.UpdatedUtc).Order());
     }
 
     [Theory]
@@ -150,7 +195,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         int requests = _invoker.CountRequests(method, path);
 
         // Act
-        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employees, o => o.Retry(2)));
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employees, o => o.SkipVersionCheck().Retry(2)));
 
         // Assert
         Assert.Contains("index write (api)", exception.Message);
@@ -776,9 +821,9 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 
-    private async Task BlockWritesAsync(bool isBlocked)
+    private async Task BlockWritesAsync(bool isBlocked, string? index = null)
     {
-        var response = await _client.Indices.PutSettingsAsync(_configuration.Employees.Name, r => r.Settings(s => s.Blocks(b => b.Write(isBlocked))), TestCancellationToken);
+        var response = await _client.Indices.PutSettingsAsync(index ?? _configuration.Employees.Name, r => r.Settings(s => s.Blocks(b => b.Write(isBlocked))), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 

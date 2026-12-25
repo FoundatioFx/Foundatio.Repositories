@@ -19,7 +19,7 @@ namespace Foundatio.Repositories
         /// <param name="retryCount">The number of retries: <c>Retry(3)</c> makes up to four attempts, <c>Retry(0)</c> makes one.</param>
         /// <remarks>
         /// Adds, saves and removes retry documents that Elasticsearch rejected because of load (429 or 503) or because the index
-        /// is blocked for writes. The first retry is always sent, the others only start within 30 seconds of the first request.
+        /// is blocked for writes, unless they check the version. The first retry is always sent, the others only start within 30 seconds of the first request.
         /// They never retry a version conflict, because the document has to be read again first. Patches also retry version conflicts.
         /// </remarks>
         public static T Retry<T>(this T options, int retryCount) where T : ICommandOptions

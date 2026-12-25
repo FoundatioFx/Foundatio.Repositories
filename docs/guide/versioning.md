@@ -101,7 +101,7 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | Operation | Mechanism | Uses your `Version`? | Retries |
 | --- | --- | --- | --- |
 | `AddAsync` | `op_type=create` | No (a duplicate id raises `DuplicateDocumentException`) | 429/503/write block: `Retry(n)` times (default 10) |
-| `SaveAsync` | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | 429/503/write block: `Retry(n)` times (default 10). 409 is never retried |
+| `SaveAsync` | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | 429/503: `Retry(n)` times (default 10). 409 is never retried, and neither is a write block when the version is checked |
 | `PatchAsync(id)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | Server-side, `Retry(n)` times (default 10) |
 | `PatchAsync(id)` JsonPatch / ActionPatch, or Partial with a default pipeline | GET, apply, index. `if_seq_no` **from that GET** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh GET (versioned only). **Non-versioned entities:** no check, so a change between the GET and the write is silently overwritten | Resilience policy: `Retry(n)` times, otherwise the policy default |
 | `PatchAsync(id)` ScriptPatch with a default pipeline | update-by-query on the id | No | None. Throws on conflict |
@@ -111,7 +111,7 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | `PatchAllAsync` PartialPatch with a default pipeline | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | None. **Known gap:** a conflict aborts processing, as in the next row |
 | `PatchAllAsync` ScriptPatch (caching enabled) / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. **Known gap:** if any item in a batch still fails, the error is logged and processing stops: no exception, the batch's successes aren't counted or notified, and later batches aren't processed |
 | `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | **Known gap:** conflicting documents are skipped and only logged |
-| `RemoveAsync(document)` / `RemoveAsync(documents)` | delete with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` or the document has no version | 429/503/write block: `Retry(n)` times (default 10). 409 is never retried |
+| `RemoveAsync(document)` / `RemoveAsync(documents)` | delete with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` or the document has no version | 429/503: `Retry(n)` times (default 10). 409 is never retried, and neither is a write block when the version is checked |
 | `RemoveAsync(id)` / `RemoveAsync(ids)` | delete | No | 429/503/write block: `Retry(n)` times (default 10) |
 | `RemoveAllAsync` (no listeners, no cache) | delete-by-query, `conflicts=proceed` | No | Re-runs up to `Retry(n) + 1` passes while conflicts remain. Leftovers are only logged |
 
@@ -125,7 +125,7 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503, or because the index is blocked for writes. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`**: documents rejected with 429 or 503, or because the index is blocked for writes and no version is checked. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
 - **Resilience policy** (JsonPatch, ActionPatch, pipeline Partial): the whole fetch, change and write. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
 - **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
