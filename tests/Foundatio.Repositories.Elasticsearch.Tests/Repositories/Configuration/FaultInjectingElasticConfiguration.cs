@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -41,6 +42,7 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     private static readonly Dictionary<string, IEnumerable<string>> _headers = new() { ["x-elastic-product"] = ["Elasticsearch"] };
     private readonly HttpRequestInvoker _inner = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path, int StatusCode, string Body)> _responses = new();
+    private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _droppedResponses = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _requests = new();
 
     public ResponseFactory ResponseFactory => _inner.ResponseFactory;
@@ -52,15 +54,24 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
             _responses.Enqueue((method, path, statusCode, body));
     }
 
+    /// <summary>Sends the next request with this method whose path contains <paramref name="path"/>, but drops the connection in the middle of the answer.</summary>
+    public void DropResponse(HttpMethod method, string path) => _droppedResponses.Enqueue((method, path));
+
     public int CountRequests(HttpMethod method, string path) => _requests.Count(r => r.Method == method && r.Path.Contains(path, StringComparison.Ordinal));
 
     public TResponse Request<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData)
         where TResponse : TransportResponse, new()
         => GetInvoker(endpoint).Request<TResponse>(endpoint, boundConfiguration, postData);
 
-    public Task<TResponse> RequestAsync<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData, CancellationToken cancellationToken = default)
+    public async Task<TResponse> RequestAsync<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData, CancellationToken cancellationToken = default)
         where TResponse : TransportResponse, new()
-        => GetInvoker(endpoint).RequestAsync<TResponse>(endpoint, boundConfiguration, postData, cancellationToken);
+    {
+        var response = await GetInvoker(endpoint).RequestAsync<TResponse>(endpoint, boundConfiguration, postData, cancellationToken);
+        if (_droppedResponses.TryPeek(out var dropped) && endpoint.Method == dropped.Method && endpoint.Uri.AbsolutePath.Contains(dropped.Path, StringComparison.Ordinal) && _droppedResponses.TryDequeue(out _))
+            throw new IOException("The response ended prematurely.");
+
+        return response;
+    }
 
     private IRequestInvoker GetInvoker(Endpoint endpoint)
     {

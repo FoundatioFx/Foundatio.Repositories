@@ -9,6 +9,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
+using Elastic.Transport;
 using Elastic.Transport.Extensions;
 using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -750,7 +751,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await OnDocumentsRemovingAsync(docs, options).AnyContext();
 
-        var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(), pending => DeleteDocumentsAsync(pending, options),
+        var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(),
+            pending => SendWriteAsync(pending.Count, () => DeleteDocumentsAsync(pending, options)),
             hasVersionCheck: d => GetVersionToRemove(d, options) is not null).AnyContext();
 
         await InvalidateFailedWritesAsync(docs, results).AnyContext();
@@ -1904,9 +1906,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
         }
 
-        return await WriteWithRetriesAsync(documents, isCreateOperation ? "adding" : "saving", retries, pending => pending.Count is 1
-            ? IndexSingleDocumentAsync(pending[0], isCreateOperation, options)
-            : IndexDocumentsBulkAsync(pending, isCreateOperation, options),
+        return await WriteWithRetriesAsync(documents, isCreateOperation ? "adding" : "saving", retries,
+            pending => SendWriteAsync(pending.Count, () => pending.Count is 1
+                ? IndexSingleDocumentAsync(pending[0], isCreateOperation, options)
+                : IndexDocumentsBulkAsync(pending, isCreateOperation, options)),
             hasVersionCheck: d => !isCreateOperation && GetVersionToCheck(d, options) is not null).AnyContext();
     }
 
@@ -2043,6 +2046,22 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// When the connection drops in the middle of an answer, the client throws instead of returning a response.
+    /// Elasticsearch may have applied the write by then, so report it as failed.
+    /// </summary>
+    private static async Task<WriteResult[]> SendWriteAsync(int documentCount, Func<Task<WriteResult[]>> sendAsync)
+    {
+        try
+        {
+            return await sendAsync().AnyContext();
+        }
+        catch (UnexpectedTransportException ex)
+        {
+            return Enumerable.Repeat(new WriteResult(WriteStatus.Failed, ex.Message, ex), documentCount).ToArray();
+        }
     }
 
     /// <summary>Doubles from 50 ms up to 2 seconds. Half of each wait is random so that writers rejected together don't all come back together.</summary>

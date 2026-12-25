@@ -494,7 +494,7 @@ catch (DuplicateDocumentException ex)
 - The first retry is always sent. The others only start within **30 seconds** of the first request, even if retries are left. Elasticsearch can hold a request for a minute before it reports unavailable shards, so after such a request there is one more attempt.
 - `o.Retry(n)` changes the number of retries, not the time limit. `o.Retry(0)` fails right away.
 - **Version conflicts and duplicates (409)** are **never** retried; the caller has to re-read and re-apply.
-- Timeouts and a 503 from a gateway or proxy are **not** retried by the repository, because the write may have been applied. The Elasticsearch client has its own rule: when it is configured with several nodes, it sends a request that got a 502, 503 or 504 to the next node. `o.Retry(n)` doesn't change that.
+- Timeouts, dropped connections and a 503 from a gateway or proxy are **not** retried by the repository, because the write may have been applied. The Elasticsearch client has its own rule: when it is configured with several nodes, it sends a request that got a 502, 503 or 504 to the next node. `o.Retry(n)` doesn't change that.
 
 ::: tip
 For operations where version conflicts are expected (e.g., high-contention counters), use a `ScriptPatch` instead of `SaveAsync`. Script patches run on the Elasticsearch node and conflicts are retried server-side (`retry_on_conflict`, set with `o.Retry(n)`, default 10).

@@ -383,6 +383,62 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(ChangeType.Added, 1)]
+    [InlineData(ChangeType.Saved, 1)]
+    [InlineData(ChangeType.Removed, 1)]
+    [InlineData(ChangeType.Added, 2)]
+    [InlineData(ChangeType.Saved, 2)]
+    [InlineData(ChangeType.Removed, 2)]
+    public async Task WriteAsync_WhenConnectionDropsInTheAnswer_InvalidatesTheCache(ChangeType changeType, int count)
+    {
+        // Arrange
+        var employees = Enumerable.Range(0, count).Select(_ => NewEmployee("old")).ToList();
+        if (changeType is ChangeType.Added)
+            await _cache.SetAsync($"Employee:{employees[0].Id}", new List<FindHit<Employee>> { new(employees[0].Id, null, 0) });
+        else
+            await _repository.AddAsync(employees, o => o.Cache());
+        employees.ForEach(e => e.Name = "new");
+        _notified.Clear();
+        if (count is 1)
+            _invoker.DropResponse(changeType is ChangeType.Removed ? HttpMethod.DELETE : HttpMethod.PUT, "/_doc/");
+        else
+            _invoker.DropResponse(HttpMethod.POST, "/_bulk");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => changeType switch
+        {
+            ChangeType.Added => _repository.AddAsync(employees),
+            ChangeType.Saved => _repository.SaveAsync(employees),
+            _ => _repository.RemoveAsync(employees)
+        });
+
+        // Assert
+        Assert.Empty(_notified);
+        Assert.False(await _cache.ExistsAsync($"Employee:{employees[0].Id}"));
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenConnectionDropsDuringARetry_ReportsTheDocumentsAlreadyAdded()
+    {
+        // Arrange
+        Employee[] employees = [NewEmployee("one"), NewEmployee("two")];
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"create":{"_index":"employees","_id":"{{employees[0].Id}}","status":201,"_seq_no":0,"_primary_term":1} },
+              {"create":{"_index":"employees","_id":"{{employees[1].Id}}","status":429,"error":{{RejectedError}} } }
+            ]}
+            """);
+        _invoker.DropResponse(HttpMethod.PUT, "/_doc/");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.AddAsync(employees));
+
+        // Assert
+        Assert.Contains($"1 of 2 documents (ids: {employees[1].Id})", exception.Message);
+        Assert.Equal(["one"], _notified);
+    }
+
+    [Theory]
     [InlineData(ChangeType.Added)]
     [InlineData(ChangeType.Saved)]
     [InlineData(ChangeType.Removed)]
