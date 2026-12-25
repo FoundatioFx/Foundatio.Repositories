@@ -81,6 +81,11 @@ namespace Foundatio.Repositories
                 TimeZone = timeZone
             });
         }
+
+        public static IRepositoryQuery<T> DateRange<T>(this IRepositoryQuery<T> query, DateTime? utcStart, DateTime? utcEnd, Expression<Func<T, object?>> objectPath, string? timeZone = null) where T : class
+        {
+            return query.DateRange<IRepositoryQuery<T>, T>(utcStart, utcEnd, objectPath, timeZone);
+        }
     }
 }
 
