@@ -628,6 +628,22 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.Equal(employees.Select(e => ((string?)e.Id, (TimeSpan?)TimeSpan.FromMinutes(1))).Order(), repository.Messages.Order());
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PatchAsync_WithJsonPatch_SetsDatesLikeASave(int count)
+    {
+        // Arrange
+        var employees = NewEmployees(count);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+
+        // Act
+        await PatchAsync(_employeeRepository, employees, Set(PatchType.Json, "createdUtc", "2999-01-01T00:00:00Z"));
+
+        // Assert
+        Assert.All(await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false)), e => Assert.Equal(e.UpdatedUtc, e.CreatedUtc));
+    }
+
     [Fact]
     public async Task PatchAsync_WithActionPatch_GivesHandlersTheNewVersion()
     {
