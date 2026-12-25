@@ -33,6 +33,9 @@ namespace Foundatio.Repositories
         /// parent/child repositories the error is thrown only when the fallback search does not find the document. The fallback
         /// search must also be complete: an unavailable index, a failed shard or a timeout throws. Documents already in the
         /// cache are returned without a read. Removing documents by ID always behaves as if this option is on.
+        /// The exception's <see cref="Exception.Data"/> has every read error under <c>MultiGetErrors</c>, as an
+        /// <see cref="System.Collections.Generic.IReadOnlyCollection{T}"/> of <see cref="Elastic.Clients.Elasticsearch.Core.MGet.MultiGetError"/>. It isn't
+        /// set when the fallback search itself fails.
         /// </remarks>
         public static T ThrowOnMultiGetErrors<T>(this T options, bool enabled = true) where T : ICommandOptions
         {

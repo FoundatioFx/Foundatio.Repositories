@@ -230,7 +230,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             var missingIds = itemsToFind.Select(id => id.Value).ToHashSet();
             itemErrors.RemoveAll(e => !missingIds.Contains(e.Id));
             if (itemErrors.Count > 0 && options.ShouldThrowOnMultiGetErrors())
-                throw new DocumentException(GetMultiGetErrorMessage(itemErrors));
+                throw new DocumentException(GetMultiGetErrorMessage(itemErrors)) { Data = { ["MultiGetErrors"] = itemErrors.AsReadOnly() } };
 
             // A document that could not be read may still exist, so it must not be cached as not found.
             missingIds.ExceptWith(itemErrors.Select(e => e.Id));
@@ -254,12 +254,13 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     /// <summary>
     /// Searches for the IDs that are still missing and moves the ones it finds from <paramref name="itemsToFind"/> to <paramref name="hits"/>.
     /// </summary>
-    /// <returns>The last search that found documents, or nulls if none did. The searches differ only in their IDs.</returns>
+    /// <returns>A search that found partial documents if there is one, otherwise the last search that found documents, or nulls if none did.</returns>
     private async Task<(IRepositoryQuery? Query, ICommandOptions? Options)> FindRemainingItemsAsync(HashSet<Id> itemsToFind, List<FindHit<T>> hits, ICommandOptions options)
     {
         // Searching for a limited number of IDs at a time stays inside the result window (10,000 by default).
         const int batchSize = 1000;
-        (IRepositoryQuery?, ICommandOptions?) lastSearch = default;
+        IRepositoryQuery? searchQuery = null;
+        ICommandOptions? searchOptions = null;
         var requestedIds = itemsToFind.ToHashSet();
         string[] ids = requestedIds.Select(id => id.Value).Distinct().ToArray();
         foreach (string[] batch in ids.Chunk(batchSize))
@@ -278,11 +279,11 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                     AddFoundHit(hit, hits, itemsToFind);
             } while (await response.NextPageAsync().AnyContext());
 
-            if (hits.Count > hitsBeforeSearch)
-                lastSearch = (query, findOptions);
+            if (hits.Count > hitsBeforeSearch && !HasProjection(searchQuery, searchOptions))
+                (searchQuery, searchOptions) = (query, findOptions);
         }
 
-        return lastSearch;
+        return (searchQuery, searchOptions);
     }
 
     private static void AddFoundHit(FindHit<T> hit, List<FindHit<T>> hits, HashSet<Id> itemsToFind)
@@ -1294,7 +1295,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     /// <param name="hasHitsFromKey">Whether some hits came from the cache key of the read, which writes don't invalidate.</param>
     private Task CacheReadAsync(ICollection<FindHit<T>> findHits, ICommandOptions options, IRepositoryQuery? searchQuery = null, ICommandOptions? searchOptions = null, bool hasHitsFromKey = false)
     {
-        bool isPartial = HasProjection(options) || HasProjection(searchQuery) || (searchOptions is not null && HasProjection(searchOptions));
+        bool isPartial = HasProjection(options) || HasProjection(searchQuery, searchOptions);
         if (!isPartial && !hasHitsFromKey)
         {
             bool isDirtyRead = searchQuery is not null && options.GetConsistency(DefaultConsistency) is Consistency.Eventual;
@@ -1336,6 +1337,11 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     {
         return options.GetIncludes().Count > 0 || options.GetExcludes().Count > 0
             || !String.IsNullOrEmpty(options.GetIncludeMask()) || !String.IsNullOrEmpty(options.GetExcludeMask());
+    }
+
+    private bool HasProjection(IRepositoryQuery? query, ICommandOptions? options)
+    {
+        return HasProjection(query) || (options is not null && HasProjection(options));
     }
 
     private bool HasProjection(IRepositoryQuery? query)

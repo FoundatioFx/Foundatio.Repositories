@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Core.MGet;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Parsers;
 using Foundatio.Repositories.Elasticsearch.Extensions;
@@ -935,6 +936,8 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Contains(identities[0].Id, exception.Message);
         Assert.Contains("index_closed_exception", exception.Message);
         Assert.EndsWith("and 2 more", exception.Message);
+        var errors = Assert.IsAssignableFrom<IReadOnlyCollection<MultiGetError>>(exception.Data["MultiGetErrors"]);
+        Assert.Equal(identities.Select(i => i.Id).Order(), errors.Select(e => e.Id).Order());
         Assert.Equal(0, _cache.Count);
     }
 
@@ -1009,26 +1012,26 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(log, Assert.Single(await _dailyRepository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors(false))));
     }
 
-    [Fact]
-    public async Task GetByIdsAsync_WithRoutedDocumentRequestedWithoutRouting_ReturnsDocumentOnce()
-    {
-        using var repository = new RoutedLogEventRepository(_configuration);
-        var log = await repository.AddAsync(LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
-
-        Assert.Equal(log, Assert.Single(await repository.GetByIdsAsync([log.Id])));
-    }
-
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task GetByIdsAsync_WithOptionsFromPagedSearch_ReturnsAllDocuments(bool useSearchAfter)
+    [InlineData("offset")]
+    [InlineData("search-after")]
+    [InlineData("search-before")]
+    [InlineData("scroll")]
+    public async Task GetByIdsAsync_WithOptionsFromPagedSearch_ReturnsAllDocuments(string paging)
     {
         var logs = await AddOutOfSyncLogsAsync(3);
 
-        // Moving to the next page changes the options that the search was started with.
-        var options = new CommandOptions<LogEvent>().PageLimit(1).SearchAfterPaging(useSearchAfter).ThrowOnMultiGetErrors();
+        // Moving to another page changes the options that the search was started with.
+        var options = new CommandOptions<LogEvent>().PageLimit(1).SearchAfterPaging(paging.StartsWith("search")).ThrowOnMultiGetErrors();
+        if (paging is "scroll")
+            options.SnapshotPaging();
         var page = await _dailyRepository.FindAsync(new RepositoryQuery<LogEvent>(), options);
-        Assert.True(await page.NextPageAsync());
+        if (paging is "scroll")
+            options.SnapshotPagingScrollId(page);
+        else
+            Assert.True(await page.NextPageAsync());
+        if (paging is "search-before")
+            options.SearchBeforeToken(page.GetSearchBeforeToken(), _serializer);
 
         var results = await _dailyRepository.GetByIdsAsync(new Ids(logs.Select(l => l.Id)), options);
 
@@ -1040,6 +1043,7 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     {
         using var repository = new RoutedLogEventRepository(_configuration);
         var log = await repository.AddAsync(LogEventGenerator.Generate(GenerateLogId(2000), createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+        await CreateUnavailableIndexAsync("daily-logevents-v1-2000.01.01", "daily-logevents-2000.01.01");
 
         Assert.Equal(log, Assert.Single(await repository.GetByIdsAsync([log.Id], o => o.ThrowOnMultiGetErrors())));
     }
@@ -1079,6 +1083,7 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
 
         var stats = await _client.Indices.StatsAsync(s => s.Indices(_configuration.DailyLogEvents.Name), TestCancellationToken);
         Assert.Equal(0, stats.All.Total!.Search!.OpenContexts);
+        Assert.Equal(0, stats.All.Total.Search.ScrollTotal);
     }
 
     [Theory]
@@ -1134,6 +1139,28 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
 
         var results = await _dailyRepository.GetByIdsAsync([log1.Id, log2.Id], o => o.Cache(cacheKey));
         Assert.Equal([log1.Id, log2.Id], results.Select(l => l.Id).Order());
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithProjectionInOneFallbackSearch_DoesNotCacheDocumentsById()
+    {
+        // The fallback searches for 1000 IDs at a time, and a handler limits the fields of the first search only.
+        var logs = await AddOutOfSyncLogsAsync(1001);
+        var ids = new Ids(logs.Select(l => l.Id));
+        int searches = 0;
+        _dailyRepository.BeforeQuery.AddSyncHandler((_, args) =>
+        {
+            if (++searches is 1)
+                args.Options.Include("id");
+        });
+
+        var results = await _dailyRepository.GetByIdsAsync(ids, o => o.Cache().ImmediateConsistency());
+        Assert.Equal(1001, results.Count);
+        Assert.Equal(2, searches);
+
+        _cache.ResetStats();
+        await _dailyRepository.GetByIdsAsync(ids, o => o.ReadCache());
+        Assert.Equal(0, _cache.Hits);
     }
 
     [Fact]

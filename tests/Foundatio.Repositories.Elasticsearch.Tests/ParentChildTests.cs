@@ -370,6 +370,8 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         Assert.True(closeResponse.IsValidResponse, closeResponse.DebugInformation);
         Assert.Empty(await repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors(false)));
         await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
+        // A point in time skips closed indexes when it is opened, so the search would not notice them.
+        await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.SearchAfterPaging(SearchAfterPagingMode.PointInTime).ThrowOnMultiGetErrors()));
         await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAsync(child.Id));
 
         // Without an index there are no documents.

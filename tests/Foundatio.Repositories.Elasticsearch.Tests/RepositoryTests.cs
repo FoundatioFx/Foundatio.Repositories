@@ -10,6 +10,7 @@ using Foundatio.Caching;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Options;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
@@ -2216,11 +2217,15 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         _employeeRepository.DocumentsRemoving.AddSyncHandler((_, args) => events.AddRange(args.Documents.Select(d => $"removing {d.Id}")));
         _employeeRepository.DocumentsRemoved.AddSyncHandler((_, args) => events.AddRange(args.Documents.Select(d => $"removed {d.Id}")));
         _messageBus.ResetMessagesSent();
+        _cache.ResetStats();
 
         // Act
-        await _employeeRepository.RemoveAsync(ids);
+        var options = new CommandOptions<Employee>();
+        await _employeeRepository.RemoveAsync(ids, options);
 
         // Assert
+        Assert.Equal(isCached ? count : 0, _cache.Hits);
+        Assert.Equal(SoftDeleteQueryMode.ActiveOnly, options.GetSoftDeleteMode());
         Assert.Empty(await _employeeRepository.GetByIdsAsync(ids, o => o.IncludeSoftDeletes()));
         Assert.Empty(await _employeeRepository.GetByIdsAsync(ids, o => o.ReadCache().IncludeSoftDeletes()));
         Assert.Equal(employees.SelectMany(e => new[] { $"removing {e.Id}", $"removed {e.Id}" }).Order(), events.Order());

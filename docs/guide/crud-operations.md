@@ -85,6 +85,7 @@ var employees = await repository.GetByIdsAsync(ids, o => o.ThrowOnMultiGetErrors
 - Time-series and parent/child repositories look for remaining IDs with a fallback search. The error is thrown only if that search doesn't find the document. The search must also be complete: an unavailable index, a failed shard or a timeout throws.
 - An index that doesn't exist has no documents, so its IDs are omitted too. That covers daily and monthly indexes that retention removed, and repositories that don't have an index yet. If a `BeforeQuery` handler limits the fallback search to several indexes and one of them doesn't exist, the call throws, because Elasticsearch then searches none of them.
 - The option doesn't bypass cached documents or make the fallback search real-time.
+- The exception's `Data["MultiGetErrors"]` has every read error as an `IReadOnlyCollection<MultiGetError>`; the message lists the first ten. It isn't set when the fallback search itself fails.
 
 ### Get All Documents
 
@@ -194,7 +195,7 @@ await repository.RemoveAsync("employee-123");
 ::: warning Time-series documents with a changed date
 A document is deleted from the index that its current date maps to.
 
-If you save a document with a different date, a copy stays in the old day's index, and removing by ID deletes only one of the two. To delete every copy, find the documents by ID and remove those:
+If you save a document with a different date, a copy stays in the old day's index, and removing by ID deletes only one of the two. (If the model is `IVersioned`, the save throws a `VersionConflictDocumentException` instead, unless you use `SkipVersionCheck()`.) To delete every copy, find the documents by ID and remove those:
 
 ```csharp
 var copies = await repository.FindAsync(q => q.Id(id), o => o.IncludeSoftDeletes());
