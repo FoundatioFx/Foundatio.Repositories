@@ -45,10 +45,9 @@ public class DefaultSortQueryBuilder : IElasticQueryBuilder
             idField += ".keyword";
 
         // Indexes created outside this library (e.g. by Logstash) may not map id. The code mapping can't reveal that, so
-        // let Elasticsearch treat id as missing on those shards instead of failing them. Live and backward cursors skip or
-        // repeat documents unless id is a unique tiebreaker, so those searches must still be rejected.
-        bool requiresUniqueId = ctx.Options.ShouldUseSearchAfterPaging()
-            && (ctx.Options.GetSearchAfterPagingMode() is SearchAfterPagingMode.Live || ctx.Options.HasSearchBefore());
+        // let Elasticsearch treat id as missing on those shards instead of failing them. Live cursors skip or repeat
+        // documents unless id is a unique tiebreaker, so those searches must still be rejected.
+        bool requiresUniqueId = ctx.Options.ShouldUseSearchAfterPaging() && ctx.Options.GetSearchAfterPagingMode() is SearchAfterPagingMode.Live;
 
         var idSort = sortFields.Find(s => s?.Field?.Field is { } field && String.Equals(resolver.GetSortFieldName(field), idField, StringComparison.Ordinal))?.Field;
         if (idSort is null)

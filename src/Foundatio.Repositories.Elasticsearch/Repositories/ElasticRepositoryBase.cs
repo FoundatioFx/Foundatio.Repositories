@@ -1406,19 +1406,34 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         long recordsProcessed = 0;
         var results = await FindAsAsync<TResult>(query, options).AnyContext();
-        do
+        try
         {
-            if (results.Hits.Count == 0)
-                break;
-
-            if (!await processFunc(results).AnyContext())
+            do
             {
-                _logger.LogTrace("Aborted batch processing");
-                break;
-            }
+                if (results.Hits.Count == 0)
+                    break;
 
-            recordsProcessed += results.Documents.Count;
-        } while (await results.NextPageAsync().AnyContext());
+                if (!await processFunc(results).AnyContext())
+                {
+                    _logger.LogTrace("Aborted batch processing");
+                    break;
+                }
+
+                recordsProcessed += results.Documents.Count;
+            } while (await results.NextPageAsync().AnyContext());
+        }
+        finally
+        {
+            // Paging to the end closes the point in time or scroll, so only an aborted or failed batch leaves it open.
+            if (results.HasMore)
+            {
+                if (options.IsRepoOwnedPointInTime())
+                    await CloseRepoOwnedPointInTimeAsync(results.GetPointInTimeId()).AnyContext();
+
+                if (!options.HasSnapshotScrollId())
+                    await ClearScrollAsync(results.GetScrollId()).AnyContext();
+            }
+        }
 
         await RefreshForConsistency(query, options).AnyContext();
 

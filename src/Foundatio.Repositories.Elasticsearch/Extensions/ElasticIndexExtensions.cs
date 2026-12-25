@@ -8,6 +8,7 @@ using Elastic.Clients.Elasticsearch.Core.Bulk;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
+using Elastic.Transport;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Exceptions;
@@ -73,7 +74,7 @@ public static class ElasticIndexExtensions
 
         if (!response.IsValidResponse)
         {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+            if (IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
@@ -125,9 +126,9 @@ public static class ElasticIndexExtensions
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
 
-        if (!response.IsValidResponse)
+        if (IsFailedSubmit(response))
         {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+            if (IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
@@ -179,6 +180,22 @@ public static class ElasticIndexExtensions
         return results;
     }
 
+    /// <summary>
+    /// The client reports a 404 as valid unless the body repeats the status, which a failed async search doesn't do.
+    /// </summary>
+    private static bool IsFailedSubmit<T>(SubmitAsyncSearchResponse<T> response)
+    {
+        return !response.IsValidResponse || response.ApiCallDetails is { HttpStatusCode: 404 };
+    }
+
+    /// <summary>
+    /// A missing index has no results, but a missing point in time expired before paging finished.
+    /// </summary>
+    private static bool IsMissingIndex(ApiCallDetails? details, ICommandOptions options)
+    {
+        return details is { HttpStatusCode: 404 } && !options.ShouldUseSearchAfterPagingPointInTime();
+    }
+
     public static IEnumerable<FindHit<T>> ToFindHits<T>(this IEnumerable<Hit<T>> hits) where T : class
     {
         return hits.Select(h => h.ToFindHit());
@@ -203,7 +220,7 @@ public static class ElasticIndexExtensions
 
     public static CountResult ToCountResult<T>(this SubmitAsyncSearchResponse<T> response, ICommandOptions options, ITextSerializer serializer, ILogger? logger = null) where T : class, new()
     {
-        if (!response.IsValidResponse)
+        if (IsFailedSubmit(response))
         {
             if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
                 return new FindResults<T>();
@@ -318,8 +335,10 @@ public static class ElasticIndexExtensions
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
         }
 
-        int limit = options.GetLimit();
-        var docs = response.Hits.Take(limit).ToFindHits().ToList();
+        if (response.Shards is { Failed: > 0 })
+            throw new DocumentException($"Error while searching: {response.Shards.Failed} of {response.Shards.Total} shards failed while scrolling. The scroll already moved past this page, so start a new one instead of retrying.");
+
+        var docs = response.Hits.ToFindHits().ToList();
 
         var data = new DataDictionary();
         if (response.ScrollId is not null)
@@ -327,7 +346,10 @@ public static class ElasticIndexExtensions
 
         var results = new FindResults<T>(docs, response.Total, response.ToAggregations(serializer, logger), null, data);
         var protectedResults = (IFindResults<T>)results;
-        protectedResults.HasMore = response.Hits.Count > 0 && response.Hits.Count >= limit;
+
+        // Elasticsearch keeps the page size of the request that opened the scroll. A caller that continues by scroll id may not
+        // have repeated that size, so only an empty page is known to be the last one.
+        protectedResults.HasMore = docs.Count > 0 && (options.HasSnapshotScrollId() || docs.Count >= options.GetLimit());
 
         protectedResults.Page = options.GetPage();
 
