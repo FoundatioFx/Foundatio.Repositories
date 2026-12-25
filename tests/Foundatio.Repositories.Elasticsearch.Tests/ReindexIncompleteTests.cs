@@ -114,20 +114,31 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.False(await ExistsAsync(OldIndex));
     }
 
-    [Fact]
-    public async Task ReindexAsync_WhenTheOldIndexHasUnrefreshedWrites_CopiesThem()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(85)]
+    [InlineData(91)]
+    public async Task ReindexAsync_WhenTheOldIndexHasUnrefreshedWrites_CopiesThem(int writeAtProgress)
     {
         // Arrange
-        await _client.Indices.DeleteAsync(OldIndex, cancellationToken: TestCancellationToken);
-        await CreateIndexAsync(OldIndex, d => d.Aliases(a => a.Add(Alias, _ => { })).Settings(s => s.RefreshInterval(Duration.MinusOne)));
-        await _client.IndexAsync(new Doc("1", "unrefreshed", LongAgo), i => i.Index(OldIndex), TestCancellationToken);
+        await RecreateOldIndexAsync(shards: 1, s => s.RefreshInterval(Duration.MinusOne));
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        bool written = false;
 
         // Act
-        await _reindexer.ReindexAsync(CreateWorkItem());
+        await _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
+        {
+            if (written || progress != writeAtProgress)
+                return;
+
+            written = true;
+            var response = await _client.IndexAsync(new Doc("2", "unrefreshed", LongAgo), i => i.Index(OldIndex), TestCancellationToken);
+            Assert.True(response.IsValidResponse);
+        });
 
         // Assert
         Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
-        Assert.Equal(1, await CountAsync(NewIndex));
+        Assert.Equal(2, await CountAsync(NewIndex));
     }
 
     [Theory]
