@@ -258,6 +258,195 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(2, _cache.Misses);
     }
 
+    [Theory]
+    [InlineData("Include")]
+    [InlineData("Exclude")]
+    [InlineData("IncludeMask")]
+    [InlineData("ExcludeMask")]
+    public async Task GetByIdAsync_WithProjection_DoesNotCachePartialDocumentById(string projection)
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var partial = await _employeeRepository.GetByIdAsync(employee.Id, o => projection switch
+        {
+            "Include" => o.Cache().Include(e => e.Name),
+            "Exclude" => o.Cache().Exclude(e => e.CompanyName),
+            "IncludeMask" => o.Cache().IncludeMask("name"),
+            _ => o.Cache().ExcludeMask("companyName")
+        });
+        var full = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache());
+
+        // Assert
+        Assert.NotNull(partial);
+        Assert.Equal(employee.Name, partial.Name);
+        Assert.Null(partial.CompanyName);
+        Assert.NotNull(full);
+        Assert.Equal(employee.CompanyName, full.CompanyName);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithProjection_DoesNotCachePartialDocumentsById()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var partial = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id), o => o.Cache().Include(e => e.Name));
+        var full = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id), o => o.Cache());
+
+        // Assert
+        Assert.Null(Assert.Single(partial).CompanyName);
+        Assert.Equal(employee.CompanyName, Assert.Single(full).CompanyName);
+    }
+
+    [Theory]
+    [InlineData("id")]
+    [InlineData("ids")]
+    [InlineData("find-one")]
+    public async Task AddDocumentsToCacheAsync_WithProjectedRead_DoesNotCachePartialDocumentUnderOverriddenKey(string read)
+    {
+        // Arrange: the repository override also caches each document by email address.
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var partial = read switch
+        {
+            "id" => await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache().Include(e => e.EmailAddress)),
+            "ids" => Assert.Single(await _employeeRepository.GetByIdsAsync(new Ids(employee.Id), o => o.Cache().Include(e => e.EmailAddress))),
+            _ => (await _employeeRepository.FindOneAsync(q => q.Id(employee.Id).Include(e => e.EmailAddress), o => o.Cache("partial"))).Document
+        };
+        var full = await _employeeRepository.GetByEmailAddressAsync(employee.EmailAddress!);
+
+        // Assert
+        Assert.NotNull(partial);
+        Assert.Equal(employee.EmailAddress, partial.EmailAddress);
+        Assert.Null(partial.CompanyName);
+        Assert.NotNull(full.Document);
+        Assert.Equal(employee.CompanyName, full.Document.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithHitsFromCacheKey_DoesNotCacheThemById(bool projected)
+    {
+        // Arrange: put a document under a custom key that is stale, and optionally partial, by the time it is read again.
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        var other = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+        await _employeeRepository.GetByIdsAsync(new Ids(employee.Id), o => projected ? o.Cache("custom").Include(e => e.Name) : o.Cache("custom"));
+        employee.Name = "Updated";
+        employee = await _employeeRepository.SaveAsync(employee);
+
+        // Act
+        var results = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id, other.Id), o => o.Cache("custom"));
+        var current = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache());
+
+        // Assert
+        Assert.Equal(2, results.Count);
+        Assert.Equal(employee, current);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithProjectionAndDefaultCacheKey_DoesNotCachePartialDocumentUnderThatKey()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        await _employeeRepository.GetByIdAsync(employee.Id, o => o.DefaultCacheKey("default").Cache().Include(e => e.Name));
+        var full = await _employeeRepository.GetByIdAsync(employee.Id, o => o.DefaultCacheKey("default").Cache());
+
+        // Assert
+        Assert.NotNull(full);
+        Assert.Equal(employee.CompanyName, full.CompanyName);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithIncludedDefaultExclude_IsNotAnsweredByDocumentCachedWithoutIt()
+    {
+        // Arrange
+        var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var cached = await repository.GetByIdAsync(log.Id, o => o.Cache());
+
+        // Act
+        var single = await repository.GetByIdAsync(log.Id, o => o.Cache().Include(e => e.CompanyId));
+        var multiple = await repository.GetByIdsAsync(new Ids(log.Id), o => o.Cache().Include(e => e.CompanyId));
+
+        // Assert
+        Assert.NotNull(cached);
+        Assert.Null(cached.CompanyId);
+        Assert.Equal(log.CompanyId, single?.CompanyId);
+        Assert.Equal(log.CompanyId, Assert.Single(multiple).CompanyId);
+    }
+
+    [Fact]
+    public async Task FindOneAsync_WithDefaultExcludesAndImmediateConsistency_CachesDocumentById()
+    {
+        // Arrange
+        var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        await repository.FindOneAsync(q => q.Id(log.Id), o => o.Cache("log").ImmediateConsistency());
+        _cache.ResetStats();
+        var cached = await repository.GetByIdAsync(log.Id, o => o.ReadCache());
+
+        // Assert
+        Assert.Equal(log.Id, cached?.Id);
+        Assert.Equal(1, _cache.Hits);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithProjectionAndCacheKey_CachesPartialDocumentOnlyUnderThatKey()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache("partial").IncludeMask("id,name"));
+        var full = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache());
+        _cache.ResetStats();
+        var cachedPartial = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache("partial").IncludeMask("id,name"));
+
+        // Assert
+        Assert.NotNull(full);
+        Assert.Equal(employee.CompanyName, full.CompanyName);
+        Assert.NotNull(cachedPartial);
+        Assert.Equal(employee.Name, cachedPartial.Name);
+        Assert.Null(cachedPartial.CompanyName);
+        Assert.Equal(1, _cache.Hits);
+    }
+
+    [Theory]
+    [InlineData("Include")]
+    [InlineData("Exclude")]
+    [InlineData("IncludeMask")]
+    [InlineData("ExcludeMask")]
+    public async Task FindOneAsync_WithQueryProjection_DoesNotCachePartialDocumentById(string projection)
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var partial = await _employeeRepository.FindOneAsync(q => projection switch
+        {
+            "Include" => q.Id(employee.Id).Include(e => e.Id).Include(e => e.Name),
+            "Exclude" => q.Id(employee.Id).Exclude(e => e.CompanyName),
+            "IncludeMask" => q.Id(employee.Id).IncludeMask("id,name"),
+            _ => q.Id(employee.Id).ExcludeMask("companyName")
+        }, o => o.Cache("partial").ImmediateConsistency());
+        var full = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache());
+
+        // Assert
+        Assert.NotNull(partial.Document);
+        Assert.Null(partial.Document.CompanyName);
+        Assert.NotNull(full);
+        Assert.Equal(employee.CompanyName, full.CompanyName);
+    }
+
     [Fact]
     public async Task GetByIdWithNullCacheKeyAsync()
     {
@@ -474,6 +663,40 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(9, _cache.Hits);
         Assert.Equal(3, _cache.Misses);
         Assert.Equal(2, results.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithCacheAndMissingTimeSeriesDocument_ReturnsFoundDocuments(bool readOnlyCache)
+    {
+        // Arrange
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var ids = new Ids(log.Id, ObjectId.GenerateNewId().ToString());
+
+        // Act
+        var results = await _dailyRepository.GetByIdsAsync(ids, o => readOnlyCache ? o.ReadCache() : o.Cache());
+
+        // Assert
+        Assert.Equal(log, Assert.Single(results));
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WhenFoundByEventuallyConsistentSearch_DoesNotCacheStaleDocumentById()
+    {
+        // Arrange: the ID maps to today's index but the document lives in yesterday's, so only a search can find it.
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(),
+            message: "before", date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
+        log.Message = "after";
+        await _dailyRepository.SaveAsync(log);
+
+        // Act
+        await _dailyRepository.GetByIdsAsync(new Ids(log.Id), o => o.Cache("search"));
+        await _client.Indices.RefreshAsync(_configuration.DailyLogEvents.Name, TestCancellationToken);
+        var results = await _dailyRepository.GetByIdsAsync(new Ids(log.Id), o => o.Cache());
+
+        // Assert
+        Assert.Equal("after", Assert.Single(results).Message);
     }
 
     [Fact]

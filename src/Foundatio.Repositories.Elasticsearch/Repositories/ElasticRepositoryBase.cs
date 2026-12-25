@@ -571,10 +571,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
             if (IsCacheEnabled)
-                await InvalidateCacheAsync(id).AnyContext();
+                await InvalidateCacheAsync(id.Value).AnyContext();
 
             if (options.ShouldNotify())
-                await PublishChangeTypeMessageAsync(ChangeType.Saved, id).AnyContext();
+                await PublishChangeTypeMessageAsync(ChangeType.Saved, id.Value).AnyContext();
         }
 
         return modified;
@@ -673,7 +673,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             {
                 var tasks = new List<Task>(modifiedIds.Count);
                 foreach (var id in modifiedIds)
-                    tasks.Add(PublishChangeTypeMessageAsync(ChangeType.Saved, id));
+                    tasks.Add(PublishChangeTypeMessageAsync(ChangeType.Saved, id.Value));
 
                 await Task.WhenAll(tasks).AnyContext();
             }
