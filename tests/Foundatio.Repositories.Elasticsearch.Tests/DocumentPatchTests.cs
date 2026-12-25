@@ -15,6 +15,7 @@ using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
+using Foundatio.Repositories.Queries;
 using Foundatio.Repositories.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -1750,15 +1751,18 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         // Arrange
         using var repository = new FilteredLogEventRepository(_faultConfiguration, useConfigureQuery);
         var hidden = await repository.AddAsync(LogEventGenerator.Generate(companyId: "other tenant"), o => o.ImmediateConsistency());
-        await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
-        var query = new RepositoryQuery<LogEvent>();
+        var found = await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        var query = new RepositoryQuery<LogEvent>().Id(hidden.Id, found.Id);
 
         // Act
         long modified = await repository.PatchAllAsync(query, Set(PatchType.Script, "message", "patched"));
 
         // Assert
         Assert.Equal(1, modified);
-        Assert.Empty(query.Values);
+        Assert.Equal([found.Id], _notified);
+        Assert.Single(query.Values);
+        Assert.Equal(2, query.GetIds().Count);
         Assert.NotEqual("patched", (await repository.GetByIdAsync(hidden.Id))?.Message);
     }
 

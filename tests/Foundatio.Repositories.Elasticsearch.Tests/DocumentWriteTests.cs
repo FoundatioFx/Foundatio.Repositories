@@ -12,6 +12,7 @@ using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
+using Foundatio.Repositories.Queries;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
@@ -749,8 +750,28 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal(5, removed);
         Assert.Equal(new[] { logs[1].Id, added.Id }.Order(), remaining.Select(l => l.Id).Order());
         Assert.Equal(3, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
-        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_pit") - opened);
-        Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, "/_pit") - opened);
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDocumentsAreAddedDuringRetry_Ends()
+    {
+        // Arrange: the first document conflicts, and each page of the retry adds two more
+        await AddThenSaveUnsearchableAsync([LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)]);
+        int added = 0;
+        _logRepository.BeforeQuery.AddHandler(async (_, _) =>
+        {
+            if (added < 100 && _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query") > 0)
+                added += (await _client.BulkAsync(b => b.Index(_configuration.DailyLogEvents.GetIndex(DateTimeOffset.UtcNow)).Refresh(Refresh.True).IndexMany([LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString()), LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString())]), TestCancellationToken)).Items.Count;
+        });
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q, o => o.Retry(1).PageLimit(1));
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.InRange(added, 2, 99);
     }
 
     [Theory]
@@ -885,15 +906,18 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         // Arrange
         using var repository = new FilteredLogEventRepository(_faultConfiguration, useConfigureQuery);
         var hidden = await repository.AddAsync(LogEventGenerator.Generate(companyId: "other tenant"), o => o.ImmediateConsistency());
-        await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
-        var query = new RepositoryQuery<LogEvent>();
+        var found = await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        var query = new RepositoryQuery<LogEvent>().Id(hidden.Id, found.Id);
 
         // Act
         long removed = await repository.RemoveAllAsync(query);
 
         // Assert
         Assert.Equal(1, removed);
-        Assert.Empty(query.Values);
+        Assert.Equal([found.Id], _notified.OfType<string>());
+        Assert.Single(query.Values);
+        Assert.Equal(2, query.GetIds().Count);
         Assert.True(await repository.ExistsAsync(hidden.Id));
     }
 
