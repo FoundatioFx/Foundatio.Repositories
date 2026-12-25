@@ -508,10 +508,10 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 | Exception | When Thrown | Retryable? |
 |-----------|------------|------------|
 | `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists, and no document in the call failed for another reason | No — remove the existing document or use `SaveAsync` |
-| `VersionConflictDocumentException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
+| `VersionConflictDocumentException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` / `PatchAllAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
 | `DocumentNotFoundException` | `PatchAsync` when a target document doesn't exist (HTTP 404). With several IDs, the others are patched first | No — verify the document ID |
 | `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
-| `DocumentVersioningNotSupportedException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` on an index with sequence numbers disabled | No — see [Indexes Without Sequence Numbers](/guide/versioning#indexes-without-sequence-numbers-elasticsearch-9-4) |
+| `DocumentVersioningNotSupportedException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` / `PatchAllAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` on an index with sequence numbers disabled | No — see [Indexes Without Sequence Numbers](/guide/versioning#indexes-without-sequence-numbers-elasticsearch-9-4) |
 | `DocumentException` | Other Elasticsearch errors not covered above | Depends on the underlying cause |
 
 ### Partial Failures on Bulk Operations

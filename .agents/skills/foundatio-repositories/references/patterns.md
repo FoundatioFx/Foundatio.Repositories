@@ -238,7 +238,7 @@ var employees = await repository.GetByIdsAsync(ids, o => o.Cache());
 bool exists = await repository.ExistsAsync(id);
 ```
 
-**Gotcha:** When caching is disabled and no event listeners are registered, `RemoveAllAsync` uses Elasticsearch `delete_by_query`, which counts (and skips) version conflicts when concurrent writes modify matching documents. Since `delete_by_query` has no `retry_on_conflict`, the repository re-runs the query up to `o.Retry(n) + 1` times (default 10, so 11 passes, no delay between passes) until conflicts clear. The returned count is the cumulative number deleted across attempts; if conflicts persist after the retry budget, a warning is logged and the partial count is returned (no exception).
+**Gotcha:** When caching is disabled and no event listeners are registered, `RemoveAllAsync` uses Elasticsearch `delete_by_query`, which counts (and skips) version conflicts when concurrent writes modify matching documents. Since `delete_by_query` has no `retry_on_conflict`, the repository makes up to `o.Retry(n)` more passes (default 10, no delay between them) until conflicts clear. These only delete documents that matched when the call started and still match. The returned count is the cumulative number deleted; if conflicts remain, a warning is logged and the partial count is returned (no exception).
 
 ## Command Options
 
@@ -290,7 +290,6 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 After adding a mapping for a previously unmapped field, only **newly saved/indexed documents** will be searchable on that field. To make existing documents searchable:
 
 - **Foundatio migration** -- create a `MigrationBase` subclass that uses `PatchAllAsync` or `BatchProcessAsync` to touch all affected documents (recommended for production).
-- **`PatchAllAsync`** with a no-op `ScriptPatch` (e.g., `ctx.op = 'none'` -- still triggers re-index of `_source`).
 - **Elasticsearch Update By Query API** with no script: `POST /{index}/_update_by_query` re-indexes every document in place.
 
 For `DailyIndex`/`MonthlyIndex`, you must also apply the mapping to existing physical indexes before the update-by-query will help.

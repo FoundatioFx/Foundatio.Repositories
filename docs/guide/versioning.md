@@ -105,19 +105,22 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | 409: server-side, `Retry(n)` times (default 10). 429/503: `Retry(n)` times (default 10) |
 | `PatchAsync(id)` / `PatchAsync(ids)` JsonPatch / ActionPatch, or Partial with a default pipeline | Read by ID, apply, index in the same place. `if_seq_no` **from that read** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh read (versioned only). **Non-versioned entities:** no check, so a change between the read and the write is silently overwritten | One ID: resilience policy, `Retry(n)` times, otherwise the policy default. Several IDs: `Retry(n)` times (default 10), only the documents that conflicted or were rejected |
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch with a default pipeline | update-by-query, one request per ID | No | `Retry(n)` times (default 10), with an index refresh before each retry of a conflict |
-| `PatchAllAsync` JsonPatch / ActionPatch | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | Conflicting ids are re-run one at a time through `PatchAsync(id)`. **Known gap:** ignores `SkipVersionCheck()` |
-| `PatchAllAsync` PartialPatch with a default pipeline | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | None. **Known gap:** a conflict aborts processing, as in the next row |
-| `PatchAllAsync` ScriptPatch (caching enabled) / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. **Known gap:** if any item in a batch still fails, the error is logged and processing stops: no exception, the batch's successes aren't counted or notified, and later batches aren't processed |
-| `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | **Known gap:** conflicting documents are skipped and only logged |
+| `PatchAllAsync`, except the next row | Searches for the IDs one page at a time, then the same as `PatchAsync(ids)` | No | The same as `PatchAsync(ids)` |
+| `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | None. Throws after the other documents are patched |
 | `RemoveAsync(document)` / `RemoveAsync(documents)` | delete with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` or the document has no version | 429/503: `Retry(n)` times (default 10). 409 is never retried |
 | `RemoveAsync(id)` / `RemoveAsync(ids)` | delete | No | 429/503: `Retry(n)` times (default 10) |
-| `RemoveAllAsync` (no listeners, no cache) | delete-by-query, `conflicts=proceed` | No | Re-runs up to `Retry(n) + 1` passes while conflicts remain. Leftovers are only logged |
+| `RemoveAllAsync` (no listeners, no cache) | delete-by-query, `conflicts=proceed` | No | Up to `Retry(n)` more passes (default 10) while conflicts remain, only over the documents that matched at the start. Leftovers are only logged |
 
 Patches are **last-write-wins by default** for your copy of the document. There's no option today to patch only if the document is still at a version you read. Use a read-modify-`SaveAsync` cycle when you need that.
 
 ### Query-based writes check against a snapshot
 
-`PatchAllAsync` (via update-by-query) and `RemoveAllAsync` (via delete-by-query) take a snapshot of matching documents, then write each one with a sequence-number check against **that snapshot**. A concurrent change is never overwritten; the document is counted as a version conflict and skipped. Running two of them in parallel on overlapping documents is safe, but each may skip documents the other changed. Elasticsearch scripts can't read `_seq_no` or `_primary_term`, so a script can't compare against a caller-supplied version.
+Update-by-query (`PatchAllAsync` with a `ScriptPatch` and no cache) and delete-by-query (`RemoveAllAsync` with no cache and no listeners) take a snapshot of the matching documents, then write each one with a sequence-number check against **that snapshot**. A concurrent change is never overwritten: the document is counted as a version conflict and skipped.
+
+- `PatchAllAsync` then throws `VersionConflictDocumentException`. It doesn't try again, because Elasticsearch doesn't say which documents conflicted, and a script like `ctx._source.count++` would run twice on the others. If every document has to get the script, search for the IDs and call `PatchAsync(ids, script)` instead, which retries each conflict.
+- `RemoveAllAsync` tries again, but only deletes documents that matched when it started and still match. A document that was added in the meantime is kept.
+
+Both also skip a document that was saved but isn't searchable in its new version yet. Elasticsearch scripts can't read `_seq_no` or `_primary_term`, so a script can't compare against a caller-supplied version.
 
 ## Retry Options
 
@@ -125,10 +128,11 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 - **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID that don't use the resilience policy**: documents rejected with 429 or 503. Default **10**, within a time limit of 30 seconds. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
-- **Several IDs with JsonPatch, ActionPatch or pipeline Partial**: version conflicts. The documents that conflicted are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
+- **Several IDs or a query with JsonPatch, ActionPatch or pipeline Partial**: version conflicts. The documents that conflicted are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
 - **ScriptPatch with a default pipeline**: version conflicts, with the same default, delay and time limit. The index is refreshed first, because update-by-query finds the document by searching.
 - **Resilience policy** (one ID with JsonPatch, ActionPatch or pipeline Partial): the whole fetch, change and write, after a conflict, a rejection or another error. When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
-- **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
+- **Delete-by-query**: version conflicts, with n more passes (default 10) and no delay between them.
+- **Update-by-query for a whole query** (`PatchAllAsync` with a ScriptPatch and no cache): never retried.
 
 ::: warning Changed behavior
 On the resilience policy paths, `Retry(n)` used to be the total number of attempts. `Retry(3)` now makes up to four attempts instead of three, and `Retry(1)` retries once instead of not at all. Use `Retry(0)` for a single attempt.
@@ -198,7 +202,7 @@ Earlier versions had `VersionCheck(bool)` inverted, so search your code for it w
 - `VersionCheck(true)` used to skip the check. It now checks. Use `SkipVersionCheck()` instead.
 :::
 
-`SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to JsonPatch, ActionPatch and pipeline Partial patches by ID. `PatchAllAsync` ignores it today.
+`SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to JsonPatch, ActionPatch and pipeline Partial patches, by ID or by query.
 
 ### Removing a document you read earlier
 

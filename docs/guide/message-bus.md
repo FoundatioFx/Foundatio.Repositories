@@ -86,19 +86,19 @@ Patch operations always use `ChangeType.Saved`. The `Id` field in the `EntityCha
 |--------|----------|-------|
 | `PatchAsync(id, ...)` | Document ID | One message per patched document |
 | `PatchAsync(Ids, ...)` | Document ID | One message **per modified ID** (noop and failed IDs excluded) |
-| `PatchAllAsync` with explicit IDs | Document ID | One message **per ID** in the query (uncached) or **per modified ID** (cached/batch) |
-| `PatchAllAsync` with filter-only query (cached) | Document ID | One message **per modified ID** (sent per-batch) |
-| `PatchAllAsync` with filter-only query (uncached) | `null` | Single type-level notification |
+| `PatchAllAsync`, except an uncached `ScriptPatch` | Document ID | One message **per modified ID** (sent per-batch) |
+| `PatchAllAsync` with an uncached `ScriptPatch` and explicit IDs | Document ID | One message **per ID** in the query |
+| `PatchAllAsync` with an uncached `ScriptPatch` and a filter-only query | `null` | Single type-level notification |
 
 ::: info
 `PatchAllAsync` sends notifications incrementally per batch as documents are processed. Subscribers may receive messages while the operation is still running. Design handlers to be idempotent.
 :::
 
 ::: warning
-When `PatchAllAsync` uses an uncached `ScriptPatch` or `PartialPatch` with a filter-only query (no explicit IDs), the `EntityChanged` message has `Id = null`. Cached/batch `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, or cached `ScriptPatch`/`PartialPatch`) send per-ID notifications for each modified document. Subscribers that depend on `msg.Id` to look up specific documents should handle the `null` case for uncached update-by-query, for example by re-querying the affected documents.
+When `PatchAllAsync` uses an uncached `ScriptPatch` with a filter-only query (no explicit IDs), the `EntityChanged` message has `Id = null`. The other `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, `PartialPatch` or a cached `ScriptPatch`) send per-ID notifications for each modified document. Subscribers that depend on `msg.Id` to look up specific documents should handle the `null` case for uncached update-by-query, for example by re-querying the affected documents.
 :::
 
-**In-process events:** The `DocumentsChanged` event fires for all patch types, but `args.Documents` is empty for `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch` because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) populates the documents list. Bulk operations (`PatchAllAsync` and `PatchAsync(Ids)`) fire `DocumentsChanged` with an **empty** documents list even though the documents may have been loaded during processing. `PatchAsync(Ids)` fires it once for each batch and retry that changed documents. The `DocumentsSaving` and `DocumentsSaved` events do **not** fire for patch operations.
+**In-process events:** The `DocumentsChanged` event fires for all patch types, but `args.Documents` is empty for `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch` because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) populates the documents list. Bulk operations (`PatchAllAsync` and `PatchAsync(Ids)`) fire `DocumentsChanged` with an **empty** documents list even though the documents may have been loaded during processing. Both fire it once for each batch and retry that changed documents. The `DocumentsSaving` and `DocumentsSaved` events do **not** fire for patch operations.
 
 **Soft-delete detection:** Patch operations do not detect `IsDeleted` transitions. The `ChangeType` is always `Saved`, even if a patch sets `IsDeleted = true`. Use `SaveAsync` with `OriginalsEnabled = true` for soft-delete transition detection.
 

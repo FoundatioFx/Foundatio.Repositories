@@ -10,11 +10,12 @@ using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
 
-/// <summary>Which document a patch by ID reads and writes, and what it reports when some of the documents fail.</summary>
+/// <summary>Which document a patch reads and writes, and what it reports when some of the documents fail.</summary>
 public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 {
     private const string PipelineId = "document-patch-tests";
@@ -62,6 +63,30 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         public RoutedChildRepository(MyAppElasticConfiguration configuration) : base(configuration)
         {
             HasParent = true;
+        }
+    }
+
+    private sealed class OverridingEmployeeRepository : EmployeeRepository
+    {
+        public OverridingEmployeeRepository(MyAppElasticConfiguration configuration, bool useCache = true) : base(configuration)
+        {
+            if (!useCache)
+                DisableCache();
+        }
+
+        public List<IRepositoryQuery> InvalidatedQueries { get; } = [];
+        public List<string?> PublishedIds { get; } = [];
+
+        protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query)
+        {
+            InvalidatedQueries.Add(query);
+            return base.InvalidateCacheByQueryAsync(query);
+        }
+
+        protected override Task PublishChangeTypeMessageAsync(ChangeType changeType, string? id, IDictionary<string, object?>? data = null, TimeSpan? delay = null)
+        {
+            PublishedIds.Add(id);
+            return base.PublishChangeTypeMessageAsync(changeType, id, data, delay);
         }
     }
 
@@ -742,6 +767,324 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         // Assert
         var response = await _client.Indices.GetMappingAsync("employees", TestCancellationToken);
         Assert.NotEmpty(response.Mappings.Values.Single().Mappings.Properties!);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    public async Task PatchAllAsync_WhenSearchIsIncompleteOrBehind_KeepsStoredFields(PatchType patchType)
+    {
+        // Arrange
+        using var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_faultConfiguration);
+        var log = await _logRepository.AddAsync(LogEventGenerator.Generate(companyId: "company", stuff: "old"), o => o.ImmediateConsistency());
+        log.Meta.Stuff = "new";
+        await _logRepository.SaveAsync(log);
+
+        // Act
+        long modified = await repository.PatchAllAsync(q => q.Company("company"), Set(patchType, "message", "patched"));
+
+        // Assert
+        var stored = await _logRepository.GetByIdAsync(log.Id, o => o.Cache(false));
+        Assert.Equal(1, modified);
+        Assert.Equal("patched", stored?.Message);
+        Assert.Equal("company", stored?.CompanyId);
+        Assert.Equal("new", stored?.Meta.Stuff);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAllAsync_WhenDocumentsAreSavedMeanwhile_RetriesThemTogetherUnlessVersionCheckIsSkipped(bool skipVersionCheck)
+    {
+        // Arrange
+        var employees = NewEmployees(2);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        int calls = 0;
+        var patch = new ActionPatch<Employee>(e =>
+        {
+            if (calls++ < 2)
+                SaveConcurrently(e.Id, "concurrent");
+
+            e.Name = "patched";
+        });
+        int bulksBefore = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
+
+        // Act
+        long modified = await _employeeRepository.PatchAllAsync(q => q, patch, o => o.VersionCheck(!skipVersionCheck));
+
+        // Assert
+        var stored = await _employeeRepository.GetByIdAsync(employees[0].Id, o => o.Cache(false));
+        Assert.Equal(2, modified);
+        Assert.Equal("patched", stored?.Name);
+        Assert.Equal(skipVersionCheck ? 2 : 4, calls);
+        Assert.Equal(skipVersionCheck ? 1 : 2, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - bulksBefore);
+        Assert.Equal(skipVersionCheck ? employees[0].CompanyName : "concurrent", stored?.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, false)]
+    [InlineData(PatchType.Json, false)]
+    [InlineData(PatchType.Partial, false)]
+    [InlineData(PatchType.Script, false)]
+    [InlineData(PatchType.Partial, true)]
+    public async Task PatchAllAsync_WhenItemFails_PatchesEveryPageAndThrows(PatchType patchType, bool usePipeline)
+    {
+        // Arrange
+        ISearchableRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
+        var employees = NewEmployees(5);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency().Cache());
+        _notified.Clear();
+        var updatedIds = new List<string>();
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"index":{"_index":"employees","_id":"{{employees[0].Id}}","status":200,"result":"updated","_version":2,"_seq_no":7,"_primary_term":1 } },
+              {"index":{"_index":"employees","_id":"{{employees[1].Id}}","status":400,"error":{"type":"document_parsing_exception","reason":"Bad name"} } }
+            ]}
+            """, count: 2);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() =>
+            repository.PatchAllAsync(q => q, Set(patchType, "name", "patched"), o => o.PageLimit(2).UpdateCallback(updatedIds.AddRange)));
+
+        // Assert: both responses report the second document of their page as failed
+        string[] successfulIds = [employees[0].Id, employees[2].Id, employees[4].Id];
+        Assert.Contains($"2 of 5 documents (ids: {employees[1].Id}, {employees[3].Id})", exception.Message);
+        Assert.Contains("Bad name", exception.Message);
+        Assert.Equal(successfulIds, _notified);
+        Assert.Equal(successfulIds, updatedIds);
+        Assert.Equal("patched", (await repository.GetByIdAsync(employees[4].Id, o => o.Cache()))?.Name);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAllAsync_WhenDocumentIsRemovedMeanwhile_PatchesTheOthers(PatchType patchType)
+    {
+        // Arrange
+        var employees = NewEmployees(3);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        await _employeeRepository.RemoveAsync(employees[1].Id);
+        _notified.Clear();
+
+        // Act: the search still finds the removed document
+        long modified = await _employeeRepository.PatchAllAsync(q => q, Set(patchType, "name", "patched"));
+
+        // Assert
+        Assert.Equal(2, modified);
+        Assert.Equal([employees[0].Id, employees[2].Id], _notified);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAllAsync_WithOverrides_InvalidatesByQueryAndPublishesChangeType(PatchType patchType)
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration);
+        var employees = NewEmployees(2);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency().Notifications(false));
+        var query = new RepositoryQuery<Employee>().FieldCondition(e => e.Name, ComparisonOperator.Contains, "employee");
+
+        // Act
+        await repository.PatchAllAsync(query, Set(patchType, "name", "patched"));
+
+        // Assert
+        Assert.Contains(query, repository.InvalidatedQueries);
+        Assert.Equal(employees.Select(e => e.Id), repository.PublishedIds);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Script)]
+    public async Task PatchAllAsync_WhenPatchChangesSortedField_PatchesEveryDocumentOnce(PatchType patchType)
+    {
+        // Arrange: each patched document moves behind the ones that aren't patched yet
+        await _employeeRepository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
+
+        var updatedIds = new List<string>();
+
+        // Act
+        long modified = await _employeeRepository.PatchAllAsync(q => q.SortAscending(e => e.Name), Set(patchType, "name", "z patched"),
+            o => o.PageLimit(1).ImmediateConsistency().UpdateCallback(updatedIds.AddRange));
+
+        // Assert
+        Assert.Equal(3, modified);
+        Assert.Equal(3, updatedIds.Distinct().Count());
+        Assert.Equal(3, updatedIds.Count);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenLaterPageThrows_InvalidatesByQueryAndLogsEarlierFailures()
+    {
+        // Arrange: the first document fails, the second is patched and the third throws
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration);
+        var employees = NewEmployees(3);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency());
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[{"index":{"_index":"employees","_id":"{{employees[0].Id}}","status":400,"error":{"type":"document_parsing_exception","reason":"Bad name"} } }]}
+            """);
+        var query = new RepositoryQuery<Employee>();
+        var patch = new ActionPatch<Employee>(e =>
+        {
+            if (e.Id == employees[2].Id)
+                throw new InvalidOperationException();
+
+            e.Name = "patched";
+        });
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => repository.PatchAllAsync(query, patch, new CommandOptions<Employee>().PageLimit(1)));
+
+        // Assert
+        Assert.Contains(query, repository.InvalidatedQueries);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains(employees[0].Id) && l.Message.Contains("Bad name"));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithCacheKey_DoesNotCacheTheSearchForIds()
+    {
+        // Arrange
+        await _employeeRepository.AddAsync(NewEmployees(2), o => o.ImmediateConsistency());
+
+        // Act
+        await _employeeRepository.PatchAllAsync(q => q, Set(PatchType.Partial, "name", "patched"), o => o.Cache("employees").PageLimit(10).ImmediateConsistency());
+
+        // Assert
+        var found = await _employeeRepository.FindAsync(q => q, o => o.Cache("employees").PageLimit(10));
+        Assert.Equal(["patched", "patched"], found.Documents.Select(e => e.Name));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenUpdateByQueryTaskFails_NotifiesAndThrows()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, """
+            {"completed":true,"task":{"node":"n","id":1,"type":"transport","action":"indices:data/write/update/byquery","start_time_in_millis":1,"running_time_in_nanos":1,"cancellable":true,"headers":{},
+              "status":{"total":3,"updated":2,"created":0,"deleted":0,"batches":1,"version_conflicts":0,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"throttled_until_millis":0} },
+              "error":{"type":"script_exception","reason":"runtime error"} }
+            """);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
+
+        // Assert
+        Assert.Contains("runtime error", exception.Message);
+        Assert.Equal([null], _notified);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenUpdateByQueryConflicts_NotifiesAndThrows()
+    {
+        // Arrange: the search still finds the version before the save
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        await repository.AddAsync(NewEmployees(2));
+        await AddThenSaveUnsearchableAsync();
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        _notified.Clear();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<VersionConflictDocumentException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
+
+        // Assert
+        Assert.Contains("1 of 3", exception.Message);
+        Assert.Equal([null], _notified);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenUpdateByQueryFailsForOneDocument_NotifiesAndThrows()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        await repository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        _notified.Clear();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q, new ScriptPatch("if (ctx._source.name == 'employee 2') { ctx._source.peerReviews = 'unknown'; }")));
+
+        // Assert
+        Assert.Contains("1 of 3", exception.Message);
+        Assert.Contains("peerReviews", exception.Message);
+        Assert.Equal([null], _notified);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenUpdateByQueryScriptSkipsDocument_DoesNotThrow()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        await repository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await repository.PatchAllAsync(q => q, new ScriptPatch("if (ctx._source.name == 'employee 2') { ctx.op = 'noop'; }"));
+
+        // Assert
+        Assert.Equal(2, modified);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenUpdateByQueryTaskIsLost_Throws()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        _invoker.Respond(HttpMethod.GET, "/_tasks/", 404, """{"error":{"type":"resource_not_found_exception","reason":"task isn't running and hasn't stored its results"},"status":404}""");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAllAsync_WithUpdateByQuery_KeepsDocumentsHiddenByFilters(bool useConfigureQuery)
+    {
+        // Arrange
+        using var repository = new FilteredLogEventRepository(_faultConfiguration, useConfigureQuery);
+        var hidden = await repository.AddAsync(LogEventGenerator.Generate(companyId: "other tenant"), o => o.ImmediateConsistency());
+        await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await repository.PatchAllAsync(q => q, Set(PatchType.Script, "message", "patched"));
+
+        // Assert
+        Assert.Equal(1, modified);
+        Assert.NotEqual("patched", (await repository.GetByIdAsync(hidden.Id))?.Message);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenPageIsAlwaysRejected_DoesNotSendTheOthers()
+    {
+        // Arrange
+        await _employeeRepository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
+        int bulksBefore = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 429, """{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":429}""", count: 3);
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.PatchAllAsync(q => q, Set(PatchType.Partial, "name", "patched"), o => o.PageLimit(1).Retry(1)));
+
+        // Assert
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - bulksBefore);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithCachedScriptPatchAndDefaultPipeline_RunsPipeline()
+    {
+        // Arrange
+        await _pipelineRepository.AddAsync(NewEmployees(2), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await _pipelineRepository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "PATCHED"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(2, modified);
+        Assert.All((await _pipelineRepository.GetAllAsync()).Documents, e => Assert.Equal("patched", e.Name));
     }
 
     /// <summary>The next update by query finds the added document and conflicts with the save.</summary>

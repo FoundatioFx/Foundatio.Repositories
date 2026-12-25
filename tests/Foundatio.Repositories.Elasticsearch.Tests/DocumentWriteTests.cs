@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
 using Foundatio.Caching;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
@@ -21,14 +22,17 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     private const string UnavailableError = """{"type":"unavailable_shards_exception","reason":"primary shard is not active"}""";
 
     private readonly FaultInjectingRequestInvoker _invoker;
+    private readonly FaultInjectingElasticConfiguration _faultConfiguration;
     private readonly EmployeeRepository _repository;
+    private readonly DailyLogEventRepository _logRepository;
     private readonly List<string?> _notified = [];
 
     public DocumentWriteTests(ITestOutputHelper output) : base(output)
     {
-        var configuration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
-        _invoker = configuration.Invoker;
-        _repository = new EmployeeRepository(configuration);
+        _faultConfiguration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        _invoker = _faultConfiguration.Invoker;
+        _repository = new EmployeeRepository(_faultConfiguration);
+        _logRepository = new DailyLogEventWithNoCachingRepository(_faultConfiguration);
         _repository.DocumentsChanged.AddSyncHandler((_, args) => _notified.AddRange(args.Documents.Select(d => d.Value.Name)));
     }
 
@@ -41,6 +45,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     public override ValueTask DisposeAsync()
     {
         _repository.Dispose();
+        _logRepository.Dispose();
         return base.DisposeAsync();
     }
 
@@ -385,6 +390,114 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal(1, removed);
         Assert.Equal("1:1", employee.Version);
         Assert.False(await _repository.ExistsAsync(employee.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDeleteByQueryConflicts_RetriesOnlyDocumentsThatWereAndStillAreSelected()
+    {
+        // Arrange: search doesn't find the last three writes until a retry refreshes, so two documents conflict
+        var logs = Enumerable.Range(1, 6).Select(_ => LogEventGenerator.Generate(companyId: "removed")).ToList();
+        await _logRepository.AddAsync(logs, o => o.ImmediateConsistency());
+        var response = await _client.Indices.PutSettingsAsync("daily-logevents-*", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        await _logRepository.SaveAsync(logs[0]);
+        logs[1].CompanyId = "kept";
+        await _logRepository.SaveAsync(logs[1]);
+        var added = await _logRepository.AddAsync(LogEventGenerator.Generate(companyId: "removed"));
+        int opened = _invoker.CountRequests(HttpMethod.POST, "/_pit");
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q.Company("removed"), o => o.Retry(1).PageLimit(2).SnapshotPagingLifetime(TimeSpan.FromMinutes(5)));
+
+        // Assert
+        var remaining = (await _logRepository.GetAllAsync(o => o.ImmediateConsistency())).Documents;
+        Assert.Equal(5, removed);
+        Assert.Equal(new[] { logs[1].Id, added.Id }.Order(), remaining.Select(l => l.Id).Order());
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_pit") - opened);
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDocumentStopsMatchingDuringRetry_KeepsIt()
+    {
+        // Arrange: the save conflicts with the first pass
+        var log = await _logRepository.AddAsync(LogEventGenerator.Generate(companyId: "removed"), o => o.ImmediateConsistency());
+        var response = await _client.Indices.PutSettingsAsync("daily-logevents-*", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        await _logRepository.SaveAsync(log);
+        _logRepository.AfterQuery.AddHandler(async (_, _) =>
+        {
+            log.CompanyId = "kept";
+            await _logRepository.SaveAsync(log, o => o.ImmediateConsistency());
+        });
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q.Company("removed"));
+
+        // Assert
+        Assert.Equal(0, removed);
+        Assert.True(await _logRepository.ExistsAsync(log.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenPointInTimeIsGoneBeforeRetry_LogsUnresolvedConflicts()
+    {
+        // Arrange
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        var pointInTime = await _client.OpenPointInTimeAsync("daily-logevents-*", p => p.KeepAlive("1m"), TestCancellationToken);
+        await _client.ClosePointInTimeAsync(p => p.Id(pointInTime.Id), TestCancellationToken);
+        _invoker.Respond(HttpMethod.POST, "/_pit", 200, $$"""{"id":"{{pointInTime.Id}}"}""");
+        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"took":1,"timed_out":false,"total":3,"deleted":2,"version_conflicts":1,"failures":[]}""");
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q, o => o.Retry(3));
+
+        // Assert
+        Assert.Equal(2, removed);
+        Assert.Equal(1, await _logRepository.CountAsync(o => o.ImmediateConsistency()));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains("1 unresolved version conflicts"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDeleteByQueryFailsForOneIndex_NotifiesAndThrows()
+    {
+        // Arrange
+        var logs = new List<LogEvent> { LogEventGenerator.Generate(), LogEventGenerator.Generate(ObjectId.GenerateNewId(DateTime.UtcNow.AddDays(-1)).ToString(), date: DateTimeOffset.UtcNow.AddDays(-1)) };
+        await _logRepository.AddAsync(logs, o => o.ImmediateConsistency());
+        string index = (await _client.GetAsync<LogEvent>(logs[1].Id, g => g.Index(_configuration.DailyLogEvents.GetIndex(logs[1])), TestCancellationToken)).Index;
+        var response = await _client.Indices.PutSettingsAsync(index, r => r.Settings(s => s.Blocks(b => b.Write(true))), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        var changeTypes = new List<ChangeType>();
+        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) => changeTypes.Add(args.Message.ChangeType));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(o => o.ImmediateConsistency()));
+
+        // Assert
+        Assert.Contains("Error removing documents", exception.Message);
+        Assert.Contains(ChangeType.Removed, changeTypes);
+        Assert.Equal(1, await _logRepository.CountAsync());
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAllAsync_WithDeleteByQuery_KeepsDocumentsHiddenByFilters(bool useConfigureQuery)
+    {
+        // Arrange
+        using var repository = new FilteredLogEventRepository(_faultConfiguration, useConfigureQuery);
+        var hidden = await repository.AddAsync(LogEventGenerator.Generate(companyId: "other tenant"), o => o.ImmediateConsistency());
+        await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
+
+        // Act
+        long removed = await repository.RemoveAllAsync();
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.True(await repository.ExistsAsync(hidden.Id));
     }
 
     [Fact]

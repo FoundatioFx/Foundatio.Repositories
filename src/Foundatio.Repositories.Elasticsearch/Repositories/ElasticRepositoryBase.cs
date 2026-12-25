@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
 using Elastic.Clients.Elasticsearch.Core.MGet;
+using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Transport.Extensions;
 using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -757,8 +758,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             throw new DocumentNotFoundException(String.Join(", ", ids.Take(MaxReportedIds)) + (ids.Count > MaxReportedIds ? ", ..." : ""));
         }
 
-        ThrowForFailedWrites(targets, results, "patching", t => (t.Id.Value, t.Index, (t.Document as IVersioned)?.Version));
+        ThrowForFailedWrites(targets, results, "patching", Describe);
     }
+
+    private static (string Id, string Index, string? Version) Describe(PatchTarget target) => (target.Id.Value, target.Index, (target.Document as IVersioned)?.Version);
 
     private IResiliencePolicy GetPatchPolicy(ICommandOptions options)
     {
@@ -945,466 +948,204 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     }
 
     /// <summary>
-    /// Patches all documents matching the query. Script and partial patches use Elasticsearch's
-    /// update-by-query when caching is disabled; otherwise they fall back to batch processing.
-    /// JsonPatch and ActionPatch always use batch processing with conflict retry.
+    /// Patches all documents matching the query. A <see cref="ScriptPatch"/> uses Elasticsearch's update by query when caching is
+    /// disabled. Everything else is searched for and patched one page at a time, like
+    /// <see cref="PatchAsync(Ids, IPatchOperation, ICommandOptions?)"/>.
     /// </summary>
     /// <remarks>
-    /// <para>When using ScriptPatch or PartialPatch with update-by-query, version conflicts are
-    /// silently skipped (Conflicts.Proceed). The returned count reflects only successfully patched
-    /// documents. Conflicting documents are not retried.</para>
-    /// <para>For guaranteed delivery to individual documents, use
-    /// <see cref="PatchAsync(Id, IPatchOperation, ICommandOptions?)"/> which uses RetriesOnConflict.</para>
+    /// <para>One document that fails doesn't stop the others. They are patched, removed from the cache and announced, and then one
+    /// exception reports the failures of all pages. A document that is removed after the search found it is skipped.</para>
+    /// <para>Update by query doesn't retry a document that changes while it runs, and stops after the first batch with a document
+    /// that Elasticsearch can't store. In both cases it throws after announcing the documents it did patch.</para>
     /// </remarks>
     public virtual async Task<long> PatchAllAsync(IRepositoryQuery query, IPatchOperation operation, ICommandOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        if (operation is JsonPatch { Patch: null or { Operations: null or { Count: 0 } } })
-            return 0;
-
-        if (operation is ActionPatch<T> { Actions: null or { Count: 0 } })
+        if (IsEmptyPatch(operation))
             return 0;
 
         if (!ElasticIndex.HasMultipleIndexes)
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
 
         options = ConfigureOptions(options?.As<T>());
+        operation = PreparePatch(operation);
 
-        if (operation is ScriptPatch scriptPatchOp)
-            operation = ApplyDateTracking(scriptPatchOp);
-        else if (operation is PartialPatch partialPatchOp)
-            operation = ApplyDateTracking(partialPatchOp);
+        if (!IsCacheEnabled && operation is ScriptPatch script)
+            return await UpdateByQueryAsync(query, script, options).AnyContext();
 
+        long total = 0, modified = 0;
+        var sortedDocuments = new HashSet<(Id, string)>();
+        var failedDocuments = new List<(string Id, string Index, string? Version)>();
+        var failures = new List<WriteResult>();
+
+        // BatchProcessAsync refreshes between the pages when the options ask for it.
+        var patchOptions = options.Clone().Consistency(Consistency.Eventual);
+        try
+        {
+            await BatchProcessAsync(query.Clone().OnlyIds(), async page =>
+            {
+                var targets = page.Hits.Select(h => new PatchTarget(new Id(h.Id!, h.Routing), h.GetIndex()!)).ToList();
+
+                // The patch can change a field that the query sorts by, and then a later page finds the same document again.
+                if (page.Hits.First().GetSorts() is { Length: > 1 })
+                    targets.RemoveAll(t => !sortedDocuments.Add((t.Id, t.Index)));
+
+                if (targets.Count is 0)
+                    return true;
+
+                var results = await PatchBatchesAsync(targets, operation, patchOptions).AnyContext();
+
+                total += results.Length;
+                modified += results.Count(r => r is { Status: WriteStatus.Succeeded, IsNoop: false });
+                for (int i = 0; i < results.Length; i++)
+                {
+                    if (results[i].Status is WriteStatus.Succeeded or WriteStatus.NotFound)
+                        continue;
+
+                    failedDocuments.Add(Describe(targets[i]));
+                    failures.Add(results[i]);
+                }
+
+                // Elasticsearch is still overloaded, and each of the other pages would wait just as long.
+                return !Array.Exists(results, r => r.Status is WriteStatus.Rejected);
+            }, options.Clone().Cache(false).ReadCache(false)).AnyContext();
+        }
+        catch (Exception ex) when (failures.Count > 0)
+        {
+            _logger.LogError(ex, "Patching stopped after {Failed} of {Total} documents had failed (ids: {Ids}): {Error}", failures.Count, total,
+                String.Join(", ", failedDocuments.Take(MaxReportedIds).Select(d => d.Id)), failures[0].Error);
+            throw;
+        }
+        finally
+        {
+            // Also when a later page throws, because the documents before it are patched.
+            if (modified > 0 && IsCacheEnabled)
+                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+        }
+
+        ThrowForFailedWrites(failedDocuments, failures.ToArray(), "patching", d => d, total: total);
+
+        return modified;
+    }
+
+    private async Task<long> UpdateByQueryAsync(IRepositoryQuery query, ScriptPatch script, ICommandOptions options)
+    {
+        var (indices, esQuery) = await BuildByQueryAsync(query, options).AnyContext();
+        var request = new UpdateByQueryRequest(indices)
+        {
+            Query = esQuery,
+            Conflicts = Conflicts.Proceed,
+            Script = new Script { Source = script.Script, Params = script.Params },
+            Pipeline = DefaultPipeline,
+            Version = HasVersion,
+            Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
+            IgnoreUnavailable = true,
+            WaitForCompletion = false
+        };
+
+        var response = await _client.UpdateByQueryAsync(request).AnyContext();
+        _logger.LogRequest(response, options.GetQueryLogLevel());
+        if (!response.IsValidResponse)
+        {
+            throw new DocumentException(response.GetErrorMessage("Error occurred while patching by query"), response.OriginalException());
+        }
+
+        if (response.Task is null)
+            throw new DocumentException("Update by query did not return a task identifier.", response.OriginalException());
+
+        var taskId = response.Task.ToString();
         long affectedRecords = 0;
-        bool notifiedPerBatch = false;
-        if (operation is JsonPatch jsonOperation)
+        DocumentException? failure = null;
+        int attempts = 0;
+        do
         {
-            var patcher = new JsonPatcher();
-            long modifiedRecords = 0;
+            attempts++;
+            var taskRequest = new Tasks.GetTasksRequest(taskId) { WaitForCompletion = false };
+            var taskStatus = await _client.Tasks.GetAsync(taskRequest).AnyContext();
+            _logger.LogRequest(taskStatus, options.GetQueryLogLevel());
 
-            await BatchProcessAsync(query, async results =>
+            if (!taskStatus.IsValidResponse)
             {
-                var processedDocs = new Dictionary<string, T>(results.Hits.Count);
-                var bulkResult = await _client.BulkAsync(b =>
-                {
-                    b.Refresh(Refresh.False);
-                    foreach (var h in results.Hits)
-                    {
-                        // Using System.Text.Json.Nodes.JsonNode since Elastic.Clients.Elasticsearch uses System.Text.Json exclusively
-                        var json = _client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(h.Document);
-                        JsonNode? target = JsonNode.Parse(json);
-                        if (target is null)
-                            throw new DocumentException("Document JSON parsed to null; cannot apply JSON patch.");
+                if (taskStatus.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+                    throw new DocumentException($"Script operation task ({taskId}) no longer exists, so it is unknown which documents it patched");
 
-                        patcher.Patch(ref target, jsonOperation.Patch);
-                        if (target is null)
-                            throw new DocumentException("JSON patch produced a null document.");
+                _logger.LogError("Error getting task status for {TaskId}: {Error}", taskId, taskStatus.ElasticsearchServerError);
+                if (attempts >= 20)
+                    throw new DocumentException($"Failed to get task status for {taskId} after {attempts} attempts");
 
-                        using var docStream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(target.ToJsonString()));
-                        var doc = _client.ElasticsearchClientSettings.SourceSerializer.Deserialize<T>(docStream);
-
-                        if (HasDateTracking)
-                            SetDocumentDates(doc, ElasticIndex.Configuration.TimeProvider);
-
-                        if (h.Id is null || doc is null)
-                            throw new DocumentException("Bulk JSON patch requires hit Id and deserialized document.");
-
-                        processedDocs[h.Id] = doc;
-                        var elasticVersion = h.GetElasticVersion();
-
-                        b.Index(doc, i =>
-                        {
-                            i.Id(h.Id!)
-                             .Index(h.GetIndex()!);
-                            if (h.Routing is not null)
-                                i.Routing(h.Routing);
-                            if (DefaultPipeline is not null)
-                                i.Pipeline(DefaultPipeline);
-
-                            if (HasVersion)
-                            {
-                                i.IfPrimaryTerm(elasticVersion.PrimaryTerm);
-                                i.IfSequenceNumber(elasticVersion.SequenceNumber);
-                            }
-                        });
-                    }
-                }).AnyContext();
-
-                var retriedIds = new List<string>();
-                if (bulkResult.IsValidResponse)
-                {
-                    _logger.LogRequest(bulkResult, options.GetQueryLogLevel());
-                }
-                else
-                {
-                    var retryResult = await HandleBulkPatchErrorsAsync(bulkResult, results, "JsonPatch", operation, options).AnyContext();
-                    modifiedRecords += retryResult.Count;
-                    retriedIds = retryResult.Ids;
-                }
-
-                var successfulIds = new HashSet<string>(bulkResult.Items?.Where(i => i.IsValid).Select(i => i.Id!) ?? []);
-                var modifiedDocuments = successfulIds.Select(id => processedDocs.GetValueOrDefault(id)).Where(d => d is not null).Select(d => d!).ToList();
-                modifiedRecords += modifiedDocuments.Count;
-
-                if (modifiedDocuments.Count > 0 || retriedIds.Count > 0)
-                {
-                    var batchIds = successfulIds.Concat(retriedIds).ToList();
-                    notifiedPerBatch = true;
-
-                    if (IsCacheEnabled)
-                        await InvalidateCacheAsync(modifiedDocuments).AnyContext();
-
-                    // Notify only for bulk-successful IDs; retriedIds already notified by PatchAsync in HandleBulkPatchErrorsAsync.
-                    if (successfulIds.Count > 0)
-                        await SendNotificationsAsync(ChangeType.Saved, successfulIds.ToList(), options).AnyContext();
-
-                    try
-                    {
-                        options.GetUpdatedIdsCallback()?.Invoke(batchIds);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
-                    }
-                }
-
-                return true;
-            }, options.Clone()).AnyContext();
-
-            affectedRecords += modifiedRecords;
-        }
-        else if (operation is ActionPatch<T> actionOperation)
-        {
-            long modifiedRecords = 0;
-            await BatchProcessAsync(query, async results =>
-            {
-                var modifiedHits = new List<FindHit<T>>(results.Hits.Count);
-                foreach (var h in results.Hits)
-                {
-                    if (h.Document is null)
-                        continue;
-
-                    bool actionModified = false;
-                    foreach (var action in actionOperation.Actions)
-                        actionModified |= action?.Invoke(h.Document) ?? false;
-
-                    if (!actionModified)
-                        continue;
-
-                    if (HasDateTracking)
-                        SetDocumentDates(h.Document, ElasticIndex.Configuration.TimeProvider);
-
-                    modifiedHits.Add(h);
-                }
-
-                if (modifiedHits.Count is 0)
-                    return true;
-
-                var bulkResult = await _client.BulkAsync(b =>
-                {
-                    b.Refresh(Refresh.False);
-                    foreach (var h in modifiedHits)
-                    {
-                        var elasticVersion = h.GetElasticVersion();
-
-                        b.Index(h.Document, i =>
-                        {
-                            i.Id(h.Id!)
-                                .Index(h.GetIndex()!);
-                            if (h.Routing is not null)
-                                i.Routing(h.Routing);
-                            if (DefaultPipeline is not null)
-                                i.Pipeline(DefaultPipeline);
-
-                            if (HasVersion)
-                            {
-                                i.IfPrimaryTerm(elasticVersion.PrimaryTerm);
-                                i.IfSequenceNumber(elasticVersion.SequenceNumber);
-                            }
-                        });
-                    }
-                }).AnyContext();
-
-                var retriedIds = new List<string>();
-                if (bulkResult.IsValidResponse)
-                {
-                    _logger.LogRequest(bulkResult, options.GetQueryLogLevel());
-                }
-                else
-                {
-                    var retryResult = await HandleBulkPatchErrorsAsync(bulkResult, results, "ActionPatch", operation, options).AnyContext();
-                    modifiedRecords += retryResult.Count;
-                    retriedIds = retryResult.Ids;
-                }
-
-                var successfulIds = new HashSet<string>(bulkResult.Items?.Where(i => i.IsValid).Select(i => i.Id!) ?? []);
-                var modifiedDocuments = modifiedHits.Where(h => successfulIds.Contains(h.Id!)).ToList();
-                modifiedRecords += modifiedDocuments.Count;
-
-                if (modifiedDocuments.Count > 0 || retriedIds.Count > 0)
-                {
-                    var batchIds = modifiedDocuments.Select(h => h.Id!).Concat(retriedIds).ToList();
-                    var bulkSuccessIds = modifiedDocuments.Select(h => h.Id!).ToList();
-                    notifiedPerBatch = true;
-
-                    if (IsCacheEnabled)
-                        await InvalidateCacheAsync(modifiedDocuments.Select(h => h.Document!)).AnyContext();
-
-                    // Notify only for bulk-successful IDs; retriedIds already notified by PatchAsync in HandleBulkPatchErrorsAsync.
-                    if (bulkSuccessIds.Count > 0)
-                        await SendNotificationsAsync(ChangeType.Saved, bulkSuccessIds, options).AnyContext();
-
-                    try
-                    {
-                        options.GetUpdatedIdsCallback()?.Invoke(batchIds);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
-                    }
-                }
-
-                return true;
-            }, options.Clone()).AnyContext();
-
-            affectedRecords += modifiedRecords;
-        }
-        else
-        {
-            if (operation is not ScriptPatch and not PartialPatch)
-                throw new ArgumentException("Unknown operation type", nameof(operation));
-
-            if (!IsCacheEnabled && operation is ScriptPatch scriptOperation)
-            {
-                var request = new UpdateByQueryRequest(Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query))))
-                {
-                    Query = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext(),
-                    Conflicts = Conflicts.Proceed,
-                    Script = new Script { Source = scriptOperation.Script, Params = scriptOperation.Params },
-                    Pipeline = DefaultPipeline,
-                    Version = HasVersion,
-                    Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
-                    IgnoreUnavailable = true,
-                    WaitForCompletion = false
-                };
-
-                var response = await _client.UpdateByQueryAsync(request).AnyContext();
-                _logger.LogRequest(response, options.GetQueryLogLevel());
-                if (!response.IsValidResponse)
-                {
-                    throw new DocumentException(response.GetErrorMessage("Error occurred while patching by query"), response.OriginalException());
-                }
-
-                if (response.Task is null)
-                    throw new DocumentException("Update by query did not return a task identifier.", response.OriginalException());
-
-                var taskId = response.Task.ToString();
-                int attempts = 0;
-                do
-                {
-                    attempts++;
-                    var taskRequest = new Tasks.GetTasksRequest(taskId) { WaitForCompletion = false };
-                    var taskStatus = await _client.Tasks.GetAsync(taskRequest).AnyContext();
-                    _logger.LogRequest(taskStatus, options.GetQueryLogLevel());
-
-                    if (!taskStatus.IsValidResponse)
-                    {
-                        if (taskStatus.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
-                        {
-                            _logger.LogWarning("Task {TaskId} not found (404), treating as completed", taskId);
-                            break;
-                        }
-
-                        _logger.LogError("Error getting task status for {TaskId}: {Error}", taskId, taskStatus.ElasticsearchServerError);
-                        if (attempts >= 20)
-                            throw new DocumentException($"Failed to get task status for {taskId} after {attempts} attempts");
-
-                        var retryDelay = TimeSpan.FromSeconds(attempts <= 5 ? 1 : 5);
-                        await ElasticIndex.Configuration.TimeProvider.SafeDelay(retryDelay, DisposedCancellationToken).AnyContext();
-                        continue;
-                    }
-
-                    // Extract status values from the raw JSON. The Status property is object? and may be
-                    // deserialized as JsonElement or IDictionary<string, object> depending on serializer config.
-                    long? created = null, updated = null, deleted = null, versionConflicts = null, total = null;
-                    if (taskStatus.Task.Status is JsonElement jsonElement)
-                    {
-                        total = jsonElement.TryGetProperty("total", out var totalProp) ? totalProp.GetInt64() : 0;
-                        created = jsonElement.TryGetProperty("created", out var createdProp) ? createdProp.GetInt64() : 0;
-                        updated = jsonElement.TryGetProperty("updated", out var updatedProp) ? updatedProp.GetInt64() : 0;
-                        deleted = jsonElement.TryGetProperty("deleted", out var deletedProp) ? deletedProp.GetInt64() : 0;
-                        versionConflicts = jsonElement.TryGetProperty("version_conflicts", out var conflictsProp) ? conflictsProp.GetInt64() : 0;
-                    }
-                    else if (taskStatus.Task.Status is IDictionary<string, object> dict)
-                    {
-                        total = dict.TryGetValue("total", out var totalVal) ? Convert.ToInt64(totalVal) : 0;
-                        created = dict.TryGetValue("created", out var createdVal) ? Convert.ToInt64(createdVal) : 0;
-                        updated = dict.TryGetValue("updated", out var updatedVal) ? Convert.ToInt64(updatedVal) : 0;
-                        deleted = dict.TryGetValue("deleted", out var deletedVal) ? Convert.ToInt64(deletedVal) : 0;
-                        versionConflicts = dict.TryGetValue("version_conflicts", out var conflictsVal) ? Convert.ToInt64(conflictsVal) : 0;
-                    }
-
-                    if (taskStatus.Completed)
-                    {
-                        if (taskStatus.Error is not null)
-                            throw new DocumentException($"Script operation task ({taskId}) failed: {taskStatus.Error.Type} - {taskStatus.Error.Reason}", taskStatus.OriginalException());
-
-                        if (versionConflicts > 0)
-                            _logger.LogWarning("Script operation task ({TaskId}) completed with {Conflicts} version conflicts", taskId, versionConflicts);
-                        else
-                            _logger.LogInformation("Script operation task ({TaskId}) completed: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
-
-                        affectedRecords += (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
-                        break;
-                    }
-
-                    _logger.LogDebug("Checking script operation task ({TaskId}) status: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
-                    var delay = TimeSpan.FromSeconds(attempts <= 5 ? 1 : 5);
-                    await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
-                } while (!DisposedCancellationToken.IsCancellationRequested);
+                var retryDelay = TimeSpan.FromSeconds(attempts <= 5 ? 1 : 5);
+                await ElasticIndex.Configuration.TimeProvider.SafeDelay(retryDelay, DisposedCancellationToken).AnyContext();
+                continue;
             }
-            else
+
+            // Extract status values from the raw JSON. The Status property is object? and may be
+            // deserialized as JsonElement or IDictionary<string, object> depending on serializer config.
+            long? created = null, updated = null, deleted = null, noops = null, versionConflicts = null, total = null;
+            if (taskStatus.Task.Status is JsonElement jsonElement)
             {
-                if (HasIdentity && !query.GetIncludes().Contains(_idField!.Value))
-                    query.Include(_idField!.Value);
-
-                long modifiedInBatch = 0;
-
-                await BatchProcessAsync(query, async results =>
-                {
-                    var bulkResult = await _client.BulkAsync(b =>
-                    {
-                        if (DefaultPipeline is not null)
-                            b.Pipeline(DefaultPipeline);
-                        b.Refresh(Refresh.False);
-
-                        foreach (var h in results.Hits)
-                        {
-                            if (operation is PartialPatch partialOp && !String.IsNullOrEmpty(DefaultPipeline))
-                            {
-                                var sourceJson = _client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(h.Document);
-                                var sourceNode = JsonNode.Parse(sourceJson);
-                                var partialJson = _client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(partialOp.Document);
-                                var partialNode = JsonNode.Parse(partialJson);
-
-                                if (sourceNode is JsonObject sourceObj && partialNode is JsonObject partialObj)
-                                {
-                                    foreach (var prop in partialObj)
-                                        sourceObj[prop.Key] = prop.Value?.DeepClone();
-                                }
-
-                                if (sourceNode is null)
-                                    throw new DocumentException("Failed to parse source document JSON for partial merge.");
-
-                                using var mergedStream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(sourceNode.ToJsonString()));
-                                var mergedDoc = _client.ElasticsearchClientSettings.SourceSerializer.Deserialize<T>(mergedStream);
-                                var elasticVersion = h.GetElasticVersion();
-
-                                b.Index(mergedDoc, i =>
-                                {
-                                    i.Id(h.Id!)
-                                        .Index(h.GetIndex()!);
-                                    if (h.Routing is not null)
-                                        i.Routing(h.Routing);
-                                    if (DefaultPipeline is not null)
-                                        i.Pipeline(DefaultPipeline);
-
-                                    if (HasVersion)
-                                    {
-                                        i.IfPrimaryTerm(elasticVersion.PrimaryTerm);
-                                        i.IfSequenceNumber(elasticVersion.SequenceNumber);
-                                    }
-                                });
-                            }
-                            else if (operation is ScriptPatch sp)
-                                b.Update<T>(u =>
-                                {
-                                    u.Id(h.Id!)
-                                        .Index(h.GetIndex()!)
-                                        .Script(s => s.Source(sp.Script).Params(sp.Params))
-                                        .RetriesOnConflict(options.GetRetryCount());
-                                    if (h.Routing is not null)
-                                        u.Routing(h.Routing);
-                                });
-                            else if (operation is PartialPatch pp)
-                                // TODO: Null-valued properties are silently dropped by the ES client's SourceSerializer
-                                // (elastic/elasticsearch-net#8763). Consumers must use ScriptPatch or JsonPatch to set fields to null.
-                                b.Update<T, object>(u =>
-                                {
-                                    u.Id(h.Id!)
-                                        .Index(h.GetIndex()!)
-                                        .Doc(pp.Document)
-                                        .RetriesOnConflict(options.GetRetryCount());
-                                    if (h.Routing is not null)
-                                        u.Routing(h.Routing);
-                                });
-                        }
-                    }).AnyContext();
-
-                    if (bulkResult.IsValidResponse)
-                    {
-                        _logger.LogRequest(bulkResult, options.GetQueryLogLevel());
-                    }
-                    else
-                    {
-                        _logger.LogErrorRequest(bulkResult, "Error occurred while bulk updating");
-                        return false;
-                    }
-
-                    var result = BulkResult.From(bulkResult);
-                    var updatedIds = results.Hits
-                        .Where(h => result.SuccessfulIds.Contains(h.Id!) && !result.NoopIds.Contains(h.Id!))
-                        .Select(h => h.Id!).ToList();
-                    modifiedInBatch += updatedIds.Count;
-
-                    if (updatedIds.Count > 0)
-                    {
-                        notifiedPerBatch = true;
-
-                        if (IsCacheEnabled)
-                        {
-                            // TODO: Invalidate by documents instead of IDs to support custom cache invalidation overrides.
-                            await InvalidateCacheAsync(updatedIds).AnyContext();
-                        }
-
-                        await SendNotificationsAsync(ChangeType.Saved, updatedIds, options).AnyContext();
-                    }
-
-                    try
-                    {
-                        if (updatedIds.Count > 0)
-                            options.GetUpdatedIdsCallback()?.Invoke(updatedIds);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error calling updated ids callback: {Message}", ex.Message);
-                    }
-
-                    return true;
-                }, options.Clone()).AnyContext();
-
-                affectedRecords += modifiedInBatch;
+                total = jsonElement.TryGetProperty("total", out var totalProp) ? totalProp.GetInt64() : 0;
+                created = jsonElement.TryGetProperty("created", out var createdProp) ? createdProp.GetInt64() : 0;
+                updated = jsonElement.TryGetProperty("updated", out var updatedProp) ? updatedProp.GetInt64() : 0;
+                deleted = jsonElement.TryGetProperty("deleted", out var deletedProp) ? deletedProp.GetInt64() : 0;
+                noops = jsonElement.TryGetProperty("noops", out var noopsProp) ? noopsProp.GetInt64() : 0;
+                versionConflicts = jsonElement.TryGetProperty("version_conflicts", out var conflictsProp) ? conflictsProp.GetInt64() : 0;
             }
-        }
+            else if (taskStatus.Task.Status is IDictionary<string, object> dict)
+            {
+                total = dict.TryGetValue("total", out var totalVal) ? Convert.ToInt64(totalVal) : 0;
+                created = dict.TryGetValue("created", out var createdVal) ? Convert.ToInt64(createdVal) : 0;
+                updated = dict.TryGetValue("updated", out var updatedVal) ? Convert.ToInt64(updatedVal) : 0;
+                deleted = dict.TryGetValue("deleted", out var deletedVal) ? Convert.ToInt64(deletedVal) : 0;
+                noops = dict.TryGetValue("noops", out var noopsVal) ? Convert.ToInt64(noopsVal) : 0;
+                versionConflicts = dict.TryGetValue("version_conflicts", out var conflictsVal) ? Convert.ToInt64(conflictsVal) : 0;
+            }
+
+            if (taskStatus.Completed)
+            {
+                _logger.LogInformation("Script operation task ({TaskId}) completed: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
+
+                affectedRecords = (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
+                long unpatched = (total ?? 0) - affectedRecords - (noops ?? 0);
+
+                if (taskStatus.Error is not null)
+                    failure = new DocumentException($"Script operation task ({taskId}) failed: {taskStatus.Error.Type} - {taskStatus.Error.Reason}", taskStatus.OriginalException());
+                else if (unpatched > 0)
+                {
+                    var result = JsonNode.Parse(_client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(taskStatus.Response));
+                    var firstFailure = (result?["failures"] as JsonArray)?.FirstOrDefault();
+                    string message = $"Error patching {unpatched} of {total} documents by query: {versionConflicts} version conflicts. {firstFailure?.ToJsonString()}";
+                    failure = versionConflicts > 0 ? new VersionConflictDocumentException(message) : new DocumentException(message);
+                }
+
+                break;
+            }
+
+            _logger.LogDebug("Checking script operation task ({TaskId}) status: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
+            var delay = TimeSpan.FromSeconds(attempts <= 5 ? 1 : 5);
+            await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
+        } while (!DisposedCancellationToken.IsCancellationRequested);
 
         if (affectedRecords > 0)
         {
-            if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
-
-            // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
-            // This fires the DocumentsChanged event so subscribers know documents were modified.
             await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
-
-            if (!notifiedPerBatch)
-                await SendQueryNotificationsAsync(ChangeType.Saved, query, options).AnyContext();
+            await SendQueryNotificationsAsync(ChangeType.Saved, query, options).AnyContext();
         }
 
+        if (failure is not null)
+            throw failure;
+
         return affectedRecords;
+    }
+
+    /// <summary>Selects the same documents as a search. Update and delete by query don't go through one, so they need its filters, such as the ones of BeforeQuery handlers.</summary>
+    private async Task<(Indices Indices, Query Query)> BuildByQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        query = ConfigureQuery(query.As<T>()).Unwrap();
+
+        var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
+        return (indices, await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext());
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -1440,47 +1181,78 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         // Elasticsearch's delete-by-query snapshots document versions when it begins and skips any document
         // whose version changed before the delete executes (counted as a version conflict via Conflicts.Proceed).
-        // Unlike single-document updates, delete-by-query does not support retry_on_conflict, so we re-run the
-        // query at the application level until no conflicts remain or the retry budget is exhausted.
-        var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
-        var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
-        int maxAttempts = options.GetRetryCount() + 1;
-        int attempt = 0;
+        // Unlike single-document updates, delete-by-query does not support retry_on_conflict, so we run it again at the
+        // application level until no conflicts remain or the retry budget is exhausted. It doesn't report which documents
+        // conflicted, so the retries only delete the ones that are also in this point in time, and never one added since.
+        var (indices, esQuery) = await BuildByQueryAsync(query, options).AnyContext();
+        string pointInTimeId = await OpenPointInTimeAsync(query, options).AnyContext();
         long totalDeleted = 0;
-        long lastConflicts;
 
-        do
+        async Task<long> DeleteAsync(Query matchingQuery)
         {
-            attempt++;
             var response = await _client.DeleteByQueryAsync(new DeleteByQueryRequest(indices)
             {
-                // Force a refresh on retry passes so the next snapshot observes the resolved versions and converges.
-                Refresh = attempt > 1 || options.GetRefreshMode(DefaultConsistency) != Refresh.False,
+                Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
                 Conflicts = Conflicts.Proceed,
                 IgnoreUnavailable = true,
-                Query = esQuery
+                Query = matchingQuery
             }, DisposedCancellationToken).AnyContext();
             _logger.LogRequest(response, options.GetQueryLogLevel());
 
+            totalDeleted += response.Deleted ?? 0;
             if (!response.IsValidResponse)
                 throw new DocumentException(response.GetErrorMessage("Error removing documents"), response.OriginalException());
 
-            totalDeleted += response.Deleted ?? 0;
-            lastConflicts = response.VersionConflicts ?? 0;
+            return response.VersionConflicts ?? 0;
         }
-        while (lastConflicts > 0 && attempt < maxAttempts && !DisposedCancellationToken.IsCancellationRequested);
 
-        if (totalDeleted > 0)
+        static Query MatchIds(FindResults<T> results) => new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(results.Hits.Select(h => h.Id!)) };
+
+        try
         {
-            if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+            long conflicts = await DeleteAsync(esQuery).AnyContext();
 
-            await OnDocumentsRemovedAsync(EmptyList, options).AnyContext();
-            await SendQueryNotificationsAsync(ChangeType.Removed, query, options).AnyContext();
+            for (int retry = 1; conflicts > 0 && retry <= options.GetRetryCount() && !DisposedCancellationToken.IsCancellationRequested; retry++)
+            {
+                long remainingConflicts = 0;
+                bool hasExpired = false;
+
+                // Immediate consistency refreshes first, so that this pass finds the versions that caused the conflicts.
+                await BatchProcessAsync(query.Clone().OnlyIds(), async page =>
+                {
+                    var selected = await FindAsync(query.Clone().OnlyIds().ElasticFilter(MatchIds(page)), options.Clone().Consistency(Consistency.Eventual)
+                        .SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(pointInTimeId).PageLimit(page.Hits.Count)).AnyContext();
+
+                    hasExpired = selected.GetPointInTimeId() is null;
+                    if (selected.Hits.Count > 0)
+                        remainingConflicts += await DeleteAsync(new BoolQuery { Filter = [esQuery, MatchIds(selected)] }).AnyContext();
+
+                    return !hasExpired;
+                }, options.Clone().ImmediateConsistency()).AnyContext();
+
+                if (hasExpired)
+                    break;
+
+                conflicts = remainingConflicts;
+            }
+
+            if (conflicts > 0)
+                _logger.LogWarning("RemoveAll: {Deleted} records removed ({Conflicts} unresolved version conflicts)", totalDeleted, conflicts);
         }
+        finally
+        {
+            await ClosePointInTimeAsync(pointInTimeId).AnyContext();
 
-        if (lastConflicts > 0)
-            _logger.LogWarning("RemoveAll: {Deleted} records removed after {Attempts} attempts ({Conflicts} unresolved version conflicts)", totalDeleted, attempt, lastConflicts);
+            // Also when a request failed, because the documents before it are gone.
+            if (totalDeleted > 0)
+            {
+                if (IsCacheEnabled)
+                    await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+
+                await OnDocumentsRemovedAsync(EmptyList, options).AnyContext();
+                await SendQueryNotificationsAsync(ChangeType.Removed, query, options).AnyContext();
+            }
+        }
 
         return totalDeleted;
     }
@@ -2166,7 +1938,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         ThrowForFailedWrites(documents, results, action, d => (d.Id, ElasticIndex.GetIndex(d), (d as IVersioned)?.Version), isCreateOperation);
     }
 
-    private void ThrowForFailedWrites<TItem>(IReadOnlyList<TItem> documents, WriteResult[] results, string action, Func<TItem, (string Id, string Index, string? Version)> describe, bool isCreateOperation = false)
+    private void ThrowForFailedWrites<TItem>(IReadOnlyList<TItem> documents, WriteResult[] results, string action, Func<TItem, (string Id, string Index, string? Version)> describe, bool isCreateOperation = false, long? total = null)
     {
         if (Array.TrueForAll(results, r => r.Status is WriteStatus.Succeeded))
             return;
@@ -2193,7 +1965,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 _logger.LogWarning("Version conflict while {Action} {Index}/{Id} at version {ExpectedVersion}: {Error}", action, document.Index, document.Id, document.Version, result.Error);
         }
 
-        string message = $"Error {action} {failures.Count} of {results.Length} documents (ids: {String.Join(", ", ids)}{(failures.Count > MaxReportedIds ? ", ..." : "")}): {counts}. {failure.Error}";
+        string message = $"Error {action} {failures.Count} of {total ?? results.Length} documents (ids: {String.Join(", ", ids)}{(failures.Count > MaxReportedIds ? ", ..." : "")}): {counts}. {failure.Error}";
         throw failure.Status switch
         {
             WriteStatus.VersioningNotSupported => new DocumentVersioningNotSupportedException(message, failure.Exception),
@@ -2201,55 +1973,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             WriteStatus.Conflict => new VersionConflictDocumentException(message, failure.Exception),
             _ => new DocumentException(message, failure.Exception)
         };
-    }
-
-    private async Task<(long Count, List<string> Ids)> HandleBulkPatchErrorsAsync(BulkResponse bulkResponse, FindResults<T> results, string patchType, IPatchOperation operation, ICommandOptions options)
-    {
-        var result = BulkResult.From(bulkResponse);
-        if (result.HasTransportError || result.FatalIds.Count > 0 || result.RetryableIds.Count > 0)
-        {
-            _logger.LogErrorRequest(bulkResponse, "Error occurred while bulk updating");
-            ThrowForBulkPatchErrors(result);
-        }
-
-        var retriedIds = new List<string>();
-        if (result.HasConflicts)
-        {
-            _logger.LogRequest(bulkResponse, options.GetQueryLogLevel());
-            _logger.LogInformation("Bulk {PatchType} had {ConflictCount} version conflicts, re-fetching and retrying", patchType, result.ConflictIds.Count);
-
-            foreach (var hit in results.Hits)
-            {
-                if (hit.Id is null || !result.ConflictIds.Contains(hit.Id))
-                    continue;
-
-                if (await PatchAsync(new Id(hit.Id, hit.Routing), operation, options).AnyContext())
-                    retriedIds.Add(hit.Id);
-            }
-        }
-
-        return (retriedIds.Count, retriedIds);
-    }
-
-    private static void ThrowForBulkPatchErrors(BulkResult result)
-    {
-        if (result.IsSuccess)
-            return;
-
-        if (result.HasTransportError)
-        {
-            if (result.TransportException is not null)
-                throw new DocumentException(result.TransportError ?? "Unknown transport error", result.TransportException);
-
-            throw new DocumentException(result.TransportError ?? "Unknown transport error");
-        }
-
-        int totalErrors = result.ConflictIds.Count + result.RetryableIds.Count + result.FatalIds.Count;
-
-        if (result.HasConflicts)
-            throw new VersionConflictDocumentException($"Error patching documents: {result.ConflictIds.Count} conflicts ({totalErrors} total errors)");
-
-        throw new DocumentException($"Error patching documents: {totalErrors} failures");
     }
 
     /// <summary>
@@ -2303,35 +2026,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private Task SendNotificationsAsync(ChangeType changeType, IReadOnlyCollection<T> documents, ICommandOptions options)
     {
         return SendNotificationsAsync(changeType, documents.Select(d => new ModifiedDocument<T>(d, null)).ToList(), options);
-    }
-
-    private Task SendNotificationsAsync(ChangeType changeType, IReadOnlyCollection<string> ids, ICommandOptions options)
-    {
-        if (!NotificationsEnabled || !options.ShouldNotify())
-            return Task.CompletedTask;
-
-        var delay = NotificationDeliveryDelay;
-        if (ids.Count is 0)
-        {
-            return PublishMessageAsync(new EntityChanged
-            {
-                ChangeType = changeType,
-                Type = EntityTypeName
-            }, delay);
-        }
-
-        var tasks = new List<Task>(ids.Count);
-        foreach (string id in ids)
-        {
-            tasks.Add(PublishMessageAsync(new EntityChanged
-            {
-                ChangeType = changeType,
-                Id = id,
-                Type = EntityTypeName
-            }, delay));
-        }
-
-        return Task.WhenAll(tasks);
     }
 
     protected virtual Task SendQueryNotificationsAsync(ChangeType changeType, IRepositoryQuery query, ICommandOptions options)
