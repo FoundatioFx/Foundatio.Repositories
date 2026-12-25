@@ -115,8 +115,11 @@ public class Index : IIndex, IHaveLogger
 
     public string Name { get; init; }
     public bool HasMultipleIndexes { get; init; } = false;
+    /// <summary>Has no effect yet. It doesn't restrict which fields can be queried.</summary>
     public ISet<string> AllowedQueryFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Has no effect yet. It doesn't restrict which fields can be aggregated.</summary>
     public ISet<string> AllowedAggregationFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Has no effect yet. It doesn't restrict which fields can be sorted.</summary>
     public ISet<string> AllowedSortFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public IElasticConfiguration Configuration { get; }
     public ILogger Logger => _logger;
@@ -186,6 +189,7 @@ public class Index : IIndex, IHaveLogger
     public ElasticMappingResolver MappingResolver => _mappingResolver.Value;
     public QueryFieldResolver? FieldResolver => _fieldResolver.Value;
 
+    /// <summary>Has no effect yet.</summary>
     public int BulkBatchSize { get; set; } = 1000;
 
     /// <summary>

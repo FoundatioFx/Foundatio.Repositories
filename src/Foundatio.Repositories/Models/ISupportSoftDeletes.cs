@@ -11,8 +11,10 @@ namespace Foundatio.Repositories.Models;
 /// </para>
 /// <para>
 /// To soft delete a document, set <see cref="IsDeleted"/> to <c>true</c> and save it. The repository
-/// will publish a <see cref="ChangeType.Removed"/> notification when <c>IsDeleted</c> changes from
-/// <c>false</c> to <c>true</c>.
+/// publishes a <see cref="ChangeType.Removed"/> notification when <c>IsDeleted</c> changes from
+/// <c>false</c> to <c>true</c>, but only if it tracks originals (<c>OriginalsEnabled = true</c> or
+/// <c>o => o.Originals()</c>). Otherwise it publishes <see cref="ChangeType.Saved"/>. Patches always
+/// publish <see cref="ChangeType.Saved"/>.
 /// </para>
 /// </remarks>
 public interface ISupportSoftDeletes

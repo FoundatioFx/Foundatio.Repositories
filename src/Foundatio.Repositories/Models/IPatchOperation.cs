@@ -18,7 +18,8 @@ public interface IPatchOperation { }
 /// A patch operation that updates a document using a partial document object.
 /// </summary>
 /// <remarks>
-/// Only the non-null properties of the partial document will be applied to the target document.
+/// Every property of the partial document is written, including null values and empty collections.
+/// Leave a property out to keep its stored value.
 /// Elasticsearch's <c>detect_noop</c> (enabled by default) automatically returns a no-op when
 /// the partial document does not change any field values. However, automatic date tracking
 /// injects <c>UpdatedUtc</c>, which typically prevents noop detection for <see cref="Models.IHaveDates"/> models.
