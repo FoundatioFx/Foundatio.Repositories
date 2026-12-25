@@ -106,16 +106,17 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | `PatchAsync(id)` / `PatchAsync(ids)` JsonPatch / ActionPatch, or Partial with a default pipeline | Read by ID, apply, index in the same place. `if_seq_no` **from that read** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh read (versioned only). **Non-versioned entities:** no check, so a change between the read and the write is silently overwritten | `Retry(n)` times (default 10), only the documents that conflicted, were rejected or couldn't be read |
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch with a default pipeline | update-by-query, one request per ID | No | `Retry(n)` times (default 10), with an index refresh before each retry of a conflict |
 | `PatchAllAsync`, except the next row | Searches for the IDs one page at a time, then the same as `PatchAsync(ids)` | No | The same as `PatchAsync(ids)` |
-| `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | None. Throws after the other documents are patched |
+| `PatchAllAsync` ScriptPatch with caching disabled and no runtime fields | update-by-query, `conflicts=proceed` | No | None. Throws after the other documents are patched |
 | `RemoveAsync(document)` / `RemoveAsync(documents)` | delete with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` or the document has no version | 429/503: `Retry(n)` times (default 10). 409 is never retried, and neither is a write block when the version is checked |
 | `RemoveAsync(id)` / `RemoveAsync(ids)` | delete | No | 429/503/write block: `Retry(n)` times (default 10) |
 | `RemoveAllAsync` (no listeners, no cache) | delete-by-query, `conflicts=proceed` | No | Up to `Retry(n)` more passes (default 10) while conflicts remain, only over the documents that matched at the start. Leftovers are only logged |
+| `RemoveAllAsync` with runtime fields (no listeners, no cache) | Searches for the IDs one page at a time, then delete-by-query for each page | No | The same as the previous row |
 
 Patches are **last-write-wins by default** for your copy of the document. There's no option today to patch only if the document is still at a version you read. Use a read-modify-`SaveAsync` cycle when you need that.
 
 ### Query-based writes check against a snapshot
 
-Update-by-query (`PatchAllAsync` with a `ScriptPatch` and no cache) and delete-by-query (`RemoveAllAsync` with no cache and no listeners) take a snapshot of the matching documents, then write each one with a sequence-number check against **that snapshot**. A concurrent change is never overwritten: the document is counted as a version conflict and skipped.
+Update-by-query (`PatchAllAsync` with a `ScriptPatch` and no cache) and delete-by-query (`RemoveAllAsync` with no cache and no listeners) take a snapshot of the matching documents, then write each one with a sequence-number check against **that snapshot**. A concurrent change is never overwritten: the document is counted as a version conflict and skipped. If the query uses runtime fields, both [search for the documents first](/guide/patch-operations#patch-by-query-patchallasync), because these requests can't contain them.
 
 - `PatchAllAsync` then throws `VersionConflictDocumentException`. It doesn't try again, because Elasticsearch doesn't say which documents conflicted, and a script like `ctx._source.count++` would run twice on the others. If every document has to get the script, search for the IDs and call `PatchAsync(ids, script)` instead, which retries each conflict, or [patch the skipped documents afterwards](#patch-the-documents-that-update-by-query-skipped).
 - `RemoveAllAsync` tries again, but only deletes documents that matched when it started and still match. A document that was added in the meantime is kept.
@@ -148,7 +149,7 @@ The marker has to be a property of the entity, or the next `SaveAsync` drops it,
 - **JsonPatch, ActionPatch and pipeline Partial patches**: version conflicts and failed reads too. The documents that failed are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
 - **ScriptPatch with a default pipeline**: version conflicts, with the same default, delay and time limit. The index is refreshed first, because update-by-query finds the document by searching.
 - **Delete-by-query**: version conflicts, with n more passes (default 10) and no delay between them.
-- **Update-by-query for a whole query** (`PatchAllAsync` with a ScriptPatch and no cache): never retried.
+- **Update-by-query for a whole query** (`PatchAllAsync` with a ScriptPatch, no cache and no runtime fields): never retried.
 
 A write that may have been applied, for example after a timeout or a 502, is never sent again, and an `ActionPatch` callback that throws runs once.
 
