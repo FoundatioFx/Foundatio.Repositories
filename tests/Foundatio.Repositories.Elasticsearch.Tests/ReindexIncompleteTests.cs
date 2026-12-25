@@ -389,6 +389,29 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.Equal(expected, await GetMappingAsync(version2Index.VersionedName));
     }
 
+    [Fact]
+    public async Task VersionedIndexReindexAsync_WhenTheOldIndexStillExists_Warns()
+    {
+        // Arrange - an earlier reindex moved the alias but didn't delete the old index
+        using var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        using var version2Index = new VersionedEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        await version2Index.ReindexAsync();
+
+        // Act & Assert - the old index is kept on purpose
+        await _configuration.ReindexAsync([version2Index]);
+        Assert.Equal(0, CountOldIndexWarnings(version1Index.VersionedName));
+
+        // Act & Assert
+        version2Index.DiscardIndexesOnReindex = true;
+        await version2Index.ReindexAsync();
+        Assert.Equal(1, CountOldIndexWarnings(version1Index.VersionedName));
+
+        await _configuration.ReindexAsync([version2Index]);
+        Assert.Equal(2, CountOldIndexWarnings(version1Index.VersionedName));
+    }
+
     [Theory]
     [InlineData("noop")]
     [InlineData("delete")]
@@ -662,6 +685,31 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task DailyIndexReindexAsync_WhenAnOldPartitionStillExists_Warns()
+    {
+        // Arrange - today's partition has moved but the old one wasn't deleted, and yesterday's is still outdated
+        using var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        using var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        var today = DateTime.UtcNow;
+        var yesterday = today.AddDays(-1);
+        var version1Repository = new EmployeeRepository(version1Index);
+        await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: today), o => o.ImmediateConsistency());
+        await version2Index.ReindexAsync();
+        await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: yesterday), o => o.ImmediateConsistency());
+        version2Index.DiscardIndexesOnReindex = true;
+
+        // Act & Assert - the outdated partition is reindexed
+        await version2Index.ReindexAsync();
+        Assert.False(await ExistsAsync(version1Index.GetVersionedIndex(yesterday)));
+        Assert.Equal(1, CountOldIndexWarnings(version1Index.GetVersionedIndex(today)));
+
+        // Act & Assert - nothing is outdated anymore
+        await version2Index.ReindexAsync();
+        Assert.Equal(2, CountOldIndexWarnings(version1Index.GetVersionedIndex(today)));
+    }
+
+    [Fact]
     public async Task DailyIndexReindexAsync_WhenItStopsAfterAPartitionFailed_ReportsBoth()
     {
         // Arrange - the new partition for yesterday rejects every document
@@ -814,6 +862,8 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.True(response.IsValidResponse);
         return response.Nodes?.Values.SelectMany(n => n.Tasks.Keys) ?? [];
     }
+
+    private int CountOldIndexWarnings(string index) => Log.LogEntries.Count(l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"Old index {index} still exists"));
 
     private Task LoseReindexLockAsync() => _cache.RemoveByPrefixAsync("lock:");
 

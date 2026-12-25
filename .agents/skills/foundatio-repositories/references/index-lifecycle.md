@@ -166,7 +166,7 @@ Per partition (`ReindexAsync`, under a distributed lock keyed on the alias):
 3. Catch up on docs written during the first pass.
 4. Block writes to `audit-v1-2024.01` (they fail with a 403) and catch up on the last changes.
 5. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` with the same alias settings.
-6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true) and both hold the same number of documents. Otherwise it is kept with a warning; later reindexes and maintenance leave it alone.
+6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true) and both hold the same number of documents. Otherwise it is kept with a warning, which later reindexes repeat; maintenance leaves it alone.
 
 A partition that fails keeps its aliases and doesn't stop the others. `ReindexAsync` throws an `AggregateException` at the end.
 
