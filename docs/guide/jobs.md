@@ -214,7 +214,7 @@ public class MyMigrationJob : ElasticMigrationJobBase
 
     protected override void Configure(MigrationManager manager)
     {
-        // Register your MigrationBase implementations here
+        // Optional: add migrations registered by their own type here to run only those instead of the IMigration services
     }
 }
 

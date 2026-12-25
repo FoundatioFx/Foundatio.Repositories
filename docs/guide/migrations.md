@@ -176,7 +176,7 @@ var manager = new MigrationManager(
     lockProvider,
     loggerFactory);
 
-// Register migrations from assembly
+// Add the migrations in the assembly, which must be registered by their own type
 manager.AddMigrationsFromAssembly<AddDepartmentFieldMigration>();
 
 // Run all pending migrations
@@ -197,14 +197,13 @@ public enum MigrationResult
 }
 ```
 
-On a store with no migration history, the highest configured version is recorded as completed without running any versioned migrations. Repeatable migrations still run.
-
 Only one runner can hold the migration lock. A second runner returns `UnableToAcquireLock` without waiting. A runner that loses the lock returns `Failed` and does not record a result, so it can't overwrite the state of the runner that took over. The interrupted migration stays marked as started: `VersionedAndResumable` and `Repeatable` migrations run again on the next call, while a `Versioned` migration won't run again until you check its data and delete its migration record.
 
 ### Dependency Injection Setup
 
 ```csharp
-// Register migration services
+// MyElasticConfiguration adds the index with AddIndex(Migrations = new MigrationIndex(this))
+services.AddSingleton<MigrationIndex>(sp => sp.GetRequiredService<MyElasticConfiguration>().Migrations);
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
 
 // Use a cache client and message bus that all instances share, such as Redis, when you run more than one
@@ -214,23 +213,32 @@ services.AddSingleton<ILockProvider>(sp => new CacheLockProvider(
     sp.GetRequiredService<ICacheClient>(),
     sp.GetRequiredService<IMessageBus>()));
 
-// Register migrations
-services.AddTransient<AddDepartmentFieldMigration>();
-services.AddTransient<BackfillDataMigration>();
+// Register every public migration in the assembly
+services.AddMigrationsFromAssembly(typeof(AddDepartmentFieldMigration).Assembly);
 
-// Register migration manager
-services.AddSingleton<MigrationManager>(sp =>
-{
-    var manager = new MigrationManager(
-        sp,
-        sp.GetRequiredService<IMigrationStateRepository>(),
-        sp.GetRequiredService<ILockProvider>(),
-        sp.GetRequiredService<ILoggerFactory>());
-    
-    manager.AddMigrationsFromAssembly<AddDepartmentFieldMigration>();
-    return manager;
-});
+services.AddSingleton<MigrationManager>();
 ```
+
+`AddMigrationsFromAssembly` skips internal migrations. It throws if some types in the assembly can't be loaded, because a migration could be among them. In those cases, or when the app is trimmed or uses Native AOT, or a migration depends on scoped services, register each migration yourself:
+
+```csharp
+services.AddSingleton<IMigration, AddDepartmentFieldMigration>();
+services.AddSingleton<IMigration, BackfillDataMigration>();
+```
+
+`MigrationManager` uses the first of these that has any migrations:
+
+1. Migrations added to the manager, for example with `manager.AddMigration<T>()` or in `ElasticMigrationJobBase.Configure`. These must be registered by their own type, not as `IMigration`. Registered migrations that weren't added don't run, and a warning names them.
+2. `IMigration` services. If other migrations are registered only by their own type, `GetMigrationStatus` and `RunMigrationsAsync` throw instead of skipping them. Register those as `IMigration` too. Two registered migrations with the same version also throw. A warning names migrations that aren't registered at all. `manager.Migrations` doesn't list registered services.
+3. Public migrations found by scanning the loaded assemblies. Each one must be registered by its own type. Only `RunMigrationsAsync` does this scan, so `GetMigrationStatus` reports no migrations before the first run. The scan throws if it finds migrations in an assembly that has types that can't be loaded. If none of the types that did load is a migration, it logs a warning and skips the assembly.
+
+### New Stores
+
+On a store with no migration history, `RunMigrationsAsync` records the highest version as completed without running any versioned migrations. Repeatable migrations still run. `GetMigrationStatus` returns that version as `CurrentVersion` but never records it. Until it is recorded, `NeedsMigration` is `true` even if `PendingMigrations` is empty, so check `NeedsMigration` instead of `PendingMigrations` to decide whether to run migrations.
+
+::: warning Call `RunMigrationsAsync` on the first deployment
+Versioned migrations you add later run only if an earlier version was recorded first. If the first call to `RunMigrationsAsync` comes after the store already has data, every versioned migration that exists at that point is treated as completed.
+:::
 
 ### Running on Startup
 
