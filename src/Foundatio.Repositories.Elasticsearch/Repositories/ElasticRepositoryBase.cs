@@ -1061,6 +1061,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private async Task<long> UpdateByQueryAsync(IRepositoryQuery query, ScriptPatch script, ICommandOptions options)
     {
         var (indices, esQuery) = await PrepareByQueryAsync(query, options).AnyContext();
+        var notificationQuery = await GetNotificationQueryAsync(query, options).AnyContext();
         var request = new UpdateByQueryRequest(indices)
         {
             Query = esQuery,
@@ -1169,7 +1170,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             handlerError = await RunHandlersAsync(async () =>
             {
                 await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
-                await SendQueryNotificationsAsync(ChangeType.Saved, query, options).AnyContext();
+                await SendQueryNotificationsAsync(ChangeType.Saved, notificationQuery, options).AnyContext();
             }).AnyContext();
         }
 
@@ -1190,6 +1191,25 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
         return (indices, await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext());
+    }
+
+    /// <summary>
+    /// Returns the query to announce. An update or delete by query doesn't report which documents it changed, and the filters of a
+    /// repository can hide some of the requested IDs, so this keeps only the IDs that a search finds.
+    /// </summary>
+    private async Task<IRepositoryQuery> GetNotificationQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        if (!NotificationsEnabled || !options.ShouldNotify() || query.GetIds().Count is 0)
+            return query;
+
+        var ids = new HashSet<string>();
+        await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), page =>
+        {
+            ids.UnionWith(page.Hits.Select(h => h.Id!));
+            return Task.FromResult(true);
+        }, options.Clone().Cache(false).ReadCache(false).Consistency(Consistency.Eventual)).AnyContext();
+
+        return NewQuery().Id(ids);
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -1233,6 +1253,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // application level until no conflicts remain or the retry budget is exhausted. It doesn't report which documents
         // conflicted, so the retries only delete the ones that are also in this point in time, and never one added since.
         var (indices, esQuery) = await PrepareByQueryAsync(query, options).AnyContext();
+        var notificationQuery = await GetNotificationQueryAsync(query, options).AnyContext();
         string pointInTimeId = await OpenPointInTimeAsync(query, options).AnyContext();
         long totalDeleted = 0;
 
@@ -1273,8 +1294,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 bool hasExpired = false;
 
                 // Immediate consistency refreshes first, so that this pass finds the versions that caused the conflicts.
-                // Paging by ID alone skips a document when the previous page ends with the same ID from another index.
-                await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds().SortAscending("_index"), async page =>
+                // A live search would never end while others add matching documents faster than this can page through them.
+                await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
                 {
                     var selected = new FindResults<T>();
                     try
@@ -1292,7 +1313,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                         remainingConflicts += await DeleteAsync(new BoolQuery { Filter = [esQuery, MatchDocuments(selected)] }).AnyContext();
 
                     return !hasExpired;
-                }, options.Clone().ImmediateConsistency()).AnyContext();
+                }, options.Clone().ImmediateConsistency().SearchAfterPaging(SearchAfterPagingMode.PointInTime)).AnyContext();
 
                 if (hasExpired)
                     break;
@@ -1314,7 +1335,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
 
                 await OnDocumentsRemovedAsync(EmptyList, options).AnyContext();
-                await SendQueryNotificationsAsync(ChangeType.Removed, query, options).AnyContext();
+                await SendQueryNotificationsAsync(ChangeType.Removed, notificationQuery, options).AnyContext();
             }
         }
 
