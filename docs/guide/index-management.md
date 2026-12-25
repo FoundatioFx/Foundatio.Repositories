@@ -384,7 +384,7 @@ When an index's version is incremented, the actual upgrade is always these 5 ste
 If documents can't be copied, the reindex throws and the aliases stay on v1 (see [Error Handling During Reindex](#error-handling-during-reindex)).
 
 ::: warning Writes fail with a 403 while the reindex switches indexes
-For a moment at the end, Elasticsearch refuses every write to the index with the status `403` (`cluster_block_exception`). Reads keep working. This usually takes less than a second, and longer if many documents changed during the reindex or the cluster is overloaded. Without it, a write in that moment could be lost. Make sure your application repeats such writes, or run the reindex when it can afford failed ones. See [Catch-Up Strategy](#catch-up-strategy).
+For a moment at the end, Elasticsearch refuses every write to the index with the status `403` (`cluster_block_exception`). Reads keep working. This usually takes less than a second, and longer if many documents changed during the reindex or the cluster is overloaded. Without it, a write in that moment could be lost. Make sure your application repeats such writes, or run the reindex when it can afford failed ones. `PatchAllAsync` with a `ScriptPatch` or `PartialPatch` doesn't throw when Elasticsearch refuses documents, it only returns a lower count. See [Catch-Up Strategy](#catch-up-strategy).
 :::
 
 ```csharp
