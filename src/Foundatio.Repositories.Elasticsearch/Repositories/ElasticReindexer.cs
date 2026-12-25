@@ -172,8 +172,8 @@ public class ElasticReindexer
 
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
-            oldCount = await CountAsync(workItem.OldIndex).AnyContext();
-            newCount = await CountAsync(workItem.NewIndex).AnyContext();
+            oldCount = await CountAsync(workItem, workItem.OldIndex).AnyContext();
+            newCount = await CountAsync(workItem, workItem.NewIndex).AnyContext();
 
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
             await StopOtherReindexesAsync(workItem).AnyContext();
@@ -658,7 +658,7 @@ public class ElasticReindexer
 
     private async Task<IReadOnlyCollection<string>> MoveAliasesAsync(ReindexWorkItem workItem, bool oldIndexHadAlias)
     {
-        var aliases = await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext();
+        var aliases = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
         if (!String.IsNullOrEmpty(workItem.Alias) && !aliases.ContainsKey(workItem.Alias))
         {
             if (oldIndexHadAlias)
@@ -670,7 +670,7 @@ public class ElasticReindexer
         if (aliases.Count == 0)
             return aliases.Keys;
 
-        var newAliases = await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext();
+        var newAliases = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
 
         // Build list of actions - each action is either an Add or Remove
         var aliasActions = new JsonArray();
@@ -696,34 +696,46 @@ public class ElasticReindexer
         }
 
         string request = new JsonObject { ["actions"] = aliasActions }.ToJsonString();
-        var response = await _client.Transport.PostAsync<UpdateAliasesResponse>(GetRequestPath("_aliases"), PostData.String(request)).AnyContext();
-        if (response.IsValidResponse)
-        {
-            _logger.LogRequest(response);
-            return aliases.Keys;
-        }
-
-        _logger.LogErrorRequest(response, "Error updating aliases during reindex");
-
-        // The update may have been applied even though the response was lost.
+        bool mayHaveMoved = false;
+        ReindexIncompleteException? failure = null;
         try
         {
-            newAliases = await _resiliencePolicy.ExecuteAsync(async _ => await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
+            await _resiliencePolicy.ExecuteAsync(async ct =>
+            {
+                failure = null;
+                var response = await _client.Transport.PostAsync<UpdateAliasesResponse>(GetRequestPath("_aliases"), PostData.String(request), ct).AnyContext();
+                if (response.IsValidResponse)
+                {
+                    _logger.LogRequest(response);
+                    return;
+                }
+
+                _logger.LogErrorRequest(response, "Error updating aliases during reindex");
+                failure = new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage("could not update aliases"), response.OriginalException());
+
+                // Without a clear refusal, the update may have been applied, or may still be applied later.
+                int? refusedStatus = response.ElasticsearchServerError is { Status: >= 400 and < 500 } error ? error.Status : null;
+                mayHaveMoved |= refusedStatus is null;
+                if (mayHaveMoved && await IsAliasUpdateAppliedAsync(workItem, aliases.Keys).AnyContext())
+                    failure = null;
+                else if (refusedStatus is null or 429)
+                    throw failure;
+            }).AnyContext();
+
+            if (failure is not null)
+                throw failure;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (mayHaveMoved)
         {
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"the aliases may have moved, check which index they point to. {ex.Message}", ex);
         }
 
-        if (aliases.Keys.Except(newAliases.Keys).Any())
-        {
-            // Without a clear refusal, the update may still be applied later.
-            bool isRefused = response.ElasticsearchServerError is { Status: >= 400 and < 500 };
-            string reason = isRefused ? "could not update aliases" : "the aliases may have moved, check which index they point to";
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage(reason), response.OriginalException());
-        }
-
         return aliases.Keys;
+    }
+
+    private async Task<bool> IsAliasUpdateAppliedAsync(ReindexWorkItem workItem, IEnumerable<string> aliases)
+    {
+        return !aliases.Except((await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext()).Keys).Any();
     }
 
     /// <summary>
@@ -838,15 +850,25 @@ public class ElasticReindexer
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not refresh {index}"), response.OriginalException());
     }
 
-    private async Task<long?> CountAsync(string index)
+    private async Task<long?> CountAsync(ReindexWorkItem workItem, string index)
     {
-        var response = await _client.CountAsync<object>(d => d.Indices(index)).AnyContext();
-        _logger.LogRequest(response);
-        if (response.IsValidResponse && response.Shards.Failed == 0)
-            return response.Count;
+        try
+        {
+            return await _resiliencePolicy.ExecuteAsync(async ct =>
+            {
+                var response = await _client.CountAsync<object>(d => d.Indices(index), ct).AnyContext();
+                _logger.LogRequest(response);
+                if (response.IsValidResponse && response.Shards.Failed is 0)
+                    return response.Count;
 
-        _logger.LogWarning("Failed to get doc count for {Index}: {Error}", index, response.ElasticsearchServerError);
-        return null;
+                throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not count the documents of {index}"), response.OriginalException());
+            }).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to get doc count for {Index}: {Message}", index, ex.Message);
+            return null;
+        }
     }
 
     /// <summary>

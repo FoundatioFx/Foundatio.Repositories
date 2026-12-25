@@ -317,6 +317,7 @@ public sealed class ElasticReindexerTests
 
         // Assert
         Assert.Contains("could not update aliases", ex.Reason);
+        Assert.Single(elasticsearch.Requests, r => r is "POST /_aliases");
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 
@@ -371,7 +372,11 @@ public sealed class ElasticReindexerTests
     [InlineData("POST /old/_refresh")]
     [InlineData("POST /old/_search")]
     [InlineData("POST /_reindex")]
-    public async Task ReindexAsync_WhenTheLastPassIsRejectedAtFirst_TriesAgain(string request)
+    [InlineData("POST /old/_count")]
+    [InlineData("POST /new/_count")]
+    [InlineData("GET /old/_alias")]
+    [InlineData("POST /_aliases")]
+    public async Task ReindexAsync_WhenARequestIsRejectedDuringTheSwitch_TriesAgain(string request)
     {
         // Arrange - the old index accepts a write until it is blocked
         var elasticsearch = new StubElasticsearch();
