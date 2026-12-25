@@ -824,6 +824,8 @@ Both values must be greater than zero when set - `ReindexAsync` throws `Argument
 
 A low `ReindexRequestsPerSecond` makes Elasticsearch pause longer between internal batches (roughly `ReindexBatchSize` ÷ `ReindexRequestsPerSecond`) to honor the throttle. Reindex progress is monitored by polling for status, and a reindex that reports no progress for too long is treated as stalled and abandoned - the threshold defaults to 10 minutes but automatically extends (with a 3x safety margin) when a configured throttle would otherwise make that inter-batch pause exceed it, so a slow but healthy, intentionally throttled reindex isn't cancelled by mistake.
 
+The last changes are copied without the throttle, because your application [can't write](#catch-up-strategy) until this is done. `ReindexBatchSize` still applies.
+
 ### Error Handling During Reindex
 
 A reindex that can't confirm that every document was copied throws a `ReindexIncompleteException`. This includes rejected documents, a new index that holds fewer documents than the old one, a canceled or stalled Elasticsearch task, a lost response and a failed alias update. `IIndex.ReindexAsync` throws it directly, except that time-series indexes throw an `AggregateException` with one exception per failed partition. `configuration.ReindexAsync()` reindexes the remaining indexes first and then throws an `AggregateException`. Queued work items and `ElasticMigrationJobBase` fail.

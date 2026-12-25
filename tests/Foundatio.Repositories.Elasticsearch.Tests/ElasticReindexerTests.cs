@@ -718,6 +718,32 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
+    public async Task ReindexAsync_WithAThrottle_DoesNotSlowDownTheCopyThatBlocksWrites()
+    {
+        // Arrange - the old index changes during each pass
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "POST /_reindex" && elasticsearch.ReindexQueries.Count is 0)
+            {
+                elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+            }
+            else if (request is "PUT /old/_block/write")
+            {
+                elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(11));
+                elasticsearch["POST /old/_search"] = (200, StubElasticsearch.CreateChange(11));
+            }
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem with { ReindexRequestsPerSecond = 50 });
+
+        // Assert
+        Assert.Equal(1, CountLastPasses(elasticsearch));
+        Assert.Equal([true, true, false], elasticsearch.ReindexQueries.Select(q => q.Contains("requests_per_second=50")));
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheChangesDoNotFitInOnePage_CopiesEveryPage()
     {
         // Arrange

@@ -45,6 +45,7 @@ public record ReindexWorkItem
     /// by this value) exceeds the reindex's no-progress stall timeout (10 minutes by default) automatically
     /// extends that timeout, so an intentionally slow, throttled reindex isn't mistaken for a stalled one and
     /// cancelled. See <see cref="ElasticReindexer.GetNoProgressTimeout"/>.
+    /// The last changes are copied without this limit, because Elasticsearch refuses writes to the old index until then.
     /// </remarks>
     public float? ReindexRequestsPerSecond { get; init; }
 }

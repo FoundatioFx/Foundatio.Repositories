@@ -58,6 +58,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
     public Exception? ReindexError { get; set; }
     public List<string> Requests { get; } = [];
 
+    /// <summary>The query strings of the requests that start a reindex.</summary>
+    public List<string> ReindexQueries { get; } = [];
+
     /// <summary>The body of the last request to update the aliases.</summary>
     public string? AliasUpdate { get; private set; }
     public ResponseFactory ResponseFactory => _responseFactory.ResponseFactory;
@@ -97,6 +100,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
             postData!.Write(stream, boundConfiguration.ConnectionSettings, disableDirectStreaming: false);
             AliasUpdate = Encoding.UTF8.GetString(stream.ToArray());
         }
+
+        if (request is "POST /_reindex")
+            ReindexQueries.Add(endpoint.Uri.Query);
 
         Exception? error = null;
         if (request is "POST /_reindex" && ReindexError is not null)

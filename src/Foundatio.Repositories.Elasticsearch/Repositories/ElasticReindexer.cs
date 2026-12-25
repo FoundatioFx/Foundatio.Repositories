@@ -171,8 +171,9 @@ public class ElasticReindexer
 
         try
         {
+            // This copy isn't throttled, because the application can't write until it is done.
             var blockedState = await GetWriteStateAsync(workItem).AnyContext();
-            skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, catchUpState, blockedState).AnyContext();
+            skippedCount += await CopyChangesAsync(workItem with { ReindexRequestsPerSecond = null }, progressCallbackAsync, 92, 96, catchUpState, blockedState).AnyContext();
 
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
