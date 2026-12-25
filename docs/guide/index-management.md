@@ -196,7 +196,7 @@ flowchart TD
 
 `MaintainIndexesAsync` (run on a schedule via [`MaintainIndexesJob`](/guide/jobs)) keeps aliases in sync with `MaxIndexAge`:
 
-- Current-version, non-expired indexes are **added** to the umbrella and any matching windowed aliases.
+- Current-version, non-expired indexes are **added** to the umbrella and any matching windowed aliases. They are added by name only, which clears a filter, routing value or other setting on those aliases. Put such settings on an alias of your own instead.
 - Expired indexes (age past `MaxIndexAge`) and superseded versions are **removed** from all aliases so queries stop hitting them.
 - When `DiscardExpiredIndexes` is `true`, expired physical indexes are then **deleted**.
 
@@ -378,13 +378,13 @@ When an index's version is incremented, the actual upgrade is always these 5 ste
 1. **New Index Creation**: Creates `employees-v2` with the new mapping
 2. **Reindex Task**: Elasticsearch's reindex API copies data from v1 to v2
 3. **Script Execution**: Any reindex scripts transform data during migration
-4. **Alias Switch**: Once every document was copied, the `employees` alias is atomically switched from v1 to v2
+4. **Alias Switch**: Once every document was copied, the `employees` alias and any other alias on v1 are atomically switched to v2 with their settings, see [Alias Settings During an Upgrade](#alias-settings-during-an-upgrade)
 5. **Old Index Cleanup**: If `DiscardIndexesOnReindex` is true, v1 is deleted once everything it holds was copied (see [Controlling Old Index Deletion](#controlling-old-index-deletion))
 
-If documents can't be copied, the reindex throws and the alias stays on v1 (see [Error Handling During Reindex](#error-handling-during-reindex)).
+If documents can't be copied, the reindex throws and the aliases stay on v1 (see [Error Handling During Reindex](#error-handling-during-reindex)).
 
 ::: warning Writes fail with a 403 while the reindex switches indexes
-For a moment at the end, Elasticsearch refuses every write to the index with the status `403` (`cluster_block_exception`). Reads keep working. This usually takes less than a second, and longer if many documents changed during the reindex or the cluster is overloaded. Without it, a write in that moment could be lost. Make sure your application repeats such writes, or run the reindex when it can afford failed ones. See [Catch-Up Strategy](#catch-up-strategy).
+For a moment at the end, Elasticsearch refuses every write to the index with the status `403` (`cluster_block_exception`). Reads keep working. This usually takes less than a second, and longer if many documents changed during the reindex or the cluster is overloaded. Without it, a write in that moment could be lost. Make sure your application repeats such writes, or run the reindex when it can afford failed ones. `PatchAllAsync` with a `ScriptPatch` or `PartialPatch` doesn't throw when Elasticsearch refuses documents, it only returns a lower count. See [Catch-Up Strategy](#catch-up-strategy).
 :::
 
 ```csharp
@@ -409,6 +409,16 @@ await configuration.ReindexAsync();
 `ConfigureIndexesAsync()` (default `beginReindexingOutdated: true`) does **not** run the 5 steps above itself — it only *enqueues* a `ReindexWorkItem`. Something else (a queue worker with `ReindexWorkItemHandler` registered) has to dequeue and actually run it. If you never configured an `IQueue<WorkItemData>` on `ElasticConfiguration`, this throws `InvalidOperationException: Must specify work item queue and lock provider in order to migrate index versions.` the moment it finds an outdated index. See [What actually triggers a reindex](#what-actually-triggers-a-reindex) for the recommended, direct alternative.
 :::
 
+#### Alias Settings During an Upgrade
+
+These rules apply to every index type:
+
+- **Aliases are copied unchanged.** The new index gets the filter, routing, `is_write_index` and `is_hidden` settings exactly as Elasticsearch returns them for the old index.
+- **The new version's definition wins.** If the new index already has an alias of the same name, for example from `ConfigureIndexAliases`, the alias keeps the definition of the new index. Declare the alias there to change its filter with an upgrade.
+- **A filter that doesn't fit the new mapping stops the upgrade.** Elasticsearch rejects it, for example when a field with a `prefix` filter becomes a number. The reindex throws a `ReindexIncompleteException`, and all aliases stay on the old index. The same happens if the aliases of either index can't be read.
+
+To continue after a rejected filter, give the new index the same alias with a filter that fits, and run the reindex again. An existing index doesn't get aliases that you declare later, so add the alias with the Elasticsearch update aliases API. While all aliases are still on the old index, you can instead delete the new index, declare the alias, and let the index be created again.
+
 ### Version Upgrades for Time-Series Indexes (Daily/Monthly)
 
 `DailyIndex` and `MonthlyIndex` store one physical index per time period, so bumping the version has to migrate **every** existing partition. It does this **one partition at a time**, and each partition's old index is deleted as the *final step of that partition's own reindex* — before the next partition begins. It never creates new copies of all partitions first and then bulk-deletes the originals.
@@ -421,7 +431,7 @@ Trigger a time-series version upgrade explicitly with `configuration.ReindexAsyn
 
 ```csharp
 // After bumping the index version (e.g. new MonthlyIndex<AuditLog>(configuration, version: 2)):
-await configuration.ReindexAsync((progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: (progress, message) =>
 {
     logger.LogInformation("Reindex {Progress:F0}%: {Message}", progress, message);
     return Task.CompletedTask;
@@ -444,7 +454,7 @@ Unlike a single `VersionedIndex<T>`, a `DailyIndex` / `MonthlyIndex` is **not** 
    2. Reindex documents from `audit-v1-2024.01` into it (first pass).
    3. **Catch up** on the documents written during the first pass (see [Catch-Up Strategy](#catch-up-strategy)).
    4. **Block writes** to `audit-v1-2024.01` and catch up on the last changes. Writes to that month fail with a `403` until the aliases are swapped.
-   5. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01`. Reads for that month now hit v2.
+   5. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01` with the same [alias settings](#alias-settings-during-an-upgrade). Reads for that month now hit v2.
    6. **Delete `audit-v1-2024.01`** (conditional — see below).
 4. Move on to `audit-v1-2024.02`, then `audit-v1-2024.03`, and so on. A partition that can't be copied keeps its aliases and doesn't stop the others; `ReindexAsync` throws an `AggregateException` with every failure at the end.
 
@@ -482,7 +492,7 @@ The old index for a period is deleted at the very end of *that period's* reindex
 - Every reindex pass completed without failures.
 - Both partitions hold the same number of documents, and no [script skipped documents](#skipping-documents).
 
-If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
+If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. It still [refuses writes](#going-back-to-the-old-version). This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
 #### What actually triggers a reindex
 
@@ -749,6 +759,29 @@ public EmployeeIndex(IElasticConfiguration configuration)
 ```
 
 Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
+
+#### Going Back to the Old Version
+
+An old index that is kept **refuses writes** with a `403` (`index.blocks.write`). The aliases point to the new index, so a write that still went to the old one would get lost without an error. An app that still runs the old version keeps working: it can start and configure its index, and its writes go through the alias to the new index.
+
+To use the old index again, stop the app, allow writes to the index and move the aliases back:
+
+```json
+PUT employees-v1/_settings
+{ "index.blocks.write": false }
+
+POST _aliases
+{
+  "actions": [
+    { "remove": { "index": "employees-v2", "alias": "employees" } },
+    { "add": { "index": "employees-v1", "alias": "employees" } }
+  ]
+}
+```
+
+- **Changes since the upgrade are only in `employees-v2`.** Copy the ones you need before you delete it.
+- **Move every alias of the index, with its [settings](#alias-settings-during-an-upgrade).** Repeat both requests for each partition of a time-series index.
+- **Delete `employees-v2` before you upgrade again.** Otherwise it keeps the documents that you deleted in the meantime.
 
 ### Reindex Progress Monitoring
 
@@ -1346,7 +1379,7 @@ Documents that are written during the first pass are copied by more passes. Elas
 
 1. **While writes are still allowed**, one pass copies what changed during the first pass.
 2. **Then Elasticsearch refuses writes to the old index** with the status `403`. It first waits for the writes that are already in progress. Now nothing can change, and one more pass copies the rest. This usually takes less than a second, and longer if many documents changed during the pass before or the cluster is overloaded.
-3. **The alias moves** and new writes go to the new index. The old index is deleted, or accepts writes again if it is kept.
+3. **The alias moves** and new writes go to the new index. The old index is deleted. If it is kept, it still refuses writes (see [Going Back to the Old Version](#going-back-to-the-old-version)).
 
 If anything fails before the alias has moved, the old index accepts writes again and stays in use. If the process dies in that moment, writes fail until the reindex runs again, which first allows them and then copies everything from the beginning. You can also allow them by hand:
 
@@ -1355,8 +1388,9 @@ PUT employees-v1/_settings
 { "index.blocks.write": false }
 ```
 
-- **A write block that you set yourself is removed too.** The reindex can't tell it from one that an interrupted reindex left behind.
+- **A write block that you set yourself is removed too**, unless the alias has already moved. The reindex can't tell it from one that an interrupted reindex left behind.
 - **Deletes aren't copied.** A document that is deleted from the old index after it was copied is still in the new index. The document counts then differ, so the old index is kept and a warning is logged.
+- **A patch of several documents can miss the switch.** `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read the documents from, not to the alias. If one reads before the alias moves and writes after it, a kept old index refuses the change and the patch throws. Run it again.
 - **An index without sequence numbers (`index.disable_sequence_numbers: true`) must not change during a reindex.** The changes can't be found, so the reindex throws.
 
 ### Unique Index Names

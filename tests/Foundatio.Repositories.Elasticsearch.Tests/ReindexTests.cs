@@ -2,15 +2,23 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Fluent;
+using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
+using Elastic.Clients.Elasticsearch.QueryDsl;
+using Elastic.Transport;
 using Foundatio.AsyncEx;
 using Foundatio.Lock;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Utility;
@@ -1400,5 +1408,459 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         _logger.LogRequest(aliasCountResponse);
         Assert.True(aliasCountResponse.IsValidResponse);
         Assert.Equal(1, aliasCountResponse.Count);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheOldVersionedIndexIsKept_AnAppWithTheOldVersionStillWorks()
+    {
+        // Arrange
+        var version1Index = new UpgradeableEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new UpgradeableEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+        await version2Index.ReindexAsync();
+        Assert.True(await RefusesWritesAsync(version1Index.VersionedName));
+
+        // Act - the app starts with a field that needs a new analyzer, for which Elasticsearch closes and opens its index
+        Log.Reset();
+        var restartedIndex = new UpgradedEmployeeIndex(_configuration, 1);
+        await restartedIndex.ConfigureAsync();
+        await restartedIndex.MaintainAsync();
+        await new EmployeeRepository(restartedIndex).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel >= LogLevel.Error);
+        var mapping = await _client.Indices.GetMappingAsync<Employee>(d => d.Indices(version1Index.VersionedName), TestCancellationToken);
+        Assert.True(mapping.Mappings[version1Index.VersionedName].Mappings.Properties?.TryGetProperty("upgradedField", out var _) is true);
+        Assert.True(await RefusesWritesAsync(version1Index.VersionedName));
+        Assert.Equal(1, await CountAsync(version1Index.VersionedName));
+        Assert.Equal(2, await CountAsync(version2Index.VersionedName));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheOldDailyIndexIsKept_AnAppWithTheOldVersionStillWorks()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version2Index.DeleteAsync();
+
+        var utcNow = DateTime.UtcNow;
+        string oldIndex = version1Index.GetVersionedIndex(utcNow, 1);
+        string newIndex = version2Index.GetVersionedIndex(utcNow, 2);
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        IEmployeeRepository repository = new EmployeeRepository(version1Index);
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ReindexAsync();
+        Assert.True(await RefusesWritesAsync(oldIndex));
+
+        // Act
+        Log.Reset();
+        await version1Index.ConfigureAsync();
+        await version1Index.MaintainAsync();
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel >= LogLevel.Error);
+        Assert.True(await RefusesWritesAsync(oldIndex));
+        Assert.Equal(1, await CountAsync(oldIndex));
+        Assert.Equal(2, await CountAsync(newIndex));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_VersionedIndexWithAliasSettings_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+
+        // Act & Assert
+        await AssertReindexKeepsAliasDefinitionsAsync(version1Index, version2Index, version1Index.VersionedName, version2Index.VersionedName, DateTime.UtcNow);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_DailyIndexWithAliasSettings_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new DailyEmployeeIndex(_configuration, 2);
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+
+        var utcNow = DateTime.UtcNow;
+
+        // Act & Assert
+        await AssertReindexKeepsAliasDefinitionsAsync(version1Index, version2Index, version1Index.GetVersionedIndex(utcNow, 1), version2Index.GetVersionedIndex(utcNow, 2), utcNow);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_MonthlyIndexWithAliasSettings_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new MonthlyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new MonthlyEmployeeIndex(_configuration, 2);
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+
+        var utcNow = DateTime.UtcNow;
+
+        // Act & Assert
+        await AssertReindexKeepsAliasDefinitionsAsync(version1Index, version2Index, version1Index.GetVersionedIndex(utcNow, 1), version2Index.GetVersionedIndex(utcNow, 2), utcNow);
+    }
+
+    [Theory]
+    [InlineData("""{"range":{"createdUtc":{"gte":"2024-01-01T00:00:00","lt":"2024-02-01T00:00:00"}}}""", new[] { "c", "d" })]
+    [InlineData("""{"range":{"createdUtc":{"gte":"2024-01-01T00:00:00","lt":"2024-02-01T00:00:00","time_zone":"-06:00"}}}""", new[] { "d", "e" })]
+    public async Task ReindexAsync_WithDateFilterOnAlias_MatchesSameDocuments(string filter, string[] expectedIds)
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+
+        IEmployeeRepository repository = new EmployeeRepository(version1Index);
+        await repository.AddAsync(
+        [
+            EmployeeGenerator.Generate(id: "a", createdUtc: new DateTime(2023, 12, 31, 12, 0, 0, DateTimeKind.Utc)),
+            EmployeeGenerator.Generate(id: "b", createdUtc: new DateTime(2023, 12, 31, 23, 59, 59, DateTimeKind.Utc)),
+            EmployeeGenerator.Generate(id: "c", createdUtc: new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc)),
+            EmployeeGenerator.Generate(id: "d", createdUtc: new DateTime(2024, 1, 1, 6, 0, 0, DateTimeKind.Utc)),
+            EmployeeGenerator.Generate(id: "e", createdUtc: new DateTime(2024, 2, 1, 0, 0, 0, DateTimeKind.Utc)),
+            EmployeeGenerator.Generate(id: "f", createdUtc: new DateTime(2024, 2, 1, 6, 0, 0, DateTimeKind.Utc))
+        ], o => o.ImmediateConsistency());
+
+        const string alias = "employees-january";
+        await AddFilteredAliasAsync(version1Index.VersionedName, alias, filter);
+        var expectedAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
+        Assert.Equal(expectedIds, await GetIdsAsync(alias));
+
+        // Act
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+        await version2Index.ReindexAsync();
+
+        // Assert
+        // The offset that a rewritten date would get depends on the machine, so the documents alone don't prove that the filter is unchanged.
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(version2Index.VersionedName));
+        Assert.Equal(expectedIds, await GetIdsAsync(alias));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReindexAsync_WhenNewVersionDeclaresAlias_UsesNewDefinition(bool oldFilterFitsNewMapping)
+    {
+        // Arrange
+        const string alias = "employees-visible";
+        var version1Index = CreateVersionWithAgeMapping(1, p => p.Keyword(e => e.Age));
+        await version1Index.DeleteAsync();
+
+        var version2Index = CreateVersionWithAgeMapping(2, p =>
+        {
+            if (oldFilterFitsNewMapping)
+                p.Keyword(e => e.Age);
+            else
+                p.IntegerNumber(e => e.Age);
+        }, a => a.Add(alias, d => d.Filter(f => f.Term(t => t.Field("age").Value(35)))));
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await AddEmployeesWithAgeAsync(version1Index);
+
+        // Elasticsearch rejects a prefix filter on a number.
+        await AddFilteredAliasAsync(version1Index.VersionedName, alias, """{"prefix":{"age":"2"}}""");
+        Assert.Equal(["age25"], await GetIdsAsync(alias));
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+        var declaredAliases = await GetAliasDefinitionsAsync(version2Index.VersionedName);
+        Assert.Equal(alias, Assert.Single(declaredAliases).Key);
+
+        // Act
+        await version2Index.ReindexAsync();
+
+        // Assert
+        var actualAliases = await GetAliasDefinitionsAsync(version2Index.VersionedName);
+        AssertJsonEquals(declaredAliases[alias], actualAliases[alias]);
+        Assert.Equal(["age35"], await GetIdsAsync(alias));
+        Assert.Equal(["age25", "age35"], await GetIdsAsync(version2Index.Name));
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAliasFilterDoesNotFitNewMapping_StopsUntilNewIndexHasAlias()
+    {
+        // Arrange
+        const string alias = "employees-visible";
+        var version1Index = CreateVersionWithAgeMapping(1, p => p.Keyword(e => e.Age));
+        await version1Index.DeleteAsync();
+
+        var version2Index = CreateVersionWithAgeMapping(2, p => p.IntegerNumber(e => e.Age));
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await AddEmployeesWithAgeAsync(version1Index);
+        await AddFilteredAliasAsync(version1Index.VersionedName, alias, """{"prefix":{"age":"2"}}""");
+        var expectedAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
+
+        // Act
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => version2Index.ReindexAsync());
+
+        // Assert
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(version1Index.VersionedName));
+        Assert.Empty(await GetAliasDefinitionsAsync(version2Index.VersionedName));
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+
+        // Act
+        await AddFilteredAliasAsync(version2Index.VersionedName, alias, """{"range":{"age":{"gte":20,"lt":30}}}""");
+        await version2Index.ReindexAsync();
+
+        // Assert
+        Assert.Equal(["age25"], await GetIdsAsync(alias));
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAliasesHaveAlreadyMoved_KeepsAliasDefinitions()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await AddAliasesWithSettingsAsync(version1Index.Name, version1Index.VersionedName, EmployeeGenerator.DefaultCompanyId);
+        var expectedAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        await reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1));
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(version2Index.VersionedName));
+
+        // Act
+        await reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1));
+
+        // Assert
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(version2Index.VersionedName));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WithIndexNameThatNeedsEscaping_KeepsAliasDefinitions()
+    {
+        // Arrange
+        const string oldIndex = "employees%2b-v1";
+        const string newIndex = "employees%2b-v2";
+        await using AsyncDisposableAction _ = new(async () => await _client.Indices.DeleteAsync(Indices.Parse($"{oldIndex},{newIndex}"), d => d.IgnoreUnavailable()));
+        foreach (string index in new[] { oldIndex, newIndex })
+        {
+            var response = await _client.Indices.CreateAsync(index, d => d.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1)), TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.GetErrorMessage());
+        }
+
+        await AddAliasesWithSettingsAsync("employees%2b", oldIndex, EmployeeGenerator.DefaultCompanyId);
+        var expectedAliases = await GetAliasDefinitionsAsync(oldIndex);
+
+        // Act
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        await reindexer.ReindexAsync(new ReindexWorkItem { OldIndex = oldIndex, NewIndex = newIndex, Alias = "employees%2b" });
+
+        // Assert
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(newIndex));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ReindexAsync_WhenAliasesCannotBeRead_KeepsAliasesOnOldIndex(int failingVersion)
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ConfigureAsync();
+
+        await AddAliasesWithSettingsAsync(version1Index.Name, version1Index.VersionedName, EmployeeGenerator.DefaultCompanyId);
+        var expectedAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
+
+        var node = _client.ElasticsearchClientSettings.NodePool.Nodes.First().Uri;
+        var requestInvoker = new HttpRequestInvoker((handler, _) => new FailedAliasLookupHandler(handler, failingVersion == 1 ? version1Index.VersionedName : version2Index.VersionedName));
+        using var settings = new ElasticsearchClientSettings(new SingleNodePool(node), requestInvoker);
+        var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer, _logger);
+
+        // Act
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1)));
+
+        // Assert
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(version1Index.VersionedName));
+        Assert.Empty(await GetAliasDefinitionsAsync(version2Index.VersionedName));
+    }
+
+    private async Task AssertReindexKeepsAliasDefinitionsAsync(IIndex version1Index, IIndex version2Index, string oldIndex, string newIndex, DateTime createdUtc)
+    {
+        string companyId = ObjectId.GenerateNewId().ToString();
+        IEmployeeRepository repository = new EmployeeRepository(version1Index);
+        await repository.AddAsync(
+        [
+            EmployeeGenerator.Generate(companyId: companyId, createdUtc: createdUtc),
+            EmployeeGenerator.Generate(companyId: ObjectId.GenerateNewId().ToString(), createdUtc: createdUtc)
+        ], o => o.ImmediateConsistency());
+
+        string filteredAlias = await AddAliasesWithSettingsAsync(version1Index.Name, oldIndex, companyId);
+        var expectedAliases = await GetAliasDefinitionsAsync(oldIndex);
+        Assert.Equal(1, await CountAsync(filteredAlias));
+        Assert.Equal(2, await CountAsync(oldIndex));
+
+        await version2Index.ConfigureAsync();
+        await version2Index.ReindexAsync();
+
+        AssertJsonEquals(expectedAliases, await GetAliasDefinitionsAsync(newIndex));
+        Assert.Equal(1, await CountAsync(filteredAlias));
+        Assert.Equal(2, await CountAsync(newIndex));
+    }
+
+    private VersionedEmployeeIndex CreateVersionWithAgeMapping(int version, Action<PropertiesDescriptor<Employee>> mapAge, Action<FluentDictionaryOfNameAlias>? configureAliases = null)
+    {
+        return new VersionedEmployeeIndex(_configuration, version, d =>
+        {
+            d.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1));
+            d.Mappings<Employee>(m => m.Properties(p =>
+            {
+                p.SetupDefaults();
+                mapAge(p);
+            }));
+
+            if (configureAliases is not null)
+                d.Aliases(configureAliases);
+        });
+    }
+
+    private static Task AddEmployeesWithAgeAsync(IIndex index)
+    {
+        IEmployeeRepository repository = new EmployeeRepository(index);
+        return repository.AddAsync([EmployeeGenerator.Generate(id: "age25", age: 25), EmployeeGenerator.Generate(id: "age35", age: 35)], o => o.ImmediateConsistency());
+    }
+
+    private async Task AddFilteredAliasAsync(string index, string alias, string filter)
+    {
+        // Sent as text, because the client would rewrite the filter.
+        string body = $$$"""{"actions":[{"add":{"index":"{{{index}}}","alias":"{{{alias}}}","filter":{{{filter}}} }}]}""";
+        var response = await _client.Transport.PostAsync<UpdateAliasesResponse>("/_aliases", PostData.String(body), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+    }
+
+    private async Task<string> AddAliasesWithSettingsAsync(string name, string index, string companyId)
+    {
+        string filteredAlias = $"{name}-filtered";
+        Query filter = new TermQuery { Field = "companyId", Value = companyId };
+
+        var response = await _client.Indices.UpdateAliasesAsync(a => a.Actions(
+        [
+            new IndexUpdateAliasesAction { Add = new AddAction { Index = index, Alias = name, Filter = filter } },
+            new IndexUpdateAliasesAction { Add = new AddAction { Index = index, Alias = filteredAlias, Filter = filter, IndexRouting = "1", SearchRouting = "1,2" } },
+            new IndexUpdateAliasesAction { Add = new AddAction { Index = index, Alias = $"{name}-hidden", IsHidden = true, IsWriteIndex = true } }
+        ]), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+
+        return filteredAlias;
+    }
+
+    private async Task<JsonObject> GetAliasDefinitionsAsync(string index)
+    {
+        var response = await _client.Indices.GetAliasAsync((Indices)index, cancellationToken: TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+
+        // Compares what Elasticsearch returned, so that a setting the client doesn't know can't go missing unnoticed.
+        var aliases = JsonNode.Parse(response.ApiCallDetails.ResponseBodyInBytes)?[index]?["aliases"]?.AsObject();
+        Assert.NotNull(aliases);
+        return aliases;
+    }
+
+    private static void AssertJsonEquals(JsonNode? expected, JsonNode? actual)
+    {
+        Assert.True(JsonNode.DeepEquals(expected, actual), $"Expected: {expected}\nActual: {actual}");
+    }
+
+    private async Task<bool> RefusesWritesAsync(string index)
+    {
+        var response = await _client.Indices.GetSettingsAsync((Indices)index, cancellationToken: TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+        return response.Settings[index].Settings?.Index?.Blocks?.Write is true;
+    }
+
+    private async Task<string[]> GetIdsAsync(string index)
+    {
+        var response = await _client.SearchAsync<Employee>(d => d.Indices(index), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+        return response.Hits.Select(h => h.Id!).Order().ToArray();
+    }
+
+    private async Task<long> CountAsync(string index)
+    {
+        var response = await _client.CountAsync<Employee>(d => d.Indices(index), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse, response.GetErrorMessage());
+        return response.Count;
+    }
+
+    private sealed class FailedAliasLookupHandler(HttpMessageHandler innerHandler, string index) : DelegatingHandler(innerHandler)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == System.Net.Http.HttpMethod.Get && request.RequestUri!.AbsolutePath == $"/{index}/_alias")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { RequestMessage = request });
+
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 }

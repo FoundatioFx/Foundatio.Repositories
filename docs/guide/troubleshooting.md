@@ -507,6 +507,7 @@ curl http://localhost:9200/employees/_stats
 | `search_phase_execution_exception` | Query error | Check query syntax |
 | `circuit_breaking_exception` | Memory limit | Reduce batch size |
 | `cluster_block_exception` | Cluster read-only | Check disk space |
+| `cluster_block_exception` with `index write (api)` | A reindex is switching to the new index, or the write goes to an old index that was kept | Repeat the write, see [Catch-Up Strategy](./index-management.md#catch-up-strategy) and [Going Back to the Old Version](./index-management.md#going-back-to-the-old-version) |
 | `ReindexIncompleteException` | A reindex couldn't confirm that every document was copied | See [Error Handling During Reindex](./index-management.md#error-handling-during-reindex) |
 | `es_rejected_execution_exception` ("rejected execution of coordinating operation") | Indexing pressure limit exceeded, often during reindex of large documents | Lower `ReindexBatchSize`/`ReindexRequestsPerSecond`, see [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) |
 

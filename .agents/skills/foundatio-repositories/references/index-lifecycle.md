@@ -148,7 +148,7 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 1. New index created (`employees-v2`) with new mapping
 2. Elasticsearch reindex API copies data from v1 to v2
 3. Reindex scripts transform data during migration
-4. Writes to v1 blocked (**they fail with a 403 for a moment**), last changes copied, alias atomically switched to v2; if anything wasn't copied, `ReindexIncompleteException`, writes allowed again and the alias stays on v1
+4. Writes to v1 blocked (**they fail with a 403 for a moment**), last changes copied, all aliases atomically switched to v2; if anything wasn't copied, `ReindexIncompleteException`, writes allowed again and all aliases stay on v1. Alias definitions (filter, routing, `is_write_index`, `is_hidden`) are copied unchanged, except that an alias the new index already has, for example from `ConfigureIndexAliases`, keeps the new definition. If Elasticsearch rejects a copied filter because it doesn't fit the new mapping, the reindex throws the same exception
 5. Old index deleted (if `DiscardIndexesOnReindex = true` and both hold the same number of documents; otherwise kept with a warning)
 
 **Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.
@@ -165,8 +165,8 @@ Per partition (`ReindexAsync`, under a distributed lock keyed on the alias):
 2. Reindex v1 → v2 (first pass).
 3. Catch up on docs written during the first pass.
 4. Block writes to `audit-v1-2024.01` (they fail with a 403) and catch up on the last changes.
-5. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01`.
-6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true) and both hold the same number of documents. Otherwise it is kept with a warning, which later reindexes repeat; maintenance leaves it alone.
+5. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` with the same alias settings.
+6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true) and both hold the same number of documents. Otherwise it is kept with a warning, which later reindexes repeat, and still refuses writes; maintenance leaves it alone.
 
 A partition that fails keeps its aliases and doesn't stop the others. `ReindexAsync` throws an `AggregateException` at the end.
 
@@ -408,7 +408,10 @@ A pass that fails only because of load is copied again from the beginning, up to
 
 One pass copies what was added or updated during the first. Then `PUT /{old}/_block/write` makes the old index **refuse writes with a 403** (`cluster_block_exception`) and waits for those in progress, one more pass copies the rest, and the alias moves. Usually less than a second. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
 
-- If anything fails before the alias moved, or the old index is kept, it accepts writes again. If the process died, the next run allows them first. By hand: `PUT {old}/_settings { "index.blocks.write": false }`. A block you set yourself is removed as well.
+- If anything fails before the alias moved, the old index accepts writes again. If the process died, the next run allows them first. By hand: `PUT {old}/_settings { "index.blocks.write": false }`. A block you set yourself is removed as well.
+- Once the alias moved, an old index that is kept **still refuses writes**, because they would be missing from the new index. To go back to it, allow writes by hand as above, then move the aliases back. An app with the old version still works: it writes through the alias.
+- `PatchAllAsync` with a `ScriptPatch` or `PartialPatch` doesn't throw when the block refuses documents, it only returns a lower count.
+- `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read from, not to the alias. One that reads before the switch and writes after it throws if the old index is kept. Run it again.
 - Deletes aren't copied: the counts differ and the old index is kept.
 - To drop docs in a reindex script, set `ctx.op = 'delete'`, not `noop`: a doc that is copied twice would stay in the new index. The old index is always kept if a script skipped docs.
 - With `index.disable_sequence_numbers: true` changes can't be found, so the reindex throws if the old index changes meanwhile.
@@ -490,7 +493,8 @@ public class EmployeeIndex : VersionedIndex<Employee>
 | Error | `Error updating index ({name}) mappings. Changing existing fields requires a new index version.` | Tried to change existing field type on VersionedIndex |
 | Warning | `Adding new analyzer/tokenizer/filter to existing index (requires close/reopen)` | New analysis component needs index close/reopen |
 | Error | `Error getting task status while reindexing: {OldIndex} -> {NewIndex}` | Task status poll failed (e.g. `es_rejected_execution_exception` from indexing pressure); retried with exponential backoff (1s, doubling, capped at 30s) |
-| Warning | `Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents.` | The new index is in use. The counts differ, a script skipped documents or `StartUtc` was set. Compare the two, then delete the old index yourself |
+| Information | `Keeping old index {OldIndex}, which refuses writes from now on, after reindexing to {NewIndex}` | The new index is in use and `DiscardIndexesOnReindex` is `false` |
+| Warning | `Keeping old index {OldIndex}, which refuses writes from now on, after reindexing to {NewIndex} because they may not hold the same documents.` | The new index is in use. The counts differ, a script skipped documents or `StartUtc` was set. Compare the two, then delete the old index yourself |
 | Warning | `Old index {OldIndex} still exists because an earlier reindex to a newer version of {IndexName} was interrupted or could not confirm that both hold the same documents.` | Repeated by every later `ReindexAsync` until you delete the old index |
 | Warning | `Canceling reindex task {ReindexTaskId} because it still writes to {NewIndex}` | An earlier reindex stopped before its Elasticsearch task did |
 | Warning | `Elasticsearch throttled the reindex {OldIndex} -> {NewIndex}, copying again in {Delay}` | The pass failed only because of load. If it happens often, lower `ReindexBatchSize` or `ReindexRequestsPerSecond` |

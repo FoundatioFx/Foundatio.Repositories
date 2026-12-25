@@ -269,17 +269,38 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
             if (progress is 91)
                 await AddAsync(OldIndex, new Doc("2", "changed", LongAgo));
             else if (progress is 96)
-                statusCodes.Add((await _client.IndexAsync(new Doc("1", "refused", LongAgo), d => d.Index(Alias), TestCancellationToken)).ApiCallDetails.HttpStatusCode);
+                statusCodes.Add(await TryAddAsync(Alias));
         });
 
-        // Assert - an old index that is kept can be written again
+        // Assert
         Assert.NotEmpty(statusCodes);
         Assert.All(statusCodes, statusCode => Assert.Equal(403, statusCode));
         Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
         Assert.Equal(2, await CountAsync(NewIndex));
         Assert.Equal(deleteOld, !await ExistsAsync(OldIndex));
-        if (!deleteOld)
-            await AddAsync(OldIndex, new Doc("3", "allowed", LongAgo));
+        await AddAsync(Alias, new Doc("3", "allowed", LongAgo));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheOldIndexIsKept_ItRefusesWritesUntilTheBlockIsRemoved()
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+
+        // Act
+        await _reindexer.ReindexAsync(CreateWorkItem() with { DeleteOld = false });
+
+        // Assert - a write that still goes to the old index would be missing from the new one
+        Assert.Equal(403, await TryAddAsync(OldIndex));
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Information && l.Message.Contains($"Keeping old index {OldIndex}, which refuses writes"));
+
+        // Act - go back to the old index as described in the guide
+        await AllowWritesAsync(OldIndex);
+        await MoveAliasAsync(OldIndex);
+
+        // Assert
+        await AddAsync(Alias, new Doc("2", "allowed", LongAgo));
+        Assert.Equal(2, await CountAsync(OldIndex));
     }
 
     [Fact]
@@ -327,7 +348,7 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ReindexAsync_WhenAnEarlierProcessStoppedAfterTheAliasMoved_KeepsTheOldIndexAndAllowsWrites()
+    public async Task ReindexAsync_WhenAnEarlierProcessStoppedAfterTheAliasMoved_KeepsTheOldIndexAndItsBlock()
     {
         // Arrange - it is unknown whether the documents of both indexes matched
         await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
@@ -340,8 +361,8 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal("changed since", (await _client.GetAsync<Doc>("1", d => d.Index(NewIndex), TestCancellationToken)).Source?.Name);
-        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"Keeping old index {OldIndex}"));
-        await AddAsync(OldIndex, new Doc("2", "allowed", LongAgo));
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"Not reindexing {OldIndex}"));
+        Assert.Equal(403, await TryAddAsync(OldIndex));
     }
 
     [Fact]
@@ -496,22 +517,50 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.Equal("changed since", document.Source?.Name);
     }
 
-    [Fact]
-    public async Task ReindexAsync_WithAStartTimeAndAMovedAlias_CopiesTheChangesSinceAndKeepsTheOldIndex()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WithAStartTimeAndAMovedAlias_CopiesTheChangesSinceAndKeepsTheOldIndex(bool refusesWrites)
     {
         // Arrange - both indexes end up with the same number of documents, but not with the same ones
         await MoveAliasAsync(NewIndex);
         await AddAsync(OldIndex, new Doc("1", "old", LongAgo));
         await AddAsync(OldIndex, new Doc("2", "missed", LongAgo.AddDays(2)));
         await AddAsync(NewIndex, new Doc("3", "added since", LongAgo.AddDays(3)));
+        if (refusesWrites)
+            await BlockWritesAsync(OldIndex);
 
         // Act
-        await _reindexer.ReindexAsync(CreateWorkItem() with { StartUtc = LongAgo.AddDays(1) });
+        var statusCodes = new List<int?>();
+        await _reindexer.ReindexAsync(CreateWorkItem() with { StartUtc = LongAgo.AddDays(1) }, async (progress, _) =>
+        {
+            if (refusesWrites && progress is 0 or 91)
+                statusCodes.Add(await TryAddAsync(OldIndex));
+        });
 
         // Assert
         Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
         Assert.Equal(2, await CountAsync(NewIndex));
-        Assert.True(await ExistsAsync(OldIndex));
+        Assert.All(statusCodes, statusCode => Assert.Equal(403, statusCode));
+        Assert.Equal(403, await TryAddAsync(OldIndex));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(96)]
+    public async Task ReindexAsync_WithAStartTimeAndAMovedAlias_KeepsTheWriteBlockWhenItFails(int failingProgress)
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "missed", LongAgo.AddDays(2)));
+        await MoveAliasAsync(NewIndex);
+        await BlockWritesAsync(OldIndex);
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _reindexer.ReindexAsync(CreateWorkItem() with { StartUtc = LongAgo.AddDays(1) }, (progress, _) =>
+            progress >= failingProgress ? throw new InvalidOperationException("Progress could not be reported") : Task.CompletedTask));
+
+        // Assert
+        Assert.Equal(403, await TryAddAsync(OldIndex));
     }
 
     [Fact]
@@ -885,7 +934,7 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     private async Task MoveAliasAsync(string index)
     {
         var response = await _client.Indices.UpdateAliasesAsync(d => d.Actions(
-            a => a.Remove(r => r.Alias(Alias).Index(OldIndex)),
+            a => a.Remove(r => r.Alias(Alias).Index($"{Alias}-*")),
             a => a.Add(r => r.Alias(Alias).Index(index))), TestCancellationToken);
         Assert.True(response.IsValidResponse);
     }
@@ -930,6 +979,13 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
                 d.Routing(routing);
         }, TestCancellationToken);
         Assert.True(response.IsValidResponse);
+    }
+
+    /// <summary>Returns the status code of a write, which is 403 if the index refuses it.</summary>
+    private async Task<int?> TryAddAsync(string index)
+    {
+        var response = await _client.IndexAsync(new Doc("late", "late", LongAgo), d => d.Index(index), TestCancellationToken);
+        return response.ApiCallDetails.HttpStatusCode;
     }
 
     private async Task<long> CountAsync(string index)
