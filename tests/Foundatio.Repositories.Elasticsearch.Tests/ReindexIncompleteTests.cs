@@ -408,6 +408,28 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData("noop")]
+    [InlineData("delete")]
+    public async Task ReindexAsync_WhenTheScriptDropsDocumentsAndTheCountsStillMatch_KeepsTheOldIndex(string operation)
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "keep", LongAgo));
+        await AddAsync(OldIndex, new Doc("2", "drop", LongAgo));
+
+        // Act - both indexes end up with one document, but not with the same one
+        await _reindexer.ReindexAsync(CreateWorkItem() with { Script = $"if (ctx._source.name == 'drop') ctx.op = '{operation}'" }, async (progress, _) =>
+        {
+            if (progress is 91)
+                await _client.DeleteAsync(OldIndex, "1", TestCancellationToken);
+        });
+
+        // Assert
+        Assert.Equal(1, await CountAsync(OldIndex));
+        Assert.Equal(1, await CountAsync(NewIndex));
+        Assert.Single(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains($"Keeping old index {OldIndex}"));
+    }
+
+    [Theory]
     [InlineData(NewIndex)]
     [InlineData("employees-raw-v3")]
     public async Task ReindexAsync_WhenTheAliasHasAlreadyMoved_DoesNotCopyAgain(string aliasedIndex)
