@@ -170,16 +170,12 @@ public class CleanupExpiredDataMigration : MigrationBase
 ### MigrationManager
 
 ```csharp
-var manager = new MigrationManager(
-    serviceProvider,
-    migrationStateRepository,
-    lockProvider,
-    loggerFactory);
-
-// Register migrations from assembly
-manager.AddMigrationsFromAssembly<AddDepartmentFieldMigration>();
+// Register every public migration in the assembly, see Dependency Injection Setup for the other services
+services.AddMigrationsFromAssembly(typeof(AddDepartmentFieldMigration).Assembly);
+services.AddSingleton<MigrationManager>();
 
 // Run all pending migrations
+var manager = serviceProvider.GetRequiredService<MigrationManager>();
 var result = await manager.RunMigrationsAsync();
 
 Console.WriteLine($"Success: {result == MigrationResult.Success}");
@@ -202,7 +198,8 @@ Only one runner can hold the migration lock. A second runner returns `UnableToAc
 ### Dependency Injection Setup
 
 ```csharp
-// Register migration services
+// MyElasticConfiguration adds the index with AddIndex(Migrations = new MigrationIndex(this))
+services.AddSingleton<MigrationIndex>(sp => sp.GetRequiredService<MyElasticConfiguration>().Migrations);
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
 
 // Use a cache client and message bus that all instances share, such as Redis, when you run more than one
@@ -212,21 +209,52 @@ services.AddSingleton<ILockProvider>(sp => new CacheLockProvider(
     sp.GetRequiredService<ICacheClient>(),
     sp.GetRequiredService<IMessageBus>()));
 
-// Register migrations
-services.AddTransient<AddDepartmentFieldMigration>();
-services.AddTransient<BackfillDataMigration>();
+// Register every public migration in the assembly
+services.AddMigrationsFromAssembly(typeof(AddDepartmentFieldMigration).Assembly);
 
-// Register migration manager
-services.AddSingleton<MigrationManager>(sp =>
+services.AddSingleton<MigrationManager>();
+```
+
+`AddMigrationsFromAssembly` skips migrations that aren't public. It throws if some types in the assembly can't be loaded, because a migration could be among them. In those cases, or when the app is trimmed or uses Native AOT, register each migration yourself:
+
+```csharp
+services.AddSingleton<IMigration, AddDepartmentFieldMigration>();
+services.AddSingleton<IMigration, BackfillDataMigration>();
+```
+
+If a migration depends on a scoped service, register it and the manager as scoped, and resolve the manager from a scope. Register the migration before calling `AddMigrationsFromAssembly`, which skips types that are already registered as `IMigration`:
+
+```csharp
+services.AddScoped<IMigration, BackfillDataMigration>();
+services.AddMigrationsFromAssembly(typeof(BackfillDataMigration).Assembly);
+services.AddScoped<MigrationManager>();
+```
+
+`MigrationManager` uses the first of these that has any migrations:
+
+1. Migrations added to the manager, for example with `manager.AddMigration<T>()` or in `ElasticMigrationJobBase.Configure`. These must be registered by their own type, not as `IMigration`. Registered migrations that weren't added don't run, and a warning names them.
+2. `IMigration` services. `GetMigrationStatus` and `RunMigrationsAsync` throw if a loaded assembly has a public migration that isn't registered as `IMigration`, because it would never run once a higher version completes. A migration that isn't public also throws if it is registered only by its own type; otherwise a warning names it. A versioned migration without a `Version` is disabled, so registering it only by its own type is fine. Two registered migrations with the same version also throw. `manager.Migrations` doesn't list registered services.
+3. Public migrations found by scanning the loaded assemblies. This is a fallback for existing apps and logs a warning, because a migration in an assembly that isn't loaded yet will not run. Each one must be registered by its own type. Only `RunMigrationsAsync` does this scan, so `GetMigrationStatus` reports no migrations before the first run. The scan throws if it finds migrations in an assembly that has types that can't be loaded. If none of the types that did load is a public migration, it logs a warning and skips the assembly.
+
+Versions never run out of order. If a version never completed although a lower and a higher one did, for example because it was registered too late, a warning names it. Give that migration a higher version to run it.
+
+### New Stores
+
+On a store with no migration history, `RunMigrationsAsync` records the highest version as completed without running any versioned migrations, then runs the repeatable ones. A warning lists the versions that weren't run. `GetMigrationStatus` returns that version as `CurrentVersion` but never records it. Until it is recorded, `NeedsMigration` is `true` even if `PendingMigrations` is empty, because it lists only the repeatable migrations. Check `NeedsMigration` instead of `PendingMigrations` to decide whether to run migrations.
+
+::: warning Call `RunMigrationsAsync` on the first deployment
+Versioned migrations you add later run only if an earlier version was recorded first. If the first call to `RunMigrationsAsync` comes after the store already has data, every versioned migration that exists at that point is treated as completed.
+:::
+
+To run every versioned migration on a store that already has data, record version 0 before the first run. If the warning was already logged, also delete the migration record of the version it recorded.
+
+```csharp
+await migrationStateRepository.AddAsync(new MigrationState
 {
-    var manager = new MigrationManager(
-        sp,
-        sp.GetRequiredService<IMigrationStateRepository>(),
-        sp.GetRequiredService<ILockProvider>(),
-        sp.GetRequiredService<ILoggerFactory>());
-    
-    manager.AddMigrationsFromAssembly<AddDepartmentFieldMigration>();
-    return manager;
+    Id = "0",
+    MigrationType = MigrationType.Versioned,
+    StartedUtc = DateTime.UtcNow,
+    CompletedUtc = DateTime.UtcNow
 });
 ```
 
