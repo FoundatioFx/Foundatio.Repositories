@@ -5,9 +5,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.IndexManagement;
+using Elastic.Clients.Elasticsearch.Mapping;
 using Elastic.Transport;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
@@ -1332,6 +1335,77 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     [InlineData(PatchType.Json)]
     [InlineData(PatchType.Partial)]
     [InlineData(PatchType.Script)]
+    public async Task PatchAllAsync_WhenReindexReplacesTheIndexMeanwhile_PatchesTheNewIndex(PatchType patchType)
+    {
+        // Arrange
+        await DeleteWildcardIndicesAsync("employees*");
+        var index = new VersionedEmployeeIndex(_configuration, 1);
+        await index.ConfigureAsync();
+        await new VersionedEmployeeIndex(_configuration, 2).ConfigureAsync();
+        var repository = new EmployeeRepository(index);
+        var employee = await repository.AddAsync(NewEmployees(1).Single(), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await ReplaceIndexWhileAsync("employees-v1", "employees-v2", ["employees"], () => repository.PatchAllAsync(q => q, Set(patchType, "name", "patched")));
+
+        // Assert
+        Assert.Equal(1, modified);
+        Assert.Equal("patched", (await repository.GetByIdAsync(employee.Id, o => o.Cache(false)))?.Name);
+        Assert.False((await _client.Indices.ExistsAsync("employees-v1", TestCancellationToken)).Exists);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, true)]
+    [InlineData(PatchType.Json, true)]
+    [InlineData(PatchType.Partial, true)]
+    [InlineData(PatchType.Script, true)]
+    [InlineData(PatchType.Action, false)]
+    [InlineData(PatchType.Partial, false)]
+    public async Task PatchAsync_WhenReindexReplacesDailyIndexMeanwhile_PatchesTheNewIndex(PatchType patchType, bool byQuery)
+    {
+        // Arrange
+        var date = DateTimeOffset.UtcNow;
+        string oldIndex = _configuration.DailyLogEvents.GetVersionedIndex(date.UtcDateTime, 1), newIndex = _configuration.DailyLogEvents.GetVersionedIndex(date.UtcDateTime, 2);
+        string idFromAnotherDay = ObjectId.GenerateNewId(date.UtcDateTime.AddDays(-1)).ToString();
+        var logEvent = await _logRepository.AddAsync(LogEventGenerator.Generate(idFromAnotherDay, date: date), o => o.ImmediateConsistency());
+        Assert.True((await _client.Indices.CreateAsync(newIndex, TestCancellationToken)).IsValidResponse);
+
+        // Act
+        long modified = await ReplaceIndexWhileAsync(oldIndex, newIndex, [_configuration.DailyLogEvents.Name, _configuration.DailyLogEvents.GetIndex(date)],
+            () => byQuery ? _logRepository.PatchAllAsync(q => q, Set(patchType, "message", "patched")) : _logRepository.PatchAsync(new Ids(logEvent.Id), Set(patchType, "message", "patched")));
+
+        // Assert
+        Assert.Equal(1, modified);
+        Assert.Equal("patched", (await _client.GetAsync<LogEvent>(logEvent.Id, g => g.Index(newIndex), TestCancellationToken)).Source?.Message);
+        Assert.False((await _client.Indices.ExistsAsync(oldIndex, TestCancellationToken)).Exists);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Partial)]
+    public async Task PatchAllAsync_WhenIndexNameHasNoDate_PatchesThatIndex(PatchType patchType)
+    {
+        // Arrange
+        string index = $"{_configuration.DailyLogEvents.Name}-v1-restored";
+        Assert.True((await _client.Indices.CreateAsync(index, i => i
+            .Aliases(a => a.Add(_configuration.DailyLogEvents.Name, _ => { }))
+            .Mappings(m => m.Properties(new Properties { ["id"] = new KeywordProperty() })), TestCancellationToken)).IsValidResponse);
+        var logEvent = LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString());
+        Assert.True((await _client.IndexAsync(logEvent, i => i.Index(index).Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
+
+        // Act
+        long modified = await _logRepository.PatchAllAsync(q => q, Set(patchType, "message", "patched"));
+
+        // Assert
+        Assert.Equal(1, modified);
+        Assert.Equal("patched", (await _client.GetAsync<LogEvent>(logEvent.Id, g => g.Index(index), TestCancellationToken)).Source?.Message);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    [InlineData(PatchType.Partial)]
+    [InlineData(PatchType.Script)]
     public async Task PatchAllAsync_WithOverrides_InvalidatesByQueryAndPublishesChangeType(PatchType patchType)
     {
         // Arrange
@@ -1843,6 +1917,20 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _notified.Clear();
 
         return children;
+    }
+
+    /// <summary>Blocks writes to the old index so that the patch finds its documents there, and then switches like a reindex.</summary>
+    private async Task<long> ReplaceIndexWhileAsync(string oldIndex, string newIndex, string[] aliases, Func<Task<long>> patchAsync)
+    {
+        Assert.True((await _client.Indices.AddBlockAsync(oldIndex, IndicesBlockOptions.Write, TestCancellationToken)).IsValidResponse);
+        var patch = patchAsync();
+        await Task.Delay(500, TestCancellationToken);
+        Assert.False(patch.IsCompleted);
+
+        Assert.True((await _client.ReindexAsync(r => r.Source(s => s.Indices(oldIndex)).Dest(d => d.Index(newIndex)).Refresh(true), TestCancellationToken)).IsValidResponse);
+        var actions = aliases.Select(a => new IndexUpdateAliasesAction { Add = new AddAction { Index = newIndex, Alias = a } }).Append(new IndexUpdateAliasesAction { RemoveIndex = new RemoveIndexAction { Index = oldIndex } });
+        Assert.True((await _client.Indices.UpdateAliasesAsync(a => a.Actions(actions.ToList()), TestCancellationToken)).IsValidResponse);
+        return await patch;
     }
 
     private static IPatchOperation Set(PatchType patchType, string field, string value)
