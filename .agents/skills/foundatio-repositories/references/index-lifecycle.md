@@ -488,7 +488,8 @@ public class EmployeeIndex : VersionedIndex<Employee>
 | Error | `Error updating index ({name}) mappings. Changing existing fields requires a new index version.` | Tried to change existing field type on VersionedIndex |
 | Warning | `Adding new analyzer/tokenizer/filter to existing index (requires close/reopen)` | New analysis component needs index close/reopen |
 | Error | `Error getting task status while reindexing: {OldIndex} -> {NewIndex}` | Task status poll failed (e.g. `es_rejected_execution_exception` from indexing pressure); retried with exponential backoff (1s, doubling, capped at 30s) |
-| Warning | `Keeping old index {OldIndex} after reindexing to {NewIndex} because it may hold changes that were not copied.` | The new index is in use. Compare the two, then delete the old index yourself |
+| Warning | `Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents.` | The new index is in use. The counts differ, a script skipped documents or `StartUtc` was set. Compare the two, then delete the old index yourself |
+| Warning | `Old index {OldIndex} still exists because an earlier reindex to a newer version of {IndexName} was interrupted or could not confirm that both hold the same documents.` | Repeated by every later `ReindexAsync` until you delete the old index |
 | Warning | `Canceling reindex task {ReindexTaskId} because it still writes to {NewIndex}` | An earlier reindex stopped before its Elasticsearch task did |
 
 DailyIndex never emits mapping errors from the built-in configuration path (since `ConfigureAsync` is a no-op).
