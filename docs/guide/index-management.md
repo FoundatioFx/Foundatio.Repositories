@@ -1171,6 +1171,28 @@ await configuration.ReindexAsync(async (progress, message) =>
 await index.ReindexAsync();
 ```
 
+### Check Indexes Before an Elasticsearch Major Upgrade
+
+Before a major upgrade, Elasticsearch requires indexes created by an earlier major version to be reindexed, deleted, or made read-only. `GetIndexCompatibilityAsync` lists the physical indexes behind a configured index and the major version that created each one:
+
+```csharp
+foreach (var index in configuration.Indexes.OfType<IIndexCompatibility>())
+{
+    var physicalIndexes = await index.GetIndexCompatibilityAsync(cancellationToken);
+    if (physicalIndexes.Count is 0)
+        Console.WriteLine($"{index.Name}: no visible indexes");
+
+    foreach (var physical in physicalIndexes.Where(i => i.RequiresReindex))
+        Console.WriteLine($"{physical.Name}: created by Elasticsearch {physical.CreatedMajor}, reindex before upgrading from {physical.ServerMajor}");
+}
+```
+
+The check only reads, and runs only when you call it. It sends two requests per configured index, however many partitions exist. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant.
+
+The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on the index names. A denied request throws `RepositoryException` for that index; catch it inside the loop to continue with the others. For versioned and time-series indexes, Elasticsearch leaves out indexes that the credentials cannot see without reporting an error, so treat an empty result for an existing index as missing access.
+
+A schema version (`employees-v2`) is unrelated to the Elasticsearch version that created the index. Use the Upgrade Assistant to check indexes that Foundatio does not manage.
+
 ## Index Properties
 
 ### IIndex Interface

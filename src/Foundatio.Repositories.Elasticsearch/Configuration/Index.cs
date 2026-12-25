@@ -27,7 +27,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Foundatio.Repositories.Elasticsearch.Configuration;
 
-public class Index : IIndex, IHaveLogger
+public class Index : IIndexCompatibility, IHaveLogger
 {
     private readonly Lazy<IElasticQueryBuilder> _queryBuilder;
     private readonly Lazy<ElasticQueryParser> _queryParser;
@@ -395,6 +395,15 @@ public class Index : IIndex, IHaveLogger
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, _logger);
         return reindexer.ReindexAsync(reindexWorkItem, progressCallbackAsync);
     }
+
+    public virtual Task<IReadOnlyCollection<IndexCompatibilityInfo>> GetIndexCompatibilityAsync(CancellationToken cancellationToken = default)
+    {
+        return IndexCompatibilityReader.ReadAsync(this, cancellationToken);
+    }
+
+    internal virtual string PhysicalIndexPattern => Name;
+
+    internal virtual bool IsPhysicalIndexName(string name) => String.Equals(name, Name, StringComparison.Ordinal);
 
     protected virtual string? GetTimeStampField()
     {
