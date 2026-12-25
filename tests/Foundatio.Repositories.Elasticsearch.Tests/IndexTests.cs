@@ -1899,12 +1899,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         configuration.AddIndex(new DailyIndex(configuration, $"audit-{name}"));
 
         string[] owned = [$"{name}-v1-2024.01.15", $"{name}-v2-2024.01.15", $"{name}-v2-2024.01.15-error", $"{name}-copy1"];
-        string[] registered = [$"audit-{name}-v1-2024.01.15", $"{name}-copy2", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
+        string[] registered = [$"audit-{name}-v1-2024.01.15", $"{name}-copy2", $"{name}-copy3", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
         string[] unregistered = [$"{name}-other", $"{name}-vault", $"{name}-video-v1-2024.01.15"];
         await using var _ = await CreateIndexesAsync([.. owned, .. registered, .. unregistered]);
         await AddAliasesAsync($"audit-{name}-v1-2024.01.15", $"{name}-v1-2024.01.13");
         await AddAliasesAsync($"{name}-copy1", $"{name}-v1-2024.01.14");
         await AddAliasesAsync($"{name}-copy2", $"{name}-v2", $"{name}-v2-v1-2024.01.14");
+        await AddAliasesAsync($"{name}-copy3", $"{name}-v2", $"{name}-v2-2024.01.13");
         await AddAliasesAsync($"{name}-other", $"{name}-viewers");
 
         // Act
@@ -2009,6 +2010,42 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var countResponse = await _client.CountAsync(c => c.Indices(name), TestCancellationToken);
         Assert.True(countResponse.IsValidResponse, countResponse.DebugInformation);
         Assert.Equal(0, countResponse.Count);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenPartitionsAreOnDifferentVersions_DoesNotCopyRetainedVersion()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var index = new DailyIndex(_configuration, name, 3);
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.14", $"{name}-v2-2024.01.14", $"{name}-v1-2024.01.15");
+        await AddAliasesAsync($"{name}-v2-2024.01.14", name, $"{name}-2024.01.14");
+        await AddAliasesAsync($"{name}-v1-2024.01.15", name, $"{name}-2024.01.15");
+        await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        Assert.Equal([$"{name}-v1-2024.01.14", $"{name}-v2-2024.01.14", $"{name}-v3-2024.01.15"], await GetIndexNamesAsync(name));
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        Assert.Equal([$"{name}-v1-2024.01.14", $"{name}-v3-2024.01.14", $"{name}-v3-2024.01.15"], await GetIndexNamesAsync(name));
+    }
+
+    [Fact]
+    public async Task GetCurrentVersionAsync_WhenAliasCannotBeRead_Throws()
+    {
+        // Arrange
+        int requests = 0;
+        using var configuration = new IndexCompatibilityTests.StubElasticConfiguration(_ => requests++ is 0 ? (503, "{}") : (200, "{}"));
+        using var index = new VersionedIndex(configuration, "employees", 2);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<RepositoryException>(() => index.GetCurrentVersionAsync());
     }
 
     [Fact]

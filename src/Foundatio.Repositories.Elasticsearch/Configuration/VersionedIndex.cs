@@ -343,14 +343,14 @@ public class VersionedIndex : Index, IVersionedIndex
 #else
         var indices = response.Values;
 #endif
-        if (response.IsValidResponse && indices != null && indices.Count > 0)
+        if (response.IsValidResponse && indices != null)
         {
             _logger.LogRequest(response);
             return indices.Keys.Select(i => GetIndexVersion(i.ToString())).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
         }
 
         _logger.LogErrorRequest(response, "Error getting index version from alias");
-        return -1;
+        throw new RepositoryException(response.GetErrorMessage($"Error getting index version from alias {alias}"), response.OriginalException());
     }
 
     protected virtual int GetIndexVersion(string name)

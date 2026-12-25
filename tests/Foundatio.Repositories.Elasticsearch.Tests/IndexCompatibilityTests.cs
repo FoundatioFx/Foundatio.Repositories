@@ -224,7 +224,7 @@ public sealed class IndexCompatibilityTests : ElasticRepositoryTestBase
     /// <summary>
     /// Answers requests in memory, because a live cluster cannot create an index with an older version.
     /// </summary>
-    private sealed class StubElasticConfiguration(Func<string, (int StatusCode, string Body)> respond) : ElasticConfiguration, IRequestInvoker
+    internal sealed class StubElasticConfiguration(Func<string, (int StatusCode, string Body)> respond) : ElasticConfiguration, IRequestInvoker
     {
         private static readonly Dictionary<string, IEnumerable<string>> _headers = new() { ["x-elastic-product"] = ["Elasticsearch"] };
 

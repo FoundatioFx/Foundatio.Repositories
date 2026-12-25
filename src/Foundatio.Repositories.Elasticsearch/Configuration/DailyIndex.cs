@@ -267,7 +267,7 @@ public class DailyIndex : VersionedIndex
                 continue;
 
             // This older version is outdated, so reindexing it would add old documents to the alias.
-            if (index.CurrentVersion < 0 && await IsCurrentIndexRenamedAsync(index.DateUtc).AnyContext())
+            if (index.CurrentVersion < 0 && await IsAnotherVersionCurrentAsync(index.DateUtc).AnyContext())
                 continue;
 
             var reindexWorkItem = new ReindexWorkItem
@@ -311,10 +311,10 @@ public class DailyIndex : VersionedIndex
             await DeleteOldIndexesAsync(indexes).AnyContext();
     }
 
-    private async Task<bool> IsCurrentIndexRenamedAsync(DateTime utcDate)
+    private async Task<bool> IsAnotherVersionCurrentAsync(DateTime utcDate)
     {
         string alias = GetIndexByDate(utcDate);
-        return await AliasExistsAsync(alias).AnyContext() && await GetVersionFromAliasAsync(alias).AnyContext() < 0;
+        return await AliasExistsAsync(alias).AnyContext() && await GetVersionFromAliasAsync(alias).AnyContext() != Version;
     }
 
     protected virtual async Task UpdateAliasesAsync(IList<IndexInfo> indexes)
