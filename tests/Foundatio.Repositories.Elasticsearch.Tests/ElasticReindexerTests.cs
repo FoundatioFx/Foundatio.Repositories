@@ -574,16 +574,20 @@ public sealed class ElasticReindexerTests
         Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
     }
 
-    [Fact]
-    public async Task ReindexAsync_WhenTheBlockIsNotConfirmedAtFirst_RemovesItAndTriesAgain()
+    [Theory]
+    [InlineData(504, "{}")]
+    [InlineData(200, "{ not readable")]
+    public async Task ReindexAsync_WhenTheBlockIsNotConfirmedAtFirst_RemovesItAndTriesAgain(int statusCode, string body)
     {
-        // Arrange
+        // Arrange - the block may have been applied, and Elasticsearch doesn't confirm it again before it is removed
         var elasticsearch = new StubElasticsearch();
         var confirmed = elasticsearch["PUT /old/_block/write"];
-        elasticsearch["PUT /old/_block/write"] = (504, "{}");
+        elasticsearch["PUT /old/_block/write"] = (statusCode, body);
         elasticsearch.OnRequest = request =>
         {
-            if (request is "PUT /old/_settings")
+            if (request is "PUT /old/_block/write")
+                elasticsearch[request] = (200, """{ "acknowledged": true, "shards_acknowledged": false, "indices": [] }""");
+            else if (request is "PUT /old/_settings")
                 elasticsearch["PUT /old/_block/write"] = confirmed;
         };
 

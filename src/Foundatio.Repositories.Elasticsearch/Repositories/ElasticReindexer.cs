@@ -209,7 +209,18 @@ public class ElasticReindexer
     {
         await _resiliencePolicy.ExecuteAsync(async ct =>
         {
-            var response = await _client.Indices.AddBlockAsync(workItem.OldIndex, IndicesBlockOptions.Write, d => d.RequestConfiguration(c => c.ForceNode(SelectNode())), ct).AnyContext();
+            AddBlockResponse response;
+            try
+            {
+                response = await _client.Indices.AddBlockAsync(workItem.OldIndex, IndicesBlockOptions.Write, d => d.RequestConfiguration(c => c.ForceNode(SelectNode())), ct).AnyContext();
+            }
+            catch (Exception)
+            {
+                // The block may have been applied, for example if the client can't read the response.
+                await AllowWritesAsync(workItem).AnyContext();
+                throw;
+            }
+
             _logger.LogRequest(response);
             if (response is { IsValidResponse: true, ShardsAcknowledged: true })
                 return;
