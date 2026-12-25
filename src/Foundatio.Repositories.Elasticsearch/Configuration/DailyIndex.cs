@@ -184,8 +184,15 @@ public class DailyIndex : VersionedIndex
         return Configuration.TimeProvider.GetUtcNow().UtcDateTime.Date.SafeSubtract(alias.MaxAge) <= documentDateUtc.EndOfDay();
     }
 
+    /// <summary>
+    /// Returns the oldest version of the partitions that have not expired.
+    /// </summary>
+    /// <returns>-1 if the version of a partition is unknown, because it was renamed and lost the alias with its original name.</returns>
     public override async Task<int> GetCurrentVersionAsync()
     {
+        if (await HasUnknownPartitionAsync().AnyContext())
+            return -1;
+
         var indexes = await GetIndexesAsync().AnyContext();
         if (indexes.Count == 0)
             return Version;
@@ -211,6 +218,23 @@ public class DailyIndex : VersionedIndex
             .ToList();
 
         return allVersions.Count > 0 ? allVersions.First() : Version;
+    }
+
+    private async Task<bool> HasUnknownPartitionAsync()
+    {
+        var indexes = await Configuration.Client.GetIndexesByAliasAsync(Name, _logger).AnyContext();
+        var unknownPartitions = indexes.Where(i => !OwnsIndex(i.Key, i.Value) && i.Value.Any(IsUnexpiredPartitionAlias)).Select(i => i.Key).ToList();
+        if (unknownPartitions.Count is 0)
+            return false;
+
+        _logger.LogWarning("The alias {Name} points to partitions without a version in their name. They are not reindexed to version {Version}: {Indexes}", Name, Version, String.Join(", ", unknownPartitions));
+        return true;
+    }
+
+    private bool IsUnexpiredPartitionAlias(string name)
+    {
+        return DateTime.TryParseExact(name, $"\'{Name}-\'{DateFormat}", EnUs, DateTimeStyles.AdjustToUniversal, out var date)
+            && Configuration.TimeProvider.GetUtcNow().UtcDateTime <= GetIndexExpirationDate(date);
     }
 
     public virtual string[] GetIndexes(DateTime? utcStart, DateTime? utcEnd)
@@ -242,15 +266,15 @@ public class DailyIndex : VersionedIndex
 
     public override async Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null)
     {
-        int currentVersion = await GetCurrentVersionAsync().AnyContext();
-        if (currentVersion < 0 || currentVersion >= Version)
+        int currentVersion = await GetKnownVersionAsync().AnyContext();
+        if (currentVersion >= Version)
             return;
 
         string lockKey = ElasticReindexer.GetLockName(Name);
         await using var reindexLock = await Configuration.LockProvider.AcquireAsync(lockKey, TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30)).AnyContext();
 
-        currentVersion = await GetCurrentVersionAsync().AnyContext();
-        if (currentVersion < 0 || currentVersion >= Version)
+        currentVersion = await GetKnownVersionAsync().AnyContext();
+        if (currentVersion >= Version)
             return;
 
         var indexes = await GetIndexesAsync(currentVersion).AnyContext();
@@ -272,8 +296,8 @@ public class DailyIndex : VersionedIndex
 
             var reindexWorkItem = new ReindexWorkItem
             {
-                OldIndex = index.Index,
-                NewIndex = GetVersionedIndex(GetIndexDate(index.Index), Version),
+                OldIndex = index.OriginalName,
+                NewIndex = GetVersionedIndex(index.DateUtc, Version),
                 Alias = Name,
                 Script = GetReindexScripts(index.CurrentVersion),
                 TimestampField = GetTimeStampField(),
@@ -283,8 +307,9 @@ public class DailyIndex : VersionedIndex
 
             reindexWorkItem.DeleteOld = DiscardIndexesOnReindex && reindexWorkItem.OldIndex != reindexWorkItem.NewIndex;
 
-            // attempt to create the index. If it exists the index will not be created.
-            await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
+            // The name can be the alias of a renamed index, which can't be used to create an index.
+            if (!await IndexExistsAsync(reindexWorkItem.NewIndex).AnyContext())
+                await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
 
             await reindexLock.RenewAsync().AnyContext();
             await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
@@ -332,11 +357,11 @@ public class DailyIndex : VersionedIndex
             if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate)
             {
                 var oldestIndex = indexGroup.First();
-                if (oldestIndex.CurrentVersion < 0)
+                if (indexGroup.All(i => i.CurrentVersion < 0))
                 {
                     try
                     {
-                        await CreateAliasAsync(oldestIndex.Index, GetIndexByDate(indexGroup.Key)).AnyContext();
+                        await CreateAliasAsync(oldestIndex.OriginalName, GetIndexByDate(indexGroup.Key)).AnyContext();
                     }
                     catch (Exception ex)
                     {
@@ -399,7 +424,7 @@ public class DailyIndex : VersionedIndex
             sw.Restart();
             try
             {
-                await DeleteIndexAsync(index.Index).AnyContext();
+                await DeleteIndexAsync(index.OriginalName).AnyContext();
                 _logger.LogInformation("Deleted index {Index} of age {Age:g} in {Duration:g}", index.Index,
                     Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed);
             }
@@ -472,14 +497,8 @@ public class DailyIndex : VersionedIndex
             throw new RepositoryException(indicesResponse.GetErrorMessage($"Error getting latest index mapping {filter}"), indicesResponse.OriginalException());
         }
 
-        var latestIndex = indicesResponse.Indices.Keys
-            .Where(i => OwnsIndex(i) && GetIndexVersion(i) == Version)
-            .Select(i =>
-            {
-                string indexName = i.ToString();
-                return new IndexInfo { DateUtc = GetIndexDate(indexName), Index = indexName, Version = GetIndexVersion(indexName) };
-            })
-            .Where(i => i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".
+        var latestIndex = GetOwnedIndexes(indicesResponse)
+            .Where(i => i.Version == Version && i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".
             .OrderByDescending(i => i.DateUtc)
             .FirstOrDefault();
 

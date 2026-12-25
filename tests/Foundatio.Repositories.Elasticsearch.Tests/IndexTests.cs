@@ -1949,14 +1949,14 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task ConfigureIndexesAsync_WhenCurrentIndexWasRenamed_LogsWarningWithoutQueueingReindex()
+    public async Task ConfigureIndexesAsync_WhenCurrentIndexLostItsOriginalName_LogsWarningWithoutQueueingReindex()
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
         string renamed = $"reindexed-v9-{name}-v1";
         using var index = new VersionedIndex(_configuration, name, 2);
         await using var _ = await CreateIndexesAsync(renamed);
-        await AddAliasesAsync(renamed, name, $"{name}-v1");
+        await AddAliasesAsync(renamed, name);
         await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
 
         // Act
@@ -1965,7 +1965,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal(-1, await index.GetCurrentVersionAsync());
         Assert.Equal(0, (await _workItemQueue.GetQueueStatsAsync()).Enqueued);
-        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains(renamed));
+        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains($"The alias {name} points to an index without a version in its name"));
     }
 
     [Fact]
@@ -1983,11 +1983,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(false, 2)]
-    [InlineData(false, 3)]
-    [InlineData(true, 2)]
-    [InlineData(true, 3)]
-    public async Task ReindexAsync_WhenCurrentIndexWasRenamed_DoesNotCopyRetainedVersion(bool isDaily, int version)
+    [InlineData(false, 2, true)]
+    [InlineData(false, 3, true)]
+    [InlineData(false, 3, false)]
+    [InlineData(true, 2, true)]
+    [InlineData(true, 3, true)]
+    [InlineData(true, 3, false)]
+    public async Task ReindexAsync_WhenCurrentIndexWasRenamed_DoesNotCopyRetainedVersion(bool isDaily, int version, bool hasOriginalName)
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
@@ -1996,13 +1998,19 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         string renamed = $"reindexed-v9-{name}-v2{partition}";
         using var index = isDaily ? new DailyIndex(_configuration, name, version) : new VersionedIndex(_configuration, name, version);
         await using var _ = await CreateIndexesAsync(retained, renamed);
-        await AddAliasesAsync(renamed, name, $"{name}{partition}", $"{name}-v2{partition}");
+        await AddAliasesAsync(renamed, name, $"{name}{partition}");
+        if (hasOriginalName)
+            await AddAliasesAsync(renamed, $"{name}-v2{partition}");
+
         await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
         var indexResponse = await _client.IndexAsync(new { Name = "outdated" }, i => i.Index(retained).Refresh(Refresh.True), TestCancellationToken);
         Assert.True(indexResponse.IsValidResponse, indexResponse.DebugInformation);
 
         // Act
-        await index.ReindexAsync();
+        if (hasOriginalName)
+            await index.ReindexAsync();
+        else
+            await Assert.ThrowsAsync<RepositoryException>(() => index.ReindexAsync());
 
         // Assert
         var refreshResponse = await _client.Indices.RefreshAsync(name, TestCancellationToken);
@@ -2012,14 +2020,20 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.Equal(0, countResponse.Count);
     }
 
-    [Fact]
-    public async Task ReindexAsync_WhenPartitionsAreOnDifferentVersions_DoesNotCopyRetainedVersion()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReindexAsync_WhenPartitionsAreOnDifferentVersions_DoesNotCopyRetainedVersion(bool isRenamed)
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
         using var index = new DailyIndex(_configuration, name, 3);
-        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.14", $"{name}-v2-2024.01.14", $"{name}-v1-2024.01.15");
-        await AddAliasesAsync($"{name}-v2-2024.01.14", name, $"{name}-2024.01.14");
+        string current = isRenamed ? $"reindexed-v9-{name}-v2-2024.01.14" : $"{name}-v2-2024.01.14";
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.14", current, $"{name}-v1-2024.01.15");
+        await AddAliasesAsync(current, name, $"{name}-2024.01.14");
+        if (isRenamed)
+            await AddAliasesAsync(current, $"{name}-v2-2024.01.14");
+
         await AddAliasesAsync($"{name}-v1-2024.01.15", name, $"{name}-2024.01.15");
         await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
 
@@ -2027,7 +2041,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         await index.ReindexAsync();
 
         // Assert
-        Assert.Equal([$"{name}-v1-2024.01.14", $"{name}-v2-2024.01.14", $"{name}-v3-2024.01.15"], await GetIndexNamesAsync(name));
+        Assert.Equal([$"{name}-v1-2024.01.14", current, $"{name}-v3-2024.01.15"], (await GetIndexNamesAsync(name)).OrderBy(n => n.Replace("reindexed-v9-", ""), StringComparer.Ordinal));
 
         // Act
         await index.ReindexAsync();
@@ -2053,10 +2067,8 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
-        string renamed = $"reindexed-v9-{name}-v1-2024.01.14";
         using var index = new DailyIndex(_configuration, name);
-        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-video-v1-2024.01.15", renamed);
-        await AddAliasesAsync(renamed, $"{name}-v1-2024.01.14");
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-video-v1-2024.01.15");
 
         // Act
         await index.MaintainAsync();
@@ -2065,7 +2077,6 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
         Assert.Equal([name, $"{name}-2024.01.15"], response.Indices[$"{name}-v1-2024.01.15"].Aliases!.Keys.Order(StringComparer.Ordinal));
         Assert.Empty(response.Indices[$"{name}-video-v1-2024.01.15"].Aliases!);
-        Assert.Equal([$"{name}-v1-2024.01.14"], response.Indices[renamed].Aliases!.Keys);
     }
 
     [Fact]

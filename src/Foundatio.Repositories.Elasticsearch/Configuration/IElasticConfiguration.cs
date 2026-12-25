@@ -8,6 +8,7 @@ using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Elasticsearch.Queries.Builders;
+using Foundatio.Repositories.Exceptions;
 using Foundatio.Resilience;
 using Foundatio.Serializer;
 using Microsoft.Extensions.Logging;
@@ -65,6 +66,7 @@ public interface IElasticConfiguration : IDisposable
     Task MaintainIndexesAsync(IEnumerable<IIndex>? indexes = null);
 
     /// <summary>Deletes the specified indexes (or all registered indexes) from Elasticsearch.</summary>
+    /// <exception cref="RepositoryException">An index could not be deleted, for example because its name is an alias of an index that belongs to a registered index that was not specified.</exception>
     Task DeleteIndexesAsync(IEnumerable<IIndex>? indexes = null);
 
     /// <summary>Reindexes outdated versioned indexes to their latest version.</summary>

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.AsyncSearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
@@ -26,6 +27,46 @@ public static class ElasticIndexExtensions
     internal static GetIndexRequestDescriptor LimitToNamesAndAliases(this GetIndexRequestDescriptor descriptor)
     {
         return descriptor.Features(Feature.Aliases).IncludeDefaults(false);
+    }
+
+    /// <summary>
+    /// Returns the index behind a name, with its aliases, or the name itself if it is not an alias. An index that was replaced by a
+    /// renamed copy, for example by Elastic's Upgrade Assistant, keeps its original name as an alias. Elasticsearch accepts an alias
+    /// for documents, settings and mappings, but not for deleting an index or changing its aliases.
+    /// </summary>
+    /// <exception cref="RepositoryException">The name is an alias of several indexes, or the aliases could not be read.</exception>
+    internal static async Task<(string Index, IReadOnlyCollection<string> Aliases)> ResolveIndexAsync(this ElasticsearchClient client, string name, ILogger logger)
+    {
+        var indexes = await client.GetIndexesByAliasAsync(name, logger).AnyContext();
+        return indexes.Count switch
+        {
+            0 => (name, []),
+            1 => (indexes.First().Key, indexes.First().Value),
+            _ => throw new RepositoryException($"{name} is an alias of several indexes ({String.Join(", ", indexes.Keys)}). Leave the alias on one of them and try again.")
+        };
+    }
+
+    /// <summary>
+    /// Returns the indexes that an alias points to, each with all of its aliases. The result is empty if the alias does not exist.
+    /// </summary>
+    /// <exception cref="RepositoryException">The aliases could not be read.</exception>
+    internal static async Task<IReadOnlyDictionary<string, IReadOnlyCollection<string>>> GetIndexesByAliasAsync(this ElasticsearchClient client, string alias, ILogger logger)
+    {
+        var response = await client.Indices.GetAliasAsync(Indices.Index(alias)).AnyContext();
+        logger.LogRequest(response);
+
+        if (response.ApiCallDetails.HttpStatusCode is 404)
+            return ReadOnlyDictionary<string, IReadOnlyCollection<string>>.Empty;
+
+        if (!response.IsValidResponse)
+            throw new RepositoryException(response.GetErrorMessage($"Error getting the indexes behind {alias}"), response.OriginalException());
+
+#if ELASTICSEARCH9
+        var indexes = response.Aliases;
+#else
+        var indexes = response.Values;
+#endif
+        return indexes?.Where(i => i.Value.Aliases.ContainsKey(alias)).ToDictionary(i => i.Key, i => (IReadOnlyCollection<string>)i.Value.Aliases.Keys.ToList()) ?? [];
     }
 
     public static SubmitAsyncSearchRequest ToAsyncSearchSubmitRequest<T>(this SearchRequest searchRequest) where T : class, new()

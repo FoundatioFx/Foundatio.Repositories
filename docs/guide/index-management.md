@@ -1158,7 +1158,9 @@ Maintenance, reindexing, and mapping lookup leave the same indexes alone.
 
 An index that is not configured but reads as a version, such as `logs-v2-backup`, still counts as part of a `DailyIndex` or `MonthlyIndex` named `logs` and is deleted with it. Don't use the `{name}-v{number}` prefix for anything else. A `VersionedIndex` only owns `{name}-v{number}` and its `-error` index. If you derive from `VersionedIndex` and add a suffix to the index names, set `HasMultipleIndexes = true`, or `DeleteIndexAsync($"{Name}-v*")` keeps them.
 
-Maintenance and reindexing also skip an index that was renamed and keeps its original name as an alias, such as `reindexed-v9-logs-v1-2024.01.15` with the alias `logs-v1-2024.01.15`, which Elastic's Upgrade Assistant creates. Its documents are not copied to a new schema version and its retention does not run. A warning in the log names the skipped indexes. While the alias of a `VersionedIndex` points only to a renamed index, `GetCurrentVersionAsync` returns `-1`.
+If the index name of an `Index<T>` (`employees`) or `VersionedIndex<T>` (`employees-v1`) is an alias, `DeleteAsync` deletes the index behind it (see [Indexes Replaced by the Upgrade Assistant](#indexes-replaced-by-the-upgrade-assistant)). It throws `RepositoryException` and deletes nothing if the alias points to several indexes or to an index that belongs to another configured index, or if Elasticsearch can't list the indexes. An index that doesn't exist is not an error.
+
+A configured index can be a view over another one, for example `new Index<LogEvent>(configuration, "logs-today")` over the alias `logs-today` of a `DailyIndex`. `DeleteAsync` on the view throws. `configuration.DeleteIndexesAsync()` works, because it deletes the owner too; it throws if you pass a list with the view but without its owner.
 
 ### Reindex
 
@@ -1199,6 +1201,16 @@ Raising the schema version does not recreate an index in use whose name the libr
 The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on both the configured name and the index names, such as `employees` and `employees-v*`. A denied request throws `RepositoryException` for that index; catch it inside the loop to continue with the others. For versioned and time-series indexes, Elasticsearch leaves out indexes that the credentials cannot see without reporting an error, so an empty or incomplete result can mean missing access.
 
 A schema version (`employees-v2`) is unrelated to the Elasticsearch version that created the index. Use the Upgrade Assistant to check indexes that Foundatio does not manage.
+
+### Indexes Replaced by the Upgrade Assistant
+
+Elastic's Upgrade Assistant copies `employees-v1` to `reindexed-v9-employees-v1`, deletes the original, and adds `employees-v1` as an alias of the copy. Foundatio recognizes a renamed copy by that alias. It takes the schema version and the partition date from the alias, so schema upgrades, maintenance, retention, and deletion act on the renamed index:
+
+- **Keep the alias with the original name.** Without it the version and date are unknown: `index.ReindexAsync()` throws a `RepositoryException` and copies nothing, partitions no longer expire, and `DeleteAsync` finds no index. `GetCurrentVersionAsync` returns `-1` and logs a warning. `configuration.ReindexAsync()` logs the exception and continues with the other indexes. Add the alias again to fix it. This does not apply to expired partitions, or to an index that you added to the alias `employees` yourself, such as an archive, as long as another index behind the alias has a version.
+- **The alias must point to one index.** If it points to several, `index.ReindexAsync()` and deleting an `Index<T>` or `VersionedIndex<T>` throw a `RepositoryException` that lists them, and maintenance logs an error and keeps an expired partition. Deleting a `DailyIndex` or `MonthlyIndex` removes every copy.
+- **A schema upgrade returns to the normal name.** Reindexing `reindexed-v9-employees-v1` to version 2 creates `employees-v2` and moves every alias except `employees-v1`, which stays with the old index.
+
+`CleanupIndexesJob` compares the physical names, so register the new prefix too, for example `AddIndex("reindexed-v9-logstash", maxAge)`.
 
 ## Index Properties
 

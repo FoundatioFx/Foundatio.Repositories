@@ -370,13 +370,13 @@ await configuration.MaintainIndexesAsync();
 
 ### Index Ownership
 
-Wildcard deletion (`DailyIndex.DeleteAsync`), maintenance, reindexing, and mapping lookup only act on indexes that the configured index owns, and that no other configured index with a longer name owns. A delete logs a warning with the indexes it kept.
+Wildcard deletion (`DailyIndex.DeleteAsync`), maintenance, reindexing, and mapping lookup only act on indexes that the configured index owns, and that no other configured index with a longer name owns. A wildcard delete logs a warning with the indexes it kept. Deleting by a name that is an alias of another configured index's data, such as a view over `logs-today`, throws `RepositoryException`. `configuration.DeleteIndexesAsync()` retries failed deletes once after the others, so it works if the owner is included.
 
 - `DailyIndex` and `MonthlyIndex` own every name that starts with `{Name}-v{number}`, so an unconfigured `logs-v2-backup` counts as owned by `logs`.
 - `VersionedIndex` owns only `{Name}-v{number}` and its `-error` index. A derived class that adds a suffix must set `HasMultipleIndexes = true`.
-- Maintenance and reindexing skip renamed indexes that keep the original name as an alias, such as `reindexed-v9-logs-v1-2024.01.15` from the Upgrade Assistant, and log a warning. While the alias of a `VersionedIndex` points only to one, `GetCurrentVersionAsync` returns `-1`.
+- A renamed copy, such as `reindexed-v9-logs-v1-2024.01.15` from Elastic's Upgrade Assistant, is recognized by the alias with its original name. Without that alias, maintenance and retention skip it, `ReindexAsync` throws `RepositoryException`, and `GetCurrentVersionAsync` returns `-1` and logs a warning. Expired partitions, and an unversioned index that shares the application's alias with a versioned one, don't count.
 
-When changing this library itself, use the internal `Index.OwnsIndex` for any code that lists indexes by wildcard.
+When changing this library itself, use the internal `Index.OwnsIndex` for any code that lists indexes by wildcard. `IndexInfo.Index` is the physical name; the internal `IndexInfo.OriginalName` gives the version and date. Elasticsearch rejects an alias in `_aliases` actions and `DELETE`, and with `ignore_unavailable` a `DELETE` of an alias reports success without deleting anything. Call the internal `ResolveIndexAsync` before either; it throws if the alias points to several indexes. `ElasticReindexer` resolves `OldIndex` and `NewIndex` itself, so work items use the original names.
 
 ### ReindexAsync
 

@@ -253,7 +253,8 @@ public class Index : IIndexCompatibility, IHaveLogger
             throw new RepositoryException(currentSettings.GetErrorMessage($"Error getting index settings for {name}"), currentSettings.OriginalException());
         }
 
-        var indexState = currentSettings.Settings.TryGetValue(name, out var indexSettings) ? indexSettings : null;
+        // The response is keyed by the physical index, which has another name if the name is an alias.
+        var indexState = currentSettings.Settings.Values.FirstOrDefault();
 
         // GetSettingsAsync nests analysis settings under the "index" key (Settings.Index.Analysis); the root
         // Settings.Analysis is the write-time shape used in create requests and is not populated on reads. Read
@@ -338,11 +339,18 @@ public class Index : IIndexCompatibility, IHaveLogger
                 else if (getResponse.ElasticsearchServerError?.Status is not 404)
                 {
                     _logger.LogErrorRequest(getResponse, "Error resolving wildcard index pattern {Pattern}", name);
+                    throw new RepositoryException(getResponse.GetErrorMessage($"Error resolving wildcard index pattern {name}"), getResponse.OriginalException());
                 }
             }
             else
             {
-                indexNames.Add(name);
+                // The delete request below ignores aliases and still reports success.
+                var (index, aliases) = await Configuration.Client.ResolveIndexAsync(name, _logger).AnyContext();
+                var owner = index != name ? Configuration.Indexes.OfType<Index>().FirstOrDefault(other => other.Name != Name && other.OwnsIndex(index, aliases)) : null;
+                if (owner is not null)
+                    throw new RepositoryException($"{name} is an alias of {index}, which belongs to the configured index {owner.Name}. Delete {owner.Name} instead, or remove the alias and try again.");
+
+                indexNames.Add(index);
             }
         }
 
@@ -429,9 +437,11 @@ public class Index : IIndexCompatibility, IHaveLogger
         var configuredIndexes = Configuration.Indexes.OfType<Index>().ToList();
         bool isNameInUse = IsPhysicalIndexName(name) || configuredIndexes.Any(i => i.IsPhysicalIndexName(name));
         string[] names = isNameInUse ? [name] : [.. aliases ?? []];
+        string[] ownNames = names.Where(IsPhysicalIndexName).ToArray();
 
-        return names.Any(IsPhysicalIndexName) && !configuredIndexes.Any(other =>
-            other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) && names.Any(n => n == other.Name || other.IsPhysicalIndexName(n)));
+        // Another configured index can have the same name as an alias, such as "logs-today". That alone doesn't mean that it owns the index.
+        return ownNames.Length > 0 && !configuredIndexes.Any(other =>
+            other.Name.Length > Name.Length && ownNames.Any(n => n.StartsWith(other.Name, StringComparison.Ordinal)) && names.Any(n => n == other.Name || other.IsPhysicalIndexName(n)));
     }
 
     protected virtual string? GetTimeStampField()
