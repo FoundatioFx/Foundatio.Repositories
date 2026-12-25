@@ -3,9 +3,13 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.IndexManagement;
+using Elastic.Clients.Elasticsearch.Mapping;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Transport;
 using Foundatio.Caching;
+using Foundatio.Parsers;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
@@ -872,6 +876,32 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAllAsync_WithRuntimeFieldWhenFoundDocumentStopsMatching_KeepsIt()
+    {
+        // Arrange: the search still finds the old version
+        var log = await _logRepository.AddAsync(LogEventGenerator.Generate(companyId: "removed"), o => o.ImmediateConsistency());
+        await DisableRefreshAsync();
+        bool isFound = false;
+        _logRepository.AfterQuery.AddHandler(async (_, _) =>
+        {
+            if (isFound)
+                return;
+
+            isFound = true;
+            log.CompanyId = "kept";
+            await _logRepository.SaveAsync(log);
+        });
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q.Company("removed").RuntimeField("runtime", ElasticRuntimeFieldType.Keyword));
+
+        // Assert
+        Assert.True(isFound);
+        Assert.Equal(0, removed);
+        Assert.True(await _logRepository.ExistsAsync(log.Id));
+    }
+
+    [Fact]
     public async Task RemoveAllAsync_WhenPointInTimeIsGoneBeforeRetry_LogsUnresolvedConflicts()
     {
         // Arrange
@@ -928,6 +958,433 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Contains(ChangeType.Removed, changeTypes);
         Assert.Equal(1, await _logRepository.CountAsync());
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenRetryFindsTheIdUnderAnotherParent_KeepsThatDocument()
+    {
+        // Arrange: the document conflicts, and then another shard gets one with the same ID
+        var log = LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), date: DateTimeOffset.UtcNow);
+        string index = await CreateLogIndexAsync(shards: 2);
+        async Task IndexAsync(string routing, Refresh refresh)
+        {
+            Assert.True((await _client.IndexAsync(log, i => i.Index(index).Id(log.Id).Routing(routing).Refresh(refresh), TestCancellationToken)).IsValidResponse);
+        }
+
+        await IndexAsync("7", Refresh.True);
+        await DisableRefreshAsync();
+        await IndexAsync("7", Refresh.False);
+        bool isAdded = false;
+        _logRepository.BeforeQuery.AddHandler(async (_, _) =>
+        {
+            if (isAdded || _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query") is 0)
+                return;
+
+            isAdded = true;
+            await IndexAsync("4", Refresh.True);
+        });
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q, o => o.Retry(1));
+
+        // Assert
+        Assert.True(isAdded);
+        Assert.Equal(1, removed);
+        Assert.Equal("4", Assert.Single((await _logRepository.FindAsync(q => q, o => o.ImmediateConsistency())).Hits).Routing);
+    }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 4)]
+    public async Task RemoveAllAsync_WhenManyChildrenConflict_RemovesThemInSmallRequests(bool useRuntimeField, int expectedRequests)
+    {
+        // Arrange: each document has its own routing, and one query can't match thousands of them. With a runtime field, the first pass has to match them too
+        var logs = Enumerable.Range(0, 600).Select(_ => LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), date: DateTimeOffset.UtcNow)).ToList();
+        string index = await CreateLogIndexAsync();
+        async Task IndexAsync(Refresh refresh)
+        {
+            var response = await _client.BulkAsync(b => b.Index(index).Refresh(refresh).IndexMany(logs, (o, l) => o.Id(l.Id).Routing(l.Id)), TestCancellationToken);
+            Assert.False(response.Errors, response.DebugInformation);
+        }
+
+        await IndexAsync(Refresh.True);
+        await DisableRefreshAsync();
+        await IndexAsync(Refresh.False);
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => useRuntimeField ? q.RuntimeField("runtime", ElasticRuntimeFieldType.Keyword) : q, o => o.Retry(1).PageLimit(1000));
+
+        // Assert
+        Assert.Equal(600, removed);
+        Assert.Equal(expectedRequests, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithRoutedChildrenOnSeveralShards_RemovesAll()
+    {
+        // Arrange
+        var index = _faultConfiguration.ParentChild;
+        await _client.Indices.DeleteAsync(index.VersionedName, TestCancellationToken);
+        var response = await _client.Indices.CreateAsync(index.VersionedName, c =>
+        {
+            index.ConfigureIndex(c);
+            c.Settings(s => s.NumberOfShards(5).NumberOfReplicas(0)).AddAlias(index.Name, new Alias());
+        }, TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        using var parentRepository = new ParentRepository(_faultConfiguration);
+        using var repository = new ChildRepository(_faultConfiguration, hasParent: true);
+        var parent = await parentRepository.AddAsync(ParentGenerator.Generate(ObjectId.GenerateNewId().ToString()));
+        await repository.AddAsync(Enumerable.Range(0, 20).Select(_ => ChildGenerator.Generate(ObjectId.GenerateNewId().ToString(), parent.Id)).ToList(), o => o.ImmediateConsistency());
+
+        // Act
+        long removed = await repository.RemoveAllAsync(q => q, o => o.PageLimit(15));
+
+        // Assert
+        Assert.Equal(20, removed);
+        Assert.Equal(0, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task RemoveAllAsync_WithCacheAndIdsFromAnotherDay_RemovesAll(int count)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        var date = DateTimeOffset.UtcNow.AddDays(-4);
+        await repository.AddAsync(Enumerable.Range(0, count).Select(_ => LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), date: date)).ToList(), o => o.ImmediateConsistency());
+
+        // Act
+        long removed = await repository.RemoveAllAsync(q => q);
+
+        // Assert
+        Assert.Equal(count, removed);
+        Assert.Equal(0, await repository.CountAsync(o => o.ImmediateConsistency()));
+        Assert.False((await _client.Indices.ExistsAsync(_configuration.DailyLogEvents.GetIndex(DateTimeOffset.UtcNow), TestCancellationToken)).Exists);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAllAsync_WithCacheWhenQueryNamesAnIndex_RemovesTheDocumentThere(bool useBeforeQuery)
+    {
+        // Arrange: the alias of this day points to version 1, and version 2 has the same document
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        var log = await repository.AddAsync(LogEventGenerator.Generate(date: DateTimeOffset.UtcNow), o => o.ImmediateConsistency());
+        string index = await CreateLogIndexAsync(version: 2);
+        Assert.True((await _client.IndexAsync(log, i => i.Index(index).Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
+        if (useBeforeQuery)
+            repository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Index(index));
+
+        // Act
+        long removed = await repository.RemoveAllAsync(q => useBeforeQuery ? q : q.Index(index));
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.False((await _client.GetAsync<LogEvent>(log.Id, g => g.Index(index), TestCancellationToken)).Found);
+        Assert.True((await _client.GetAsync<LogEvent>(log.Id, g => g.Index(_configuration.DailyLogEvents.GetIndex(log)), TestCancellationToken)).Found);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task RemoveAllAsync_WithCacheWhenDatedAliasIsMissing_Throws(int count)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(Enumerable.Range(0, count).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList(), o => o.ImmediateConsistency());
+        string alias = _configuration.DailyLogEvents.GetIndex(DateTimeOffset.UtcNow);
+        Assert.True((await _client.Indices.DeleteAliasAsync("daily-logevents-v1-*", alias, TestCancellationToken)).IsValidResponse);
+        repository.DocumentsRemoved.AddSyncHandler((_, args) => _notified.AddRange(args.Documents.Select(d => d.Id)));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAllAsync(q => q));
+
+        // Assert
+        Assert.Contains($"[{alias}]", exception.Message);
+        Assert.Empty(_notified);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task RemoveAllAsync_WithCacheWhenDocumentIsRemovedMeanwhile_DoesNotCountIt(int count)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        var logs = Enumerable.Range(0, count).Select(_ => LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), date: DateTimeOffset.UtcNow)).ToList();
+        await repository.AddAsync(logs, o => o.ImmediateConsistency());
+        repository.DocumentsRemoving.AddHandler(async (_, _) => await _client.DeleteAsync(_configuration.DailyLogEvents.GetIndex(logs[0]), logs[0].Id, TestCancellationToken));
+
+        // Act & Assert
+        Assert.Equal(count - 1, await repository.RemoveAllAsync(q => q));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithCacheWhenPagesFail_RemovesTheOthersAndThrowsOnce()
+    {
+        // Arrange: each document has its own page
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        var logs = Enumerable.Range(0, 5).Select(i => DateTimeOffset.UtcNow.AddDays(i - 5)).Select(d => LogEventGenerator.Generate(ObjectId.GenerateNewId(d.UtcDateTime).ToString(), date: d)).ToList();
+        await repository.AddAsync(logs, o => o.ImmediateConsistency());
+        foreach (int i in (int[])[0, 2])
+            _invoker.Respond(HttpMethod.DELETE, logs[i].Id, 400, """{"error":{"type":"illegal_argument_exception","reason":"failed"},"status":400}""");
+        var removedIds = new List<string>();
+        repository.DocumentsRemoved.AddSyncHandler((_, args) => removedIds.AddRange(args.Documents.Select(d => d.Id)));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAllAsync(q => q, o => o.PageLimit(1).Retry(0)));
+
+        // Assert
+        Assert.StartsWith($"Error removing 2 of 5 documents (ids: {logs[0].Id}, {logs[2].Id})", exception.Message);
+        Assert.Equal([logs[1].Id, logs[3].Id, logs[4].Id], removedIds);
+        Assert.Equal(2, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithCacheWhenConnectionDrops_ReportsThatPageAndRemovesTheOthers()
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(Enumerable.Range(0, 3).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList(), o => o.ImmediateConsistency());
+        _invoker.DropResponse(HttpMethod.DELETE, "/_doc/");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAllAsync(q => q, o => o.PageLimit(1)));
+
+        // Assert
+        Assert.StartsWith("Error removing 1 of 3 documents", exception.Message);
+        Assert.Equal(3, _invoker.CountRequests(HttpMethod.DELETE, "/_doc/"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAllAsync_WhenHandlerPassesOptionsToAnotherRepository_RemovesBoth(bool removesBefore)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        if (removesBefore)
+            repository.DocumentsRemoving.AddHandler((_, args) => _repository.RemoveAsync(employee.Id, args.Options));
+        else
+            repository.DocumentsRemoved.AddHandler((_, args) => _repository.RemoveAsync(employee.Id, args.Options));
+
+        // Act
+        long removed = await repository.RemoveAllAsync(q => q);
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.False(await _repository.ExistsAsync(employee.Id));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenHandlerPassesDocumentsToAnotherIndex_RemovesThemFromBoth()
+    {
+        // Arrange
+        using var dailyRepository = new FileAccessHistoryRepository(_configuration.DailyFileAccessHistory);
+        using var monthlyRepository = new FileAccessHistoryRepository(_configuration.MonthlyFileAccessHistory);
+        var history = new FileAccessHistory { AccessedDateUtc = DateTime.UtcNow, Path = "path" };
+        await dailyRepository.AddAsync(history, o => o.ImmediateConsistency());
+        await monthlyRepository.AddAsync(history, o => o.ImmediateConsistency());
+        dailyRepository.DocumentsRemoving.AddHandler((_, args) => monthlyRepository.RemoveAsync(args.Documents, args.Options));
+
+        // Act
+        long removed = await dailyRepository.RemoveAllAsync(q => q);
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.False(await monthlyRepository.ExistsAsync(history.Id));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAllAsync_WhenHandlerRemovesOneDocumentAndThrows_Stops(bool isOnThePage)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        var logs = Enumerable.Range(0, 5).Select(i => LogEventGenerator.Generate(companyId: i < 4 ? "removed" : "kept", date: DateTimeOffset.UtcNow)).ToList();
+        await repository.AddAsync(logs, o => o.ImmediateConsistency());
+        bool isNested = false;
+        repository.DocumentsRemoving.AddHandler(async (_, args) =>
+        {
+            if (isNested)
+                return;
+
+            isNested = true;
+            await repository.RemoveAsync(isOnThePage ? args.Documents.First() : logs[4], args.Options);
+            throw new InvalidOperationException();
+        });
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => repository.RemoveAllAsync(q => q.Company("removed"), o => o.PageLimit(2)));
+
+        // Assert
+        Assert.Equal(4, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenHandlerCancels_StopsAfterThePage()
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(Enumerable.Range(0, 3).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList(), o => o.ImmediateConsistency());
+        repository.DocumentsRemoved.AddSyncHandler((_, _) => throw new OperationCanceledException());
+
+        // Act & Assert
+        await Assert.ThrowsAsync<OperationCanceledException>(() => repository.RemoveAllAsync(q => q, o => o.PageLimit(1)));
+        Assert.Equal(2, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAllAsync_WhenHandlerFails_StopsOnlyBeforeTheRemove(bool failsBefore)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(Enumerable.Range(0, 3).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList(), o => o.ImmediateConsistency());
+        int calls = 0;
+        var handledEvent = failsBefore ? repository.DocumentsRemoving : repository.DocumentsRemoved;
+        handledEvent.AddSyncHandler((_, _) => throw new InvalidOperationException($"call {++calls}"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => repository.RemoveAllAsync(q => q, o => o.PageLimit(1)));
+
+        // Assert
+        Assert.Equal("call 1", exception.Message);
+        Assert.Equal(failsBefore ? 1 : 3, calls);
+        Assert.Equal(failsBefore ? 3 : 0, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAllAsync_WhenSearchFailsInOneIndex_Throws(bool useSnapshotPaging)
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(LogEventGenerator.Generate(date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
+        await AddIndexThatCannotSortAsync();
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAllAsync(q => q.SortAscending(l => l.CompanyId), o => useSnapshotPaging ? o.SnapshotPaging() : o));
+        Assert.Equal(2, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAllAsync_WhenSearchFailsInOneIndex_Throws(bool useSnapshotPaging)
+    {
+        // Arrange
+        await _logRepository.AddAsync(LogEventGenerator.Generate(date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
+        await AddIndexThatCannotSortAsync();
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _logRepository.PatchAllAsync(q => q.SortAscending(l => l.CompanyId), new ActionPatch<LogEvent>(l => l.Value = 1), o => useSnapshotPaging ? o.SnapshotPaging() : o));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAllAsync_WhenShardsFailOnALaterPageOfASnapshot_Throws(bool isPartial)
+    {
+        // Arrange: each document has its own page, and the snapshot loses one or all of its shards after the first one
+        var logs = Enumerable.Range(0, 3).Select(i => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow.AddDays(i is 2 ? -1 : 0))).ToList();
+        await _logRepository.AddAsync(logs, o => o.ImmediateConsistency());
+        var patch = new ActionPatch<LogEvent>(_ =>
+        {
+            if (isPartial)
+                Assert.True(_client.Indices.Delete(_configuration.DailyLogEvents.GetVersionedIndex(logs[2].Date.UtcDateTime)).IsValidResponse);
+            else
+                Assert.True(_client.ClearScroll(new ClearScrollRequest { ScrollId = "_all" }).IsValidResponse);
+        });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _logRepository.PatchAllAsync(q => q.SortDescending(l => l.Date), patch, o => o.SnapshotPaging().PageLimit(1)));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task RemoveAllAsync_WithDeleteByQueryWhenSearchFailsInOneIndex_Throws(bool isRetry, bool useRuntimeField)
+    {
+        // Arrange: delete by query needs no sort field, but the searches for the conflicts, for the IDs to announce and with a runtime field do
+        var log = await _logRepository.AddAsync(LogEventGenerator.Generate(date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
+        var otherLog = await AddIndexThatCannotSortAsync(hasIdField: false);
+        if (isRetry)
+        {
+            await DisableRefreshAsync();
+            Assert.True((await _client.IndexAsync(otherLog, i => i.Index(_configuration.DailyLogEvents.GetVersionedIndex(DateTime.UtcNow)), TestCancellationToken)).IsValidResponse);
+        }
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(q => useRuntimeField ? q.RuntimeField("runtime", ElasticRuntimeFieldType.Keyword) : isRetry ? q : q.Id(log.Id, otherLog.Id)));
+        Assert.Equal(isRetry ? 1 : 0, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithOverriddenRemove_CallsItAndKeepsQuery()
+    {
+        // Arrange
+        using var repository = new RemovingLogEventRepository(_faultConfiguration);
+        var logs = Enumerable.Range(0, 4).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList();
+        await repository.AddAsync(logs, o => o.ImmediateConsistency());
+        repository.ProtectedId = logs[0].Id;
+        var query = new RepositoryQuery<LogEvent>().Include(l => l.CompanyId);
+
+        // Act
+        long removed = await repository.RemoveAllAsync(query, new CommandOptions<LogEvent>().PageLimit(2));
+
+        // Assert
+        Assert.Equal(3, removed);
+        Assert.Equal([1, 2], repository.RemovedCounts);
+        Assert.Single(query.GetIncludes());
+    }
+
+    private sealed class RemovingLogEventRepository(MyAppElasticConfiguration configuration) : DailyLogEventRepository(configuration)
+    {
+        public List<int> RemovedCounts { get; } = [];
+        public string? ProtectedId { get; set; }
+
+        public override Task RemoveAsync(IEnumerable<LogEvent> documents, ICommandOptions? options = null)
+        {
+            documents = documents.Where(d => d.Id != ProtectedId).ToList();
+            RemovedCounts.Add(documents.Count());
+            return base.RemoveAsync(documents, options);
+        }
+    }
+
+    /// <summary>Creates the index of today. Only version 1 gets the aliases, as before a reindex.</summary>
+    private async Task<string> CreateLogIndexAsync(int shards = 1, int version = 1)
+    {
+        var logIndex = _configuration.DailyLogEvents;
+        string name = logIndex.GetVersionedIndex(DateTime.UtcNow, version);
+        var response = await _client.Indices.CreateAsync(name, c =>
+        {
+            logIndex.ConfigureIndex(c);
+            c.Settings(s => s.NumberOfShards(shards).NumberOfReplicas(0));
+            if (version is 1)
+                c.AddAlias(logIndex.Name, new Alias()).AddAlias(logIndex.GetIndex(DateTime.UtcNow), new Alias());
+        }, TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        return name;
+    }
+
+    /// <summary>Adds a document in an index whose mapping has at most the ID, so sorting by another field fails there.</summary>
+    private async Task<LogEvent> AddIndexThatCannotSortAsync(bool hasIdField = true)
+    {
+        var log = LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), date: DateTimeOffset.UtcNow);
+        string index = _configuration.DailyLogEvents.GetVersionedIndex(DateTime.UtcNow);
+        var response = await _client.Indices.CreateAsync(index, c => c.Settings(s => s.NumberOfReplicas(0))
+            .Mappings(m => m.Dynamic(DynamicMapping.False).Properties(hasIdField ? new Properties { ["id"] = new KeywordProperty() } : [])).AddAlias(_configuration.DailyLogEvents.Name, new Alias()), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        Assert.True((await _client.IndexAsync(log, i => i.Index(index).Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
+        return log;
     }
 
     [Theory]

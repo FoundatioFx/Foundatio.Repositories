@@ -280,7 +280,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return targets.Count(t => !t.Result.IsNoop);
     }
 
-    /// <summary>A document to patch by ID, the index or alias to read it from and write it to, and what became of it.</summary>
+    /// <summary>A stored document to patch or remove, the index or alias to read it from and write it to, and what became of it.</summary>
     private sealed record PatchTarget(Id Id, string Index)
     {
         /// <summary>The patched document. Null when Elasticsearch applies the patch.</summary>
@@ -294,6 +294,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         /// <summary>The result of the last attempt.</summary>
         public WriteResult Result { get; set; }
+
+        /// <summary>The delete of this document was sent, so <see cref="Result"/> is known.</summary>
+        public bool IsRemoveSent { get; set; }
     }
 
     private static bool IsEmptyPatch(IPatchOperation operation)
@@ -405,8 +408,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     }
 
     /// <summary>
-    /// A reindex can replace the index that a search found a document in, so patch it through the alias that moves to the new one.
-    /// When the query names indexes, that alias can point to another one with the same document, so patch the one that was found.
+    /// A reindex can replace the index that a search found a document in, so write to the alias that moves to the new one.
+    /// When the query names indexes, that alias can point to another one with the same document, so write to the one that was found.
     /// </summary>
     private async Task<bool> ShouldPatchThroughAliasAsync(IRepositoryQuery query, ICommandOptions options)
     {
@@ -479,17 +482,17 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
         catch (Exception ex)
         {
-            LogFailuresBefore(ex, targets.Where(t => t.Result.Status is not (WriteStatus.Succeeded or WriteStatus.NotFound)).Select(t => (t.Id.Value, t.Result.Error)), targets.Count);
+            LogFailuresBefore(ex, "patching", targets.Where(t => t.Result.Status is not (WriteStatus.Succeeded or WriteStatus.NotFound)).Select(t => (t.Id.Value, t.Result.Error)), targets.Count);
             throw;
         }
     }
 
-    /// <summary>The caller only gets the exception that stopped the patch, for example one of an action, so log the documents that had already failed.</summary>
-    private void LogFailuresBefore(Exception exception, IEnumerable<(string Id, string? Error)> failures, long total)
+    /// <summary>The caller only gets the exception that stopped the call, for example one of an action, so log the documents that had already failed.</summary>
+    private void LogFailuresBefore(Exception exception, string action, IEnumerable<(string Id, string? Error)> failures, long total)
     {
         var failed = failures.ToList();
         if (failed.Count > 0)
-            _logger.LogError(exception, "Patching stopped after {Failed} of {Total} documents had failed: {Failures}", failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")));
+            _logger.LogError(exception, "Stopped {Action} after {Failed} of {Total} documents had failed: {Failures}", action, failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")));
     }
 
     /// <summary>Patches the documents in one request, and repeats it for the ones that are safe to send again.</summary>
@@ -905,9 +908,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (docs.Count == 0)
             return;
 
+        options = ConfigureOptions(options?.As<T>());
+        var found = GetFoundDocuments(options);
         if (ElasticIndex.HasMultipleIndexes)
         {
-            foreach (var documentGroup in docs.GroupBy(ElasticIndex.GetIndex))
+            // The index of a document that a search found exists.
+            foreach (var documentGroup in docs.Where(d => found?.Targets.ContainsKey(d) is not true).GroupBy(ElasticIndex.GetIndex))
                 await ElasticIndex.EnsureIndexAsync(documentGroup.First()).AnyContext();
         }
         else
@@ -915,7 +921,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
         }
 
-        options = ConfigureOptions(options?.As<T>());
         if (IsCacheEnabled && options.HasCacheKey())
             throw new ArgumentException("Cache key can't be set when calling RemoveAsync");
 
@@ -924,6 +929,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(),
             pending => SendWriteAsync(pending.Count, () => DeleteDocumentsAsync(pending, options)),
             hasVersionCheck: d => GetVersionToRemove(d, options) is not null).AnyContext();
+        found?.SetResults(docs, results);
 
         await InvalidateFailedWritesAsync(docs, results).AnyContext();
 
@@ -935,19 +941,55 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         ThrowForFailedWrites(docs, results, "removing", handlerError);
     }
 
+    private const string FoundDocumentsKey = "@FoundDocuments";
+
+    /// <summary>
+    /// The documents that a search found to remove, and where. The documents don't tell: they can have only some of their fields, and
+    /// their ID can have another date than their index. It is passed as an option, so that an overridden RemoveAsync passes it on.
+    /// Event handlers can pass the options to other repositories, and those have to ignore it.
+    /// </summary>
+    private sealed record FoundDocuments(IIndex Index, IReadOnlyDictionary<T, PatchTarget> Targets)
+    {
+        public void SetResults(IReadOnlyList<T> documents, WriteResult[] results)
+        {
+            for (int i = 0; i < results.Length; i++)
+            {
+                if (Targets.GetValueOrDefault(documents[i]) is { } target)
+                {
+                    target.Result = results[i];
+                    target.IsRemoveSent = true;
+                }
+            }
+        }
+    }
+
+    private FoundDocuments? GetFoundDocuments(ICommandOptions options)
+    {
+        return options.SafeGetOption<object>(FoundDocumentsKey) is FoundDocuments found && ReferenceEquals(found.Index, ElasticIndex) ? found : null;
+    }
+
     private async Task<WriteResult[]> DeleteDocumentsAsync(IReadOnlyList<T> documents, ICommandOptions options)
     {
+        var found = GetFoundDocuments(options);
+        (string Index, string? Routing) GetLocation(T document)
+        {
+            return found?.Targets.GetValueOrDefault(document) is { } target
+                ? (target.Index, target.Id.Routing)
+                : (ElasticIndex.GetIndex(document), GetParentIdFunc?.Invoke(document));
+        }
+
         WriteResult[] results;
         if (documents.Count is 1)
         {
             var document = documents[0];
-            var request = new DeleteRequest(ElasticIndex.GetIndex(document), document.Id)
+            var (index, routing) = GetLocation(document);
+            var request = new DeleteRequest(index, document.Id)
             {
                 Refresh = options.GetRefreshMode(DefaultConsistency)
             };
 
-            if (GetParentIdFunc is not null)
-                request.Routing = GetParentIdFunc(document);
+            if (routing is not null)
+                request.Routing = routing;
 
             if (GetVersionToRemove(document, options) is { } version)
             {
@@ -958,7 +1000,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             var response = await _client.DeleteAsync(request).AnyContext();
             _logger.LogRequest(response, options.GetQueryLogLevel());
 
-            results = [response.ApiCallDetails.HttpStatusCode is 404 ? new WriteResult(WriteStatus.Succeeded) : WriteResult.From(response)];
+            // A document that a search just found can still be there when its alias is missing.
+            var result = WriteResult.From(response);
+            bool isGone = response.ApiCallDetails.HttpStatusCode is 404 && !(found is not null && result.IsMissingIndex);
+            results = [isGone ? new WriteResult(WriteStatus.Succeeded) { IsNoop = true } : result];
         }
         else
         {
@@ -968,10 +1013,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 foreach (var doc in documents)
                     bulk.Delete<T>(d =>
                     {
-                        d.Id(doc.Id).Index(ElasticIndex.GetIndex(doc));
+                        var (index, routing) = GetLocation(doc);
+                        d.Id(doc.Id).Index(index);
 
-                        if (GetParentIdFunc is not null)
-                            d.Routing(GetParentIdFunc(doc));
+                        if (routing is not null)
+                            d.Routing(routing);
 
                         if (GetVersionToRemove(doc, options) is { } version)
                         {
@@ -989,7 +1035,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         for (int i = 0; i < results.Length; i++)
         {
             if (results[i].IsMissingDocument)
-                results[i] = new WriteResult(WriteStatus.Succeeded);
+                results[i] = new WriteResult(WriteStatus.Succeeded) { IsNoop = true };
         }
 
         return results;
@@ -1049,11 +1095,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 return await UpdateByQueryAsync(indices, esQuery, query, script, options).AnyContext();
         }
 
-        long total = 0, modified = 0;
+        long modified = 0;
         var sortedDocuments = new HashSet<(Id, string)>();
-        var failedDocuments = new List<(string Id, string Index, string? Version)>();
-        var failures = new List<WriteResult>();
-        ExceptionDispatchInfo? exception = null, handlerError = null;
+        var result = new PagedWriteResult();
 
         // BatchProcessAsync refreshes between the pages when the options ask for it.
         var patchOptions = options.Clone().Consistency(Consistency.Eventual);
@@ -1061,45 +1105,20 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             modified += patched.Count;
             var error = await RunHandlersAsync(() => OnDocumentsPatchedAsync(patched, patchOptions, isByQuery: true)).AnyContext();
-            handlerError ??= error;
+            result.HandlerError ??= error;
         }
 
-        bool useAlias = await ShouldPatchThroughAliasAsync(query, options).AnyContext();
-        try
+        await WritePagesAsync(result, query.Clone<RepositoryQuery<T>>().OnlyIds(), options.Clone().Cache(false).ReadCache(false), "patching", async (page, useAlias) =>
         {
-            await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
-            {
-                var targets = page.Hits.Select(h => CreateTarget(h, useAlias)).ToList();
+            var targets = page.Hits.Select(h => CreateTarget(h, useAlias)).ToList();
 
-                // The patch can change a field that the query sorts by, and then a later page finds the same document again.
-                if (page.Hits.First().GetSorts() is { Length: > 1 })
-                    targets.RemoveAll(t => !sortedDocuments.Add((t.Id, t.Index)));
+            // The patch can change a field that the query sorts by, and then a later page finds the same document again.
+            if (page.Hits.First().GetSorts() is { Length: > 1 })
+                targets.RemoveAll(t => !sortedDocuments.Add((t.Id, t.Index)));
 
-                if (targets.Count is 0)
-                    return true;
-
-                await PatchBatchesAsync(targets, operation, patchOptions, OnPagePatchedAsync).AnyContext();
-
-                total += targets.Count;
-                foreach (var target in targets.Where(t => t.Result is { IsMissingIndex: true } or { Status: not (WriteStatus.Succeeded or WriteStatus.NotFound) }))
-                {
-                    failedDocuments.Add(Describe(target));
-                    failures.Add(target.Result);
-                }
-
-                // The update callback of the caller cancelled the patch.
-                if (handlerError?.SourceException is OperationCanceledException)
-                    return false;
-
-                // Elasticsearch is still overloaded or the index is still blocked, and each of the other pages would wait just as long.
-                return !targets.Exists(t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
-            }, options.Clone().Cache(false).ReadCache(false)).AnyContext();
-        }
-        catch (Exception ex)
-        {
-            LogFailuresBefore(ex, failedDocuments.Zip(failures, (d, f) => (d.Id, f.Error)), total);
-            exception = ExceptionDispatchInfo.Capture(ex);
-        }
+            await PatchBatchesAsync(targets, operation, patchOptions, OnPagePatchedAsync).AnyContext();
+            return targets;
+        }).AnyContext();
 
         if (modified > 0)
         {
@@ -1110,13 +1129,63 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                 await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
             }).AnyContext();
-            handlerError ??= error;
+            result.HandlerError ??= error;
         }
 
-        exception?.Throw();
-        ThrowForFailedWrites(failedDocuments, failures.ToArray(), "patching", d => d, handlerError, total: total);
-
+        ThrowForFailedPages(result, "patching");
         return modified;
+    }
+
+    private sealed class PagedWriteResult
+    {
+        public long Total { get; set; }
+        public List<(string Id, string Index, string? Version)> FailedDocuments { get; } = [];
+        public List<WriteResult> Failures { get; } = [];
+
+        /// <summary>The error that stopped the paging, for example a search that failed.</summary>
+        public ExceptionDispatchInfo? Exception { get; set; }
+
+        /// <summary>The first error of the event handlers, the cache or a callback. It only stops the paging when it is a cancellation.</summary>
+        public ExceptionDispatchInfo? HandlerError { get; set; }
+    }
+
+    /// <summary>
+    /// Writes the documents that a query finds, one page at a time. A document that fails doesn't stop the others, and nothing is
+    /// thrown here, so that the caller can announce the documents that were written before <see cref="ThrowForFailedPages"/>.
+    /// </summary>
+    private async Task WritePagesAsync(PagedWriteResult result, IRepositoryQuery query, ICommandOptions options, string action, Func<FindResults<T>, bool, Task<IReadOnlyCollection<PatchTarget>>> writePageAsync)
+    {
+        try
+        {
+            bool useAlias = await ShouldPatchThroughAliasAsync(query, options).AnyContext();
+            await BatchProcessAsync(query, async page =>
+            {
+                var targets = await writePageAsync(page, useAlias).AnyContext();
+                result.Total += targets.Count;
+                foreach (var target in targets.Where(t => t.Result is { IsMissingIndex: true } or { Status: not (WriteStatus.Succeeded or WriteStatus.NotFound) }))
+                {
+                    result.FailedDocuments.Add(Describe(target));
+                    result.Failures.Add(target.Result);
+                }
+
+                if (result.HandlerError?.SourceException is OperationCanceledException)
+                    return false;
+
+                // Elasticsearch is still overloaded or the index is still blocked, and each of the other pages would wait just as long.
+                return !targets.Any(t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
+            }, options.RequireAllShards()).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            LogFailuresBefore(ex, action, result.FailedDocuments.Zip(result.Failures, (d, f) => (d.Id, f.Error)), result.Total);
+            result.Exception = ExceptionDispatchInfo.Capture(ex);
+        }
+    }
+
+    private void ThrowForFailedPages(PagedWriteResult result, string action)
+    {
+        result.Exception?.Throw();
+        ThrowForFailedWrites(result.FailedDocuments, result.Failures.ToArray(), action, d => d, result.HandlerError, total: result.Total);
     }
 
     private async Task<long> UpdateByQueryAsync(Indices indices, Query esQuery, IRepositoryQuery query, ScriptPatch script, ICommandOptions options)
@@ -1290,7 +1359,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             ids.UnionWith(page.Hits.Select(h => h.Id!));
             return Task.FromResult(true);
-        }, options.Clone().Cache(false).ReadCache(false).Consistency(Consistency.Eventual)).AnyContext();
+        }, options.Clone().Cache(false).ReadCache(false).Consistency(Consistency.Eventual).RequireAllShards()).AnyContext();
 
         return new RepositoryQuery<T>().Id(ids).MergeFrom(query, overrideExisting: false);
     }
@@ -1309,26 +1378,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         options = ConfigureOptions(options?.As<T>());
         bool hasRemoveListeners = DocumentsChanging.HasHandlers || DocumentsChanged.HasHandlers || DocumentsRemoving.HasHandlers || DocumentsRemoved.HasHandlers;
         if (hasRemoveListeners || (IsCacheEnabled && options.ShouldUseCache(true)))
-        {
-            var includes = query.GetIncludes();
-            foreach (var field in RequiredFields.Select(f => f.Value))
-                if (field is not null && !includes.Contains(field))
-                    query.Include(field);
-
-            if (!options.HasPageLimit())
-                options.PageLimit(1000);
-
-            // Delete whatever matched the query, even if it changed after it was read.
-            var removeOptions = options.Clone().SkipVersionCheck();
-            if (removeOptions.GetConsistency(DefaultConsistency) != Consistency.Eventual)
-                removeOptions.Consistency(Consistency.Eventual);
-
-            return await BatchProcessAsync(query, async results =>
-            {
-                await RemoveAsync(results.Documents, removeOptions).AnyContext();
-                return true;
-            }, options).AnyContext();
-        }
+            return await RemovePagesAsync(query, options).AnyContext();
 
         // Elasticsearch's delete-by-query snapshots document versions when it begins and skips any document
         // whose version changed before the delete executes (counted as a version conflict via Conflicts.Proceed).
@@ -1359,14 +1409,22 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             return response.VersionConflicts ?? 0;
         }
 
-        // Several indexes can have a document with the same ID.
-        static Query MatchDocuments(FindResults<T> results) => new BoolQuery
+        // Several indexes can have a document with the same ID, and so can several parents.
+        // Each group has up to three clauses, and Elasticsearch accepts at least 1,024 in one query.
+        static IEnumerable<Query> MatchDocuments(FindResults<T> results)
         {
-            Should = results.Hits.GroupBy(h => h.GetIndex()!).Select(g => (Query)new BoolQuery
+            var groups = results.Hits.GroupBy(h => (Index: h.GetIndex()!, h.Routing)).Select(g => (Query)new BoolQuery
             {
-                Filter = [new TermQuery("_index", g.Key), new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(g.Select(h => h.Id!)) }]
-            }).ToList()
-        };
+                Filter =
+                [
+                    new TermQuery("_index", g.Key.Index),
+                    new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(g.Select(h => h.Id!)) },
+                    .. g.Key.Routing is null ? Array.Empty<Query>() : [new TermQuery("_routing", g.Key.Routing)]
+                ]
+            });
+
+            return groups.Chunk(300).Select(g => (Query)new BoolQuery { Should = g });
+        }
 
         try
         {
@@ -1379,9 +1437,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             {
                 await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
                 {
-                    conflicts += await DeleteAsync(MatchDocuments(page)).AnyContext();
+                    foreach (var documents in MatchDocuments(page))
+                        conflicts += await DeleteAsync(documents).AnyContext();
+
                     return true;
-                }, options.Clone()).AnyContext();
+                }, options.Clone().RequireAllShards()).AnyContext();
             }
 
             for (int retry = 1; conflicts > 0 && retry <= options.GetRetryCount() && !DisposedCancellationToken.IsCancellationRequested; retry++)
@@ -1393,23 +1453,29 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 // A live search would never end while others add matching documents faster than this can page through them.
                 await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
                 {
-                    var selected = new FindResults<T>();
-                    try
+                    foreach (var documents in MatchDocuments(page))
                     {
-                        selected = await FindAsync(query.Clone<RepositoryQuery<T>>().OnlyIds().ElasticFilter(MatchDocuments(page)), options.Clone().Consistency(Consistency.Eventual)
-                            .SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(pointInTimeId).PageLimit(page.Hits.Count)).AnyContext();
-                    }
-                    catch (DocumentException ex) when (ex.InnerException is TransportException { ApiCallDetails.HttpStatusCode: 404 })
-                    {
-                        // The point in time has expired.
+                        var selected = new FindResults<T>();
+                        try
+                        {
+                            selected = await FindAsync(query.Clone<RepositoryQuery<T>>().OnlyIds().ElasticFilter(documents), options.Clone().Consistency(Consistency.Eventual)
+                                .SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(pointInTimeId).PageLimit(page.Hits.Count).RequireAllShards()).AnyContext();
+                        }
+                        catch (DocumentException ex) when (ex.InnerException is TransportException { ApiCallDetails.HttpStatusCode: 404 })
+                        {
+                            // The point in time has expired.
+                        }
+
+                        hasExpired = selected.GetPointInTimeId() is null;
+                        if (hasExpired)
+                            return false;
+
+                        foreach (var remaining in MatchDocuments(selected))
+                            remainingConflicts += await DeleteAsync(esQuery is null ? remaining : new BoolQuery { Filter = [esQuery, remaining] }).AnyContext();
                     }
 
-                    hasExpired = selected.GetPointInTimeId() is null;
-                    if (selected.Hits.Count > 0)
-                        remainingConflicts += await DeleteAsync(esQuery is null ? MatchDocuments(selected) : new BoolQuery { Filter = [esQuery, MatchDocuments(selected)] }).AnyContext();
-
-                    return !hasExpired;
-                }, options.Clone().ImmediateConsistency().SearchAfterPaging(SearchAfterPagingMode.PointInTime)).AnyContext();
+                    return true;
+                }, options.Clone().ImmediateConsistency().SearchAfterPaging(SearchAfterPagingMode.PointInTime).RequireAllShards()).AnyContext();
 
                 if (hasExpired)
                     break;
@@ -1450,6 +1516,51 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         exception?.Throw();
         handlerError?.Throw();
         return totalDeleted;
+    }
+
+    /// <summary>Removes the documents page by page, because delete by query doesn't return them for the listeners and the cache.</summary>
+    private async Task<long> RemovePagesAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        var pageQuery = query.Clone<RepositoryQuery<T>>();
+        var includes = pageQuery.GetIncludes();
+        foreach (var field in RequiredFields.Select(f => f.Value))
+            if (field is not null && !includes.Contains(field))
+                pageQuery.Include(field);
+
+        options = options.Clone();
+        if (!options.HasPageLimit())
+            options.PageLimit(1000);
+
+        // Delete whatever matched the query, even if it changed after it was read.
+        // BatchProcessAsync refreshes between the pages when the options ask for it.
+        var removeOptions = options.Clone().SkipVersionCheck().Consistency(Consistency.Eventual);
+
+        long removed = 0;
+        var result = new PagedWriteResult();
+        await WritePagesAsync(result, pageQuery, options, "removing", async (page, useAlias) =>
+        {
+            var found = new FoundDocuments(ElasticIndex, page.Hits.Where(h => h.Document is not null).ToDictionary<FindHit<T>, T, PatchTarget>(h => h.Document!, h => CreateTarget(h, useAlias), ReferenceEqualityComparer.Instance));
+            var pageOptions = removeOptions.Clone();
+            pageOptions.Values.Set(FoundDocumentsKey, found);
+            try
+            {
+                await RemoveAsync(page.Documents, pageOptions).AnyContext();
+            }
+            catch (Exception ex) when (found.Targets.Values.All(t => t.IsRemoveSent))
+            {
+                // One exception reports the failed documents of all pages, or else the first error of the handlers.
+                if (found.Targets.Values.All(t => t.Result.Status is WriteStatus.Succeeded))
+                    result.HandlerError ??= ExceptionDispatchInfo.Capture(ex);
+            }
+
+            // An overridden RemoveAsync can skip documents.
+            var targets = found.Targets.Values.Where(t => t.IsRemoveSent).ToList();
+            removed += targets.Count(t => t.Result is { Status: WriteStatus.Succeeded, IsNoop: false });
+            return targets;
+        }).AnyContext();
+
+        ThrowForFailedPages(result, "removing");
+        return removed;
     }
 
     public Task<long> BatchProcessAsync(RepositoryQueryDescriptor<T> query, Func<FindResults<T>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null)

@@ -218,6 +218,8 @@ A `delete_by_query` request has no runtime fields. If the query uses any, `Remov
 The returned count is the cumulative number of documents deleted across all attempts. If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown. Check the logs, or re-query, if you need to know that everything matching was deleted. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 
 With event listeners or a cache, `RemoveAllAsync` also searches and removes one page at a time. Whenever it does, a matching document that is added while it runs can be removed too.
+
+With event listeners or a cache, one that can't be removed doesn't stop the others, and one `DocumentException` reports the failures of all pages at the end. A missing daily alias is such a failure. The call only stops early when Elasticsearch still refuses writes after the retries, when a search fails (even if only one shard fails), when a `DocumentsRemoving` or `DocumentsChanging` handler throws, or when another handler throws `OperationCanceledException`. The returned count leaves out documents that something else removed in the meantime.
 :::
 
 ::: warning Changed behavior

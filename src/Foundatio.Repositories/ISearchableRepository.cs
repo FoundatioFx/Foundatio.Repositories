@@ -54,6 +54,8 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <para>Delete-by-query has no runtime fields. If the query uses any, the documents are searched for first and
     /// deleted one page at a time.</para>
     /// <para>If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown.</para>
+    /// <para>With event listeners or a cache, documents are searched for and removed one page at a time. One that can't be removed
+    /// doesn't stop the others, and one exception reports the failures of all pages.</para>
     /// <para>Finds documents like a search does, so it can miss changes that were saved just before.
     /// <c>o.ImmediateConsistency()</c> refreshes the index first.</para>
     /// </remarks>
