@@ -1168,7 +1168,7 @@ public class Index<T>
 ```
 
 ::: warning
-`AllowedQueryFields`, `AllowedAggregationFields` and `AllowedSortFields` have no effect yet. They don't stop anyone from querying a field. `BulkBatchSize` has no effect yet either.
+`BulkBatchSize` has no effect yet.
 :::
 
 ### VersionedIndex Properties

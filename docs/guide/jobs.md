@@ -60,12 +60,12 @@ public class BackupJob : SnapshotJob
     public override async Task OnFailure(string snapshotName, CreateSnapshotResponse response, TimeSpan duration)
     {
         await base.OnFailure(snapshotName, response, duration);
-        // Alert someone: the job itself still returns Success
+        // Alert someone
     }
 }
 ```
 
-`SnapshotJob` returns `JobResult.Success` even if the snapshot failed or didn't finish in time, so override `OnFailure` to find out. If the snapshot repository doesn't exist, the job returns a cancelled result.
+Override `OnFailure` to be told when a snapshot failed or didn't finish in time. If the snapshot repository doesn't exist, the job returns a cancelled result.
 
 `CleanupSnapshotJob` needs the same repository name and the age you want to keep:
 
@@ -491,8 +491,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 
     if (lockHandle is null)
     {
-        _logger.LogInformation("Could not acquire lock, another instance is running");
-        return JobResult.Success;
+        return JobResult.CancelledWithMessage("Could not acquire lock, another instance is running");
     }
 
     await DoMaintenanceAsync(cancellationToken);
