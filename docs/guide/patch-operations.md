@@ -354,10 +354,12 @@ await repository.PatchAllAsync(
 `PatchAllAsync` searches for the matching IDs one page at a time and patches each page like [several IDs](#patch-by-ids), so it uses the stored document, not the search result. Fields that the repository excludes by default are kept. Each document is patched once, also when the patch changes a field that the query sorts by.
 
 - A document that fails doesn't stop the others. All pages are patched first, and then one exception reports every failure.
-- A document that was removed after the search found it is skipped.
+- A document that was removed after the search found it is skipped. When its index or the daily alias is missing, that is a failure.
+- Each document is patched through the alias, so a reindex that ends in the meantime doesn't lose the patch. When the query names indexes, as in `q => q.Index("logs-v2-2025.12.01")`, the document is patched in the index where it was found.
 - The call stops when Elasticsearch still rejects documents (429, 503 or a write block) after all retries.
-- The call also stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match, and when an `ActionPatch` leaves a document invalid. Nothing on that page is written then, except by an earlier attempt.
-- An event handler that throws doesn't stop the other pages. Its exception is logged, and it only reaches the caller when every document was patched.
+- The call also stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match, and when an `ActionPatch` leaves a document invalid. Everything that was written before stays patched. That can include documents on the same page when that only happens on a retry after a conflict.
+- An `UpdateCallback` or an event handler that throws `OperationCanceledException` stops the call after the current page. Any other exception of the callback is only logged.
+- An event handler that throws anything else doesn't stop the other pages. Its exception is logged, and it only reaches the caller when every document was patched.
 - The query isn't checked again when a document changes between the search and the write.
 
 A `ScriptPatch` in a repository without a cache runs as one update-by-query request instead. That is faster for many documents. Elasticsearch skips documents that change while it runs, and stops after the first batch with a document it can't store. In both cases the call throws after announcing the documents it did patch. See [Query-based writes](/guide/versioning#query-based-writes-check-against-a-snapshot) for how to patch those too.
@@ -703,7 +705,7 @@ await repository.PatchAsync(new Ids(id1, id2, id3), new ScriptPatch("ctx._source
 | Query Type | Caching Enabled | Notification Behavior |
 |------------|----------------|----------------------|
 | Any query, except a `ScriptPatch` without a cache | Yes or no | One `EntityChanged` message **per modified ID** (sent per-batch as documents are processed) |
-| `ScriptPatch`, query with explicit IDs | No | One `EntityChanged` message **per ID** |
+| `ScriptPatch`, query with explicit IDs | No | One `EntityChanged` message **per ID that matches the query when the call starts** |
 | `ScriptPatch`, filter-only query (no IDs) | No | One `EntityChanged` message with `Id = null` (type-level notification) |
 
 ::: info Per-batch delivery
