@@ -1197,18 +1197,16 @@ To recreate a `VersionedIndex`, `DailyIndex`, or `MonthlyIndex`, raise its schem
    ```
 
 4. Run the check again, and do not treat `ReindexAsync` returning as proof that every index moved. If daily or monthly partitions have different schema versions, each run moves only the oldest version, so repeat until no active partition is reported.
-5. Deal with what the check still reports. An old index is kept when its copy had failures or fewer documents, and failed documents are in an index ending in `-error`. Compare them with the new index before deleting them. Partitions past `MaxIndexAge` are never copied; delete them.
+5. Deal with what the check still reports. An old index is kept when the run was interrupted, or when its copy had failures or fewer documents, and failed documents are in an index ending in `-error`. Compare them with the new index before deleting them. Partitions past `MaxIndexAge` are never copied; delete them.
 6. Clear the repository cache, then start the application. Cached documents still have their old version, and saving one throws `VersionConflictDocumentException`.
 
 Keep `DiscardIndexesOnReindex` at its default of `true` for daily and monthly indexes, and finish step 5 before starting the application. Maintenance, which also runs in `ConfigureIndexesAsync`, can move the aliases back to an old partition that still exists.
 
 New indexes are created from `ConfigureIndex`. Settings that were changed directly on the old index are not carried over, and aliases that you added yourself lose their filter and routing.
 
-Use Elastic's [Upgrade Assistant](https://www.elastic.co/docs/deploy-manage/upgrade/prepare-to-upgrade) for indexes whose schema version you cannot raise: every `Index<T>`, including `MigrationIndex`, and the index created by `AddCustomFieldIndex`. Afterwards the original name is an alias, so `DeleteAsync` no longer removes the index; delete it by its physical name.
+Use Elastic's [Upgrade Assistant](https://www.elastic.co/docs/deploy-manage/upgrade/prepare-to-upgrade) for indexes whose schema version you cannot raise: every `Index<T>`, including `MigrationIndex`, and the index created by `AddCustomFieldIndex`. Do this before step 6, because the Upgrade Assistant blocks writes to an index while it copies it. It renames `settings` to `reindexed-v9-settings` and keeps the original name as an alias. Foundatio finds the renamed index through that alias, so [don't remove it](#indexes-replaced-by-the-upgrade-assistant).
 
-::: warning
-Do not use the Upgrade Assistant for your own versioned, daily, or monthly indexes. It renames `employees-v2` to `reindexed-v9-employees-v2`, and later schema upgrades and retention skip indexes with that name.
-:::
+The Upgrade Assistant also works for your own versioned, daily, and monthly indexes: later schema upgrades, retention, and deletion include the renamed indexes. Raising the version is usually simpler, because the new indexes keep their normal names. The Upgrade Assistant is the better choice when aliases that you added yourself must keep their filter and routing.
 
 ## Index Properties
 
