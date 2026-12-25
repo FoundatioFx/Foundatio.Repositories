@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Linq.Expressions;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -31,6 +32,9 @@ namespace Foundatio.Repositories.Elasticsearch;
 
 public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T>, ISearchableRepository<T> where T : class, IIdentity, new()
 {
+    /// <summary>No retry starts later than this after the first request, because Elasticsearch can hold a request for a minute before it rejects it.</summary>
+    private static readonly TimeSpan _maxWriteRetryTime = TimeSpan.FromSeconds(30);
+
     protected readonly IMessagePublisher? _messagePublisher;
 
     protected ElasticRepositoryBase(IIndex index) : base(index)
@@ -101,18 +105,23 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             foreach (var doc in docs)
                 await ValidateAndThrowAsync(doc).AnyContext();
 
-        var result = await IndexDocumentsAsync(docs, true, options).AnyContext();
+        var results = await IndexDocumentsAsync(docs, true, options, options.GetRetryCount()).AnyContext();
 
-        var successDocs = result.IsSuccess ? docs : docs.Where(d => result.SuccessfulIds.Contains(d.Id)).ToList();
+        await InvalidateFailedWritesAsync(docs, results).AnyContext();
+
+        ExceptionDispatchInfo? handlerError = null;
+        var successDocs = GetSuccessfulDocuments(docs, results);
         if (successDocs.Count > 0)
         {
-            await OnDocumentsAddedAsync(successDocs, options).AnyContext();
-            if (IsCacheEnabled && options.ShouldUseCache())
-                await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            handlerError = await RunHandlersAsync(async () =>
+            {
+                await OnDocumentsAddedAsync(successDocs, options).AnyContext();
+                if (IsCacheEnabled && options.ShouldUseCache())
+                    await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            }).AnyContext();
         }
 
-        if (result.HasErrors)
-            ThrowForBulkErrors(result, isCreateOperation: true);
+        ThrowForFailedWrites(docs, results, "adding", handlerError, isCreateOperation: true);
     }
 
     protected virtual Task ValidateAndThrowAsync(T document) { return Task.CompletedTask; }
@@ -158,21 +167,30 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             foreach (var doc in docs)
                 await ValidateAndThrowAsync(doc).AnyContext();
 
-        var result = await IndexDocumentsAsync(docs, false, options).AnyContext();
+        var results = await IndexDocumentsAsync(docs, false, options, options.GetRetryCount()).AnyContext();
 
-        var successDocs = result.IsSuccess ? docs : docs.Where(d => result.SuccessfulIds.Contains(d.Id)).ToList();
+        await InvalidateFailedWritesAsync(docs, results, originalDocuments).AnyContext();
+
+        ExceptionDispatchInfo? handlerError = null;
+        var successDocs = GetSuccessfulDocuments(docs, results);
         if (successDocs.Count > 0)
         {
-            var successOriginals = result.IsSuccess
-                ? originalDocuments
-                : originalDocuments.Where(o => result.SuccessfulIds.Contains(o.Id)).ToList();
-            await OnDocumentsSavedAsync(successDocs, successOriginals, options).AnyContext();
-            if (IsCacheEnabled && options.ShouldUseCache())
-                await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            var successOriginals = originalDocuments;
+            if (successDocs.Count < docs.Count && originalDocuments.Count > 0)
+            {
+                var successIds = successDocs.Select(d => d.Id).ToHashSet();
+                successOriginals = originalDocuments.Where(o => successIds.Contains(o.Id)).ToList();
+            }
+
+            handlerError = await RunHandlersAsync(async () =>
+            {
+                await OnDocumentsSavedAsync(successDocs, successOriginals, options).AnyContext();
+                if (IsCacheEnabled && options.ShouldUseCache())
+                    await AddDocumentsToCacheAsync(successDocs, options, false).AnyContext();
+            }).AnyContext();
         }
 
-        if (result.HasErrors)
-            ThrowForBulkErrors(result, isCreateOperation: false);
+        ThrowForFailedWrites(docs, results, "saving", handlerError);
     }
 
     public Task<bool> PatchAsync(Id id, IPatchOperation operation, CommandOptionsDescriptor<T>? options)
@@ -182,9 +200,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public virtual async Task<bool> PatchAsync(Id id, IPatchOperation operation, ICommandOptions? options = null)
     {
-        if (String.IsNullOrEmpty(id.Value))
-            throw new ArgumentNullException(nameof(id));
-
+        ArgumentException.ThrowIfNullOrEmpty(id.Value, nameof(id));
         ArgumentNullException.ThrowIfNull(operation);
 
         if (operation is JsonPatch { Patch: null or { Operations: null or { Count: 0 } } })
@@ -289,14 +305,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (!String.IsNullOrEmpty(DefaultPipeline))
             {
                 // Pipeline path uses get-merge-reindex, so a write always occurs (like JsonPatch).
-                var policy = _resiliencePolicy;
-                if (options.HasRetryCount())
-                {
-                    if (policy is ResiliencePolicy resiliencePolicy)
-                        policy = resiliencePolicy.Clone(options.GetRetryCount());
-                    else
-                        _logger.LogWarning("Unable to override resilience policy max attempts");
-                }
+                var policy = GetPatchPolicy(options);
 
                 await policy.ExecuteAsync(async ct =>
                 {
@@ -394,14 +403,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             // JsonPatch uses get-modify-reindex, so a write always occurs regardless of whether
             // field values actually changed. Noop detection is not possible without content comparison.
-            var policy = _resiliencePolicy;
-            if (options.HasRetryCount())
-            {
-                if (policy is ResiliencePolicy resiliencePolicy)
-                    policy = resiliencePolicy.Clone(options.GetRetryCount());
-                else
-                    _logger.LogWarning("Unable to override resilience policy max attempts");
-            }
+            var policy = GetPatchPolicy(options);
 
             await policy.ExecuteAsync(async ct =>
             {
@@ -467,14 +469,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
         else if (operation is ActionPatch<T> actionPatch)
         {
-            var policy = _resiliencePolicy;
-            if (options.HasRetryCount())
-            {
-                if (policy is ResiliencePolicy resiliencePolicy)
-                    policy = resiliencePolicy.Clone(options.GetRetryCount());
-                else
-                    _logger.LogWarning("Unable to override resilience policy max attempts");
-            }
+            var policy = GetPatchPolicy(options);
 
             T? modifiedDocument = null;
             await policy.ExecuteAsync(async ct =>
@@ -518,7 +513,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     SetDocumentDates(source, ElasticIndex.Configuration.TimeProvider);
 
                 modifiedDocument = source;
-                await IndexDocumentsAsync([source], false, options).AnyContext();
+
+                // The policy retries the whole read and write, so don't also retry inside it.
+                var results = await IndexDocumentsAsync([source], false, options, retries: 0).AnyContext();
+                ThrowForFailedWrites([source], results, "patching");
             }).AnyContext();
 
             if (modified && modifiedDocument is not null)
@@ -552,6 +550,21 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         return modified;
     }
+
+    private IResiliencePolicy GetPatchPolicy(ICommandOptions options)
+    {
+        if (!options.HasRetryCount())
+            return _resiliencePolicy;
+
+        if (_resiliencePolicy is ResiliencePolicy resiliencePolicy)
+            return resiliencePolicy.Clone(GetMaxAttempts(options));
+
+        _logger.LogWarning("Unable to override resilience policy max attempts");
+        return _resiliencePolicy;
+    }
+
+    /// <summary>Counts the first attempt, which Retry(n) doesn't.</summary>
+    private static int GetMaxAttempts(ICommandOptions options) => Math.Min(options.GetRetryCount(), Int32.MaxValue - 1) + 1;
 
     public Task<long> PatchAsync(Ids ids, IPatchOperation operation, CommandOptionsDescriptor<T>? options)
     {
@@ -653,7 +666,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
 
         if (result.HasErrors)
-            ThrowForBulkErrors(result, operationLabel: "patching");
+            ThrowForBulkPatchErrors(result);
 
         return result.ModifiedCount;
     }
@@ -665,8 +678,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public Task RemoveAsync(Id id, ICommandOptions? options = null)
     {
-        if (String.IsNullOrEmpty(id))
-            throw new ArgumentNullException(nameof(id));
+        ArgumentException.ThrowIfNullOrEmpty(id.Value, nameof(id));
 
         return RemoveAsync((Ids)id, options);
     }
@@ -681,7 +693,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (ids == null)
             throw new ArgumentNullException(nameof(ids));
 
-        options = ConfigureOptions(options?.As<T>());
+        // The caller has no version to check, and the document read here can come from a stale cache entry.
+        options = ConfigureOptions(options?.As<T>()).Clone().SkipVersionCheck();
         if (IsCacheEnabled)
             options = options.ReadCache();
 
@@ -737,9 +750,24 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         await OnDocumentsRemovingAsync(docs, options).AnyContext();
 
-        if (docs.Count == 1)
+        var results = await WriteWithRetriesAsync(docs, "removing", options.GetRetryCount(), pending => DeleteDocumentsAsync(pending, options)).AnyContext();
+
+        await InvalidateFailedWritesAsync(docs, results).AnyContext();
+
+        ExceptionDispatchInfo? handlerError = null;
+        var removedDocs = GetSuccessfulDocuments(docs, results);
+        if (removedDocs.Count > 0)
+            handlerError = await RunHandlersAsync(() => OnDocumentsRemovedAsync(removedDocs, options)).AnyContext();
+
+        ThrowForFailedWrites(docs, results, "removing", handlerError);
+    }
+
+    private async Task<WriteResult[]> DeleteDocumentsAsync(IReadOnlyList<T> documents, ICommandOptions options)
+    {
+        WriteResult[] results;
+        if (documents.Count is 1)
         {
-            var document = docs.Single();
+            var document = documents[0];
             var request = new DeleteRequest(ElasticIndex.GetIndex(document), document.Id)
             {
                 Refresh = options.GetRefreshMode(DefaultConsistency)
@@ -748,70 +776,50 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (GetParentIdFunc is not null)
                 request.Routing = GetParentIdFunc(document);
 
+            if (GetVersionToRemove(document, options) is { } version)
+            {
+                request.IfPrimaryTerm = version.PrimaryTerm;
+                request.IfSeqNo = version.SequenceNumber;
+            }
+
             var response = await _client.DeleteAsync(request).AnyContext();
             _logger.LogRequest(response, options.GetQueryLogLevel());
 
-            if (!response.IsValidResponse && response.ApiCallDetails.HttpStatusCode != 404)
-            {
-                throw new DocumentException(response.GetErrorMessage($"Error removing document {ElasticIndex.GetIndex(document)}/{document.Id}"), response.OriginalException());
-            }
+            results = [response.ApiCallDetails.HttpStatusCode is 404 ? new WriteResult(WriteStatus.Succeeded) : WriteResult.From(response)];
         }
         else
         {
-            IReadOnlyCollection<T> docsToDelete = docs;
-            var allSuccessfulDocs = new List<T>(docs.Count);
-            var allFatalIds = new HashSet<string>();
-            var allConflictIds = new HashSet<string>();
-            BulkResult result = BulkResult.Empty;
-
-            for (int attempt = 0; attempt < 4; attempt++)
+            var response = await _client.BulkAsync(bulk =>
             {
-                var response = await _client.BulkAsync(bulk =>
-                {
-                    bulk.Refresh(options.GetRefreshMode(DefaultConsistency));
-                    foreach (var doc in docsToDelete)
-                        bulk.Delete<T>(d =>
+                bulk.Refresh(options.GetRefreshMode(DefaultConsistency));
+                foreach (var doc in documents)
+                    bulk.Delete<T>(d =>
+                    {
+                        d.Id(doc.Id).Index(ElasticIndex.GetIndex(doc));
+
+                        if (GetParentIdFunc is not null)
+                            d.Routing(GetParentIdFunc(doc));
+
+                        if (GetVersionToRemove(doc, options) is { } version)
                         {
-                            d.Id(doc.Id).Index(ElasticIndex.GetIndex(doc));
+                            d.IfPrimaryTerm(version.PrimaryTerm);
+                            d.IfSequenceNumber(version.SequenceNumber);
+                        }
+                    });
+            }).AnyContext();
+            _logger.LogRequest(response, options.GetQueryLogLevel());
 
-                            if (GetParentIdFunc is not null)
-                                d.Routing(GetParentIdFunc(doc));
-                        });
-                }).AnyContext();
-
-                _logger.LogRequest(response, options.GetQueryLogLevel());
-
-                result = BulkResult.From(response);
-
-                var successDocs = result.IsSuccess
-                    ? docsToDelete.ToList()
-                    : docsToDelete.Where(d => result.SuccessfulIds.Contains(d.Id)).ToList();
-                allSuccessfulDocs.AddRange(successDocs);
-                allFatalIds.UnionWith(result.FatalIds);
-                allConflictIds.UnionWith(result.ConflictIds);
-
-                if (!result.HasRetryableErrors || attempt >= 3)
-                    break;
-
-                docsToDelete = docsToDelete.Where(d => result.RetryableIds.Contains(d.Id)).ToList();
-                var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-                await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
-
-                if (DisposedCancellationToken.IsCancellationRequested)
-                    break;
-            }
-
-            if (allSuccessfulDocs.Count > 0)
-                await OnDocumentsRemovedAsync(allSuccessfulDocs, options).AnyContext();
-
-            var finalResult = result with { FatalIds = allFatalIds, ConflictIds = allConflictIds };
-            if (finalResult.HasErrors)
-                ThrowForBulkErrors(finalResult, operationLabel: "removing");
-
-            return;
+            results = WriteResult.From(response, documents.Count);
         }
 
-        await OnDocumentsRemovedAsync(docs, options).AnyContext();
+        // Removing a document that is already gone is not an error, with or without a version check.
+        for (int i = 0; i < results.Length; i++)
+        {
+            if (results[i].IsMissingDocument)
+                results[i] = new WriteResult(WriteStatus.Succeeded);
+        }
+
+        return results;
     }
 
     public Task<long> RemoveAllAsync(CommandOptionsDescriptor<T>? options)
@@ -1316,7 +1324,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (!options.HasPageLimit())
                 options.PageLimit(1000);
 
-            var removeOptions = options.Clone();
+            // Delete whatever matched the query, even if it changed after it was read.
+            var removeOptions = options.Clone().SkipVersionCheck();
             if (removeOptions.GetConsistency(DefaultConsistency) != Consistency.Eventual)
                 removeOptions.Consistency(Consistency.Eventual);
 
@@ -1333,7 +1342,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // query at the application level until no conflicts remain or the retry budget is exhausted.
         var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
-        int maxAttempts = options.GetRetryCount() + 1;
+        int maxAttempts = GetMaxAttempts(options);
         int attempt = 0;
         long totalDeleted = 0;
         long lastConflicts;
@@ -1734,11 +1743,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     private async Task OnDocumentsAddedAsync(IReadOnlyCollection<T> documents, ICommandOptions options)
     {
+        var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
+        await InvalidateCacheAsync(modifiedDocs, ChangeType.Added).AnyContext();
+
         if (DocumentsAdded is { HasHandlers: true })
             await DocumentsAdded.InvokeAsync(this, new DocumentsEventArgs<T>(documents, this, options)).AnyContext();
 
-        var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
-        await OnDocumentsChangedAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
+        await RaiseDocumentsChangedAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
     }
 
@@ -1796,10 +1807,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 await Cache.ListRemoveAsync("deleted", undeletedIds).AnyContext();
         }
 
+        await InvalidateCacheAsync(modifiedDocs, ChangeType.Saved).AnyContext();
+
         if (DocumentsSaved is { HasHandlers: true })
             await DocumentsSaved.InvokeAsync(this, new ModifiedDocumentsEventArgs<T>(modifiedDocs, this, options)).AnyContext();
 
-        await OnDocumentsChangedAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
+        await RaiseDocumentsChangedAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
     }
 
@@ -1817,10 +1830,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     private async Task OnDocumentsRemovedAsync(IReadOnlyCollection<T> documents, ICommandOptions options)
     {
+        var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
+        await InvalidateCacheAsync(modifiedDocs, ChangeType.Removed).AnyContext();
+
         if (DocumentsRemoved is { HasHandlers: true })
             await DocumentsRemoved.InvokeAsync(this, new DocumentsEventArgs<T>(documents, this, options)).AnyContext();
 
-        await OnDocumentsChangedAsync(ChangeType.Removed, documents, options).AnyContext();
+        await RaiseDocumentsChangedAsync(ChangeType.Removed, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Removed, documents, options).AnyContext();
     }
 
@@ -1852,11 +1868,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private async Task OnDocumentsChangedAsync(ChangeType changeType, IReadOnlyCollection<ModifiedDocument<T>> documents, ICommandOptions options)
     {
         await InvalidateCacheAsync(documents, changeType).AnyContext();
+        await RaiseDocumentsChangedAsync(changeType, documents, options).AnyContext();
+    }
 
-        if (DocumentsChanged == null || !DocumentsChanged.HasHandlers)
-            return;
-
-        await DocumentsChanged.InvokeAsync(this, new DocumentsChangeEventArgs<T>(changeType, documents, this, options)).AnyContext();
+    private async Task RaiseDocumentsChangedAsync(ChangeType changeType, IReadOnlyCollection<ModifiedDocument<T>> documents, ICommandOptions options)
+    {
+        if (DocumentsChanged is { HasHandlers: true })
+            await DocumentsChanged.InvokeAsync(this, new DocumentsChangeEventArgs<T>(changeType, documents, this, options)).AnyContext();
     }
 
     private async Task<IReadOnlyCollection<T>> GetOriginalDocumentsAsync(Ids ids, ICommandOptions options)
@@ -1873,7 +1891,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return originals.AsReadOnly();
     }
 
-    private async Task<BulkResult> IndexDocumentsAsync(IReadOnlyCollection<T> documents, bool isCreateOperation, ICommandOptions options)
+    private async Task<WriteResult[]> IndexDocumentsAsync(IReadOnlyList<T> documents, bool isCreateOperation, ICommandOptions options, int retries)
     {
         if (ElasticIndex.HasMultipleIndexes)
         {
@@ -1885,13 +1903,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
         }
 
-        if (documents.Count == 1)
-            return await IndexSingleDocumentAsync(documents.Single(), isCreateOperation, options).AnyContext();
-
-        return await IndexDocumentsBulkAsync(documents, isCreateOperation, options).AnyContext();
+        return await WriteWithRetriesAsync(documents, isCreateOperation ? "adding" : "saving", retries, pending => pending.Count is 1
+            ? IndexSingleDocumentAsync(pending[0], isCreateOperation, options)
+            : IndexDocumentsBulkAsync(pending, isCreateOperation, options)).AnyContext();
     }
 
-    private async Task<BulkResult> IndexSingleDocumentAsync(T document, bool isCreateOperation, ICommandOptions options)
+    private async Task<WriteResult[]> IndexSingleDocumentAsync(T document, bool isCreateOperation, ICommandOptions options)
     {
         var response = await _client.IndexAsync(document, i =>
         {
@@ -1905,135 +1922,211 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             i.Index(ElasticIndex.GetIndex(document));
 
-            if (HasVersion && !isCreateOperation && !options.ShouldSkipVersionCheck())
+            if (!isCreateOperation && GetVersionToCheck(document, options) is { } version)
             {
-                var elasticVersion = ((IVersioned)document).GetElasticVersion();
-                i.IfPrimaryTerm(elasticVersion.PrimaryTerm);
-                i.IfSeqNo(elasticVersion.SequenceNumber);
+                i.IfPrimaryTerm(version.PrimaryTerm);
+                i.IfSeqNo(version.SequenceNumber);
             }
         }).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
 
-        if (!response.IsValidResponse)
-        {
-            string message = $"Error {(isCreateOperation ? "adding" : "saving")} document";
-            if (response.ElasticsearchServerError?.Status is 409)
-                throw isCreateOperation
-                    ? new DuplicateDocumentException(response.GetErrorMessage(message), response.OriginalException())
-                    : new VersionConflictDocumentException(response.GetErrorMessage(message), response.OriginalException());
-
-            throw new DocumentException(response.GetErrorMessage(message), response.OriginalException());
-        }
-
-        if (HasVersion)
-        {
-            var versionDoc = (IVersioned)document;
-            var elasticVersion = response.GetElasticVersion();
-            versionDoc.Version = elasticVersion;
-        }
-
-        return BulkResult.Empty;
+        var result = WriteResult.From(response, response.GetElasticVersion());
+        SetVersionIfWritten(document, result);
+        return [result];
     }
 
-    private async Task<BulkResult> IndexDocumentsBulkAsync(IReadOnlyCollection<T> documents, bool isCreateOperation, ICommandOptions options)
+    private async Task<WriteResult[]> IndexDocumentsBulkAsync(IReadOnlyList<T> documents, bool isCreateOperation, ICommandOptions options)
     {
-        IReadOnlyCollection<T> docsToIndex = documents;
-        var allSuccessfulIds = new HashSet<string>();
-        var allConflictIds = new HashSet<string>();
-        var allFatalIds = new HashSet<string>();
-        BulkResult result = BulkResult.Empty;
-
-        for (int attempt = 0; attempt < 4; attempt++)
+        var bulkRequest = new BulkRequest();
+        bulkRequest.Operations = documents.Select(d =>
         {
-            var bulkRequest = new BulkRequest();
-            var list = docsToIndex.Select(d =>
+            var routing = GetParentIdFunc?.Invoke(d);
+            var index = ElasticIndex.GetIndex(d);
+
+            if (isCreateOperation)
             {
-                var routing = GetParentIdFunc?.Invoke(d);
-                var index = ElasticIndex.GetIndex(d);
-
-                if (isCreateOperation)
-                {
-                    var createOperation = new BulkCreateOperation<T>(d) { Pipeline = DefaultPipeline };
-                    if (routing != null)
-                        createOperation.Routing = routing;
-                    createOperation.Index = index;
-                    return (IBulkOperation)createOperation;
-                }
-                else
-                {
-                    var indexOperation = new BulkIndexOperation<T>(d) { Pipeline = DefaultPipeline };
-                    if (routing != null)
-                        indexOperation.Routing = routing;
-                    indexOperation.Index = index;
-                    if (HasVersion && !options.ShouldSkipVersionCheck())
-                    {
-                        var elasticVersion = ((IVersioned)d).GetElasticVersion();
-                        indexOperation.IfSequenceNumber = elasticVersion.SequenceNumber;
-                        indexOperation.IfPrimaryTerm = elasticVersion.PrimaryTerm;
-                    }
-                    return (IBulkOperation)indexOperation;
-                }
-            }).ToList();
-            bulkRequest.Operations = list;
-            bulkRequest.Refresh = options.GetRefreshMode(DefaultConsistency);
-
-            var response = await _client.BulkAsync(bulkRequest).AnyContext();
-            _logger.LogRequest(response, options.GetQueryLogLevel());
-
-            result = BulkResult.From(response);
-
-            if (result.HasTransportError)
-            {
-                return new BulkResult
-                {
-                    SuccessfulIds = allSuccessfulIds,
-                    ConflictIds = allConflictIds,
-                    FatalIds = allFatalIds,
-                    TransportError = result.TransportError,
-                    TransportException = result.TransportException
-                };
+                var createOperation = new BulkCreateOperation<T>(d) { Pipeline = DefaultPipeline };
+                if (routing != null)
+                    createOperation.Routing = routing;
+                createOperation.Index = index;
+                return (IBulkOperation)createOperation;
             }
 
-            if (HasVersion)
+            var indexOperation = new BulkIndexOperation<T>(d) { Pipeline = DefaultPipeline };
+            if (routing != null)
+                indexOperation.Routing = routing;
+            indexOperation.Index = index;
+            if (GetVersionToCheck(d, options) is { } version)
             {
-                var documentsById = new Dictionary<string, T>();
-                foreach (var d in docsToIndex.Where(d => !String.IsNullOrEmpty(d.Id)))
-                    documentsById.TryAdd(d.Id, d);
-                foreach (var hit in response.Items)
-                {
-                    if (!hit.IsValid)
-                        continue;
-
-                    if (!documentsById.TryGetValue(hit.Id!, out var document))
-                        continue;
-
-                    var versionDoc = (IVersioned)document;
-                    var elasticVersion = hit.GetElasticVersion();
-                    versionDoc.Version = elasticVersion;
-                }
+                indexOperation.IfSequenceNumber = version.SequenceNumber;
+                indexOperation.IfPrimaryTerm = version.PrimaryTerm;
             }
+            return indexOperation;
+        }).ToList();
+        bulkRequest.Refresh = options.GetRefreshMode(DefaultConsistency);
 
-            allSuccessfulIds.UnionWith(result.SuccessfulIds);
-            allConflictIds.UnionWith(result.ConflictIds);
-            allFatalIds.UnionWith(result.FatalIds);
+        var response = await _client.BulkAsync(bulkRequest).AnyContext();
+        _logger.LogRequest(response, options.GetQueryLogLevel());
 
-            if (!result.HasRetryableErrors || attempt >= 3)
+        var results = WriteResult.From(response, documents.Count);
+        for (int i = 0; i < results.Length; i++)
+            SetVersionIfWritten(documents[i], results[i]);
+
+        return results;
+    }
+
+    private static ElasticDocumentVersion? GetVersionToCheck(T document, ICommandOptions options)
+    {
+        if (!HasVersion || options.ShouldSkipVersionCheck())
+            return null;
+
+        var version = ((IVersioned)document).GetElasticVersion();
+
+        // An index with sequence numbers disabled returns -2, and Elasticsearch accepts that value back as an unchecked write.
+        if (version.SequenceNumber < 0)
+            throw new DocumentVersioningNotSupportedException($"Can't check the version of document {document.Id} because its index has sequence numbers disabled. Use SkipVersionCheck() to write it without a check.");
+
+        return version;
+    }
+
+    private static ElasticDocumentVersion? GetVersionToRemove(T document, ICommandOptions options)
+    {
+        var version = GetVersionToCheck(document, options);
+
+        // A document that was never read or saved has no version to check.
+        return version is { IsEmpty: true } ? null : version;
+    }
+
+    private static void SetVersionIfWritten(T document, in WriteResult result)
+    {
+        if (HasVersion && result.Status is WriteStatus.Succeeded)
+            ((IVersioned)document).Version = result.Version;
+    }
+
+    /// <summary>
+    /// Sends the documents, then resends the ones Elasticsearch rejected, up to <paramref name="retries"/> times
+    /// and for as long as <see cref="_maxWriteRetryTime"/> allows. The first retry is always sent, because Elasticsearch can take
+    /// a minute to report that a shard is unavailable.
+    /// Conflicts are never retried: the caller has to read the document again. Returns one result per document, in order.
+    /// </summary>
+    private async Task<WriteResult[]> WriteWithRetriesAsync(IReadOnlyList<T> documents, string action, int retries, Func<IReadOnlyList<T>, Task<WriteResult[]>> sendAsync)
+    {
+        var timeProvider = ElasticIndex.Configuration.TimeProvider;
+        long startTimestamp = timeProvider.GetTimestamp();
+        var results = await sendAsync(documents).AnyContext();
+
+        for (int retry = 1; retry <= retries; retry++)
+        {
+            int[] rejected = Enumerable.Range(0, results.Length).Where(i => results[i].Status is WriteStatus.Rejected).ToArray();
+            if (rejected.Length is 0)
                 break;
 
-            docsToIndex = docsToIndex.Where(d => result.RetryableIds.Contains(d.Id)).ToList();
-            var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
-            await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
+            var delay = GetWriteRetryDelay(retry);
+            if (retry > 1 && timeProvider.GetElapsedTime(startTimestamp) + delay > _maxWriteRetryTime)
+                break;
 
+            _logger.LogWarning("Elasticsearch rejected {RejectedCount} of {DocumentCount} documents while {Action} {EntityType}, retry {Retry} of {Retries} in {Delay:g}: {Error}",
+                rejected.Length, documents.Count, action, EntityTypeName, retry, retries, delay, results[rejected[0]].Error);
+
+            await timeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
             if (DisposedCancellationToken.IsCancellationRequested)
                 break;
+
+            var retried = await sendAsync(rejected.Select(i => documents[i]).ToList()).AnyContext();
+            for (int i = 0; i < rejected.Length; i++)
+                results[rejected[i]] = retried[i];
         }
 
-        return new BulkResult
+        return results;
+    }
+
+    /// <summary>Doubles from 50 ms up to 2 seconds. Half of each wait is random so that writers rejected together don't all come back together.</summary>
+    internal static TimeSpan GetWriteRetryDelay(int retry)
+    {
+        double maxDelay = Math.Min(50 * Math.Pow(2, retry - 1), 2000);
+        return TimeSpan.FromMilliseconds(maxDelay * (0.5 + 0.5 * Random.Shared.NextDouble()));
+    }
+
+    private static List<T> GetSuccessfulDocuments(List<T> documents, WriteResult[] results)
+    {
+        if (Array.TrueForAll(results, r => r.Status is WriteStatus.Succeeded))
+            return documents;
+
+        return documents.Where((_, i) => results[i].Status is WriteStatus.Succeeded).ToList();
+    }
+
+    private async Task InvalidateFailedWritesAsync(IReadOnlyList<T> documents, WriteResult[] results, IReadOnlyCollection<T>? originalDocuments = null)
+    {
+        var failed = documents.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList();
+        if (failed.Count is 0)
+            return;
+
+        var originals = (originalDocuments ?? []).ToLookup(o => o.Id);
+        try
         {
-            SuccessfulIds = allSuccessfulIds,
-            ConflictIds = allConflictIds,
-            RetryableIds = result.RetryableIds,
-            FatalIds = allFatalIds
+            await InvalidateCacheAsync(failed.Select(d => new ModifiedDocument<T>(d, originals[d.Id].FirstOrDefault())).ToList()).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            // The caller has to see why the write failed, and which documents were written.
+            _logger.LogError(ex, "Error removing {FailedCount} {EntityType} documents from the cache after a failed write: {Message}", failed.Count, EntityTypeName, ex.Message);
+        }
+    }
+
+    /// <summary>Runs what follows a write. Logs and returns its error, so that the caller can finish and report failed writes first.</summary>
+    private async Task<ExceptionDispatchInfo?> RunHandlersAsync(Func<Task> handlers)
+    {
+        try
+        {
+            await handlers().AnyContext();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error in the event handlers or the cache after writing {EntityType} documents: {Message}", EntityTypeName, ex.Message);
+            return ExceptionDispatchInfo.Capture(ex);
+        }
+    }
+
+    /// <summary>Throws the error of the failed writes, or the one of the handlers when all writes succeeded.</summary>
+    private void ThrowForFailedWrites(IReadOnlyList<T> documents, WriteResult[] results, string action, ExceptionDispatchInfo? handlerError = null, bool isCreateOperation = false)
+    {
+        if (Array.TrueForAll(results, r => r.Status is WriteStatus.Succeeded))
+        {
+            handlerError?.Throw();
+            return;
+        }
+
+        var failures = results.Where(r => r.Status is not WriteStatus.Succeeded).ToList();
+        string counts = String.Join(", ", failures.CountBy(r => r.Status).Select(c => $"{c.Value} {c.Key}"));
+
+        // Callers often ignore duplicates, so an add only reports them when nothing else failed.
+        var failure = failures.MaxBy(r => isCreateOperation && r.Status is WriteStatus.Conflict ? WriteStatus.Succeeded : r.Status);
+
+        const int maxReportedIds = 10;
+        var ids = new List<string>(maxReportedIds);
+
+        for (int i = 0; i < results.Length; i++)
+        {
+            var result = results[i];
+            if (result.Status is WriteStatus.Succeeded)
+                continue;
+
+            var document = documents[i];
+            if (ids.Count < maxReportedIds)
+                ids.Add(document.Id);
+
+            if (result.Status is WriteStatus.Conflict && !isCreateOperation)
+                _logger.LogWarning("Version conflict while {Action} {Index}/{Id} at version {ExpectedVersion}: {Error}", action, ElasticIndex.GetIndex(document), document.Id, (document as IVersioned)?.Version, result.Error);
+        }
+
+        string message = $"Error {action} {failures.Count} of {results.Length} documents (ids: {String.Join(", ", ids)}{(failures.Count > maxReportedIds ? ", ..." : "")}): {counts}. {failure.Error}";
+        throw failure.Status switch
+        {
+            WriteStatus.VersioningNotSupported => new DocumentVersioningNotSupportedException(message, failure.Exception),
+            WriteStatus.Conflict when isCreateOperation => new DuplicateDocumentException(message, failure.Exception),
+            WriteStatus.Conflict => new VersionConflictDocumentException(message, failure.Exception),
+            _ => new DocumentException(message, failure.Exception)
         };
     }
 
@@ -2043,7 +2136,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (result.HasTransportError || result.FatalIds.Count > 0 || result.RetryableIds.Count > 0)
         {
             _logger.LogErrorRequest(bulkResponse, "Error occurred while bulk updating");
-            ThrowForBulkErrors(result, operationLabel: "patching");
+            ThrowForBulkPatchErrors(result);
         }
 
         var retriedIds = new List<string>();
@@ -2065,7 +2158,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return (retriedIds.Count, retriedIds);
     }
 
-    private static void ThrowForBulkErrors(BulkResult result, bool isCreateOperation = false, string? operationLabel = null)
+    private static void ThrowForBulkPatchErrors(BulkResult result)
     {
         if (result.IsSuccess)
             return;
@@ -2078,17 +2171,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             throw new DocumentException(result.TransportError ?? "Unknown transport error");
         }
 
-        string label = operationLabel ?? (isCreateOperation ? "adding" : "saving");
         int totalErrors = result.ConflictIds.Count + result.RetryableIds.Count + result.FatalIds.Count;
 
         if (result.HasConflicts)
-        {
-            if (isCreateOperation)
-                throw new DuplicateDocumentException($"Error {label} documents: {result.ConflictIds.Count} duplicates ({totalErrors} total errors)");
-            throw new VersionConflictDocumentException($"Error {label} documents: {result.ConflictIds.Count} conflicts ({totalErrors} total errors)");
-        }
+            throw new VersionConflictDocumentException($"Error patching documents: {result.ConflictIds.Count} conflicts ({totalErrors} total errors)");
 
-        throw new DocumentException($"Error {label} documents: {totalErrors} failures");
+        throw new DocumentException($"Error patching documents: {totalErrors} failures");
     }
 
     /// <summary>
