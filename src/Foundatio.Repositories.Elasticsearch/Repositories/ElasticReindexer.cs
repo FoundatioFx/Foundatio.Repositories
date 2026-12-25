@@ -775,7 +775,10 @@ public class ElasticReindexer
 
     private async Task<bool> IsAliasUpdateAppliedAsync(ReindexWorkItem workItem, IEnumerable<string> aliases)
     {
-        return !aliases.Except((await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext()).Keys).Any();
+        // The new index may have had the aliases before, so they must also be gone from the old index.
+        var newAliases = await GetIndexAliasesAsync(workItem, workItem.NewIndex).AnyContext();
+        var oldAliases = await GetIndexAliasesAsync(workItem, workItem.OldIndex).AnyContext();
+        return aliases.All(a => newAliases.ContainsKey(a) && !oldAliases.ContainsKey(a));
     }
 
     /// <summary>
