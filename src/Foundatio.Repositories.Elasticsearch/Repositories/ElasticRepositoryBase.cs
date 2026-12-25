@@ -1736,11 +1736,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     private async Task OnDocumentsAddedAsync(IReadOnlyCollection<T> documents, ICommandOptions options)
     {
+        var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
+        await InvalidateCacheAsync(modifiedDocs, ChangeType.Added).AnyContext();
+
         if (DocumentsAdded is { HasHandlers: true })
             await DocumentsAdded.InvokeAsync(this, new DocumentsEventArgs<T>(documents, this, options)).AnyContext();
 
-        var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
-        await OnDocumentsChangedAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
+        await RaiseDocumentsChangedAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Added, modifiedDocs, options).AnyContext();
     }
 
@@ -1798,10 +1800,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 await Cache.ListRemoveAsync("deleted", undeletedIds).AnyContext();
         }
 
+        await InvalidateCacheAsync(modifiedDocs, ChangeType.Saved).AnyContext();
+
         if (DocumentsSaved is { HasHandlers: true })
             await DocumentsSaved.InvokeAsync(this, new ModifiedDocumentsEventArgs<T>(modifiedDocs, this, options)).AnyContext();
 
-        await OnDocumentsChangedAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
+        await RaiseDocumentsChangedAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Saved, modifiedDocs, options).AnyContext();
     }
 
@@ -1819,10 +1823,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     private async Task OnDocumentsRemovedAsync(IReadOnlyCollection<T> documents, ICommandOptions options)
     {
+        var modifiedDocs = documents.Select(d => new ModifiedDocument<T>(d, null)).ToList();
+        await InvalidateCacheAsync(modifiedDocs, ChangeType.Removed).AnyContext();
+
         if (DocumentsRemoved is { HasHandlers: true })
             await DocumentsRemoved.InvokeAsync(this, new DocumentsEventArgs<T>(documents, this, options)).AnyContext();
 
-        await OnDocumentsChangedAsync(ChangeType.Removed, documents, options).AnyContext();
+        await RaiseDocumentsChangedAsync(ChangeType.Removed, modifiedDocs, options).AnyContext();
         await SendNotificationsAsync(ChangeType.Removed, documents, options).AnyContext();
     }
 
@@ -1854,11 +1861,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private async Task OnDocumentsChangedAsync(ChangeType changeType, IReadOnlyCollection<ModifiedDocument<T>> documents, ICommandOptions options)
     {
         await InvalidateCacheAsync(documents, changeType).AnyContext();
+        await RaiseDocumentsChangedAsync(changeType, documents, options).AnyContext();
+    }
 
-        if (DocumentsChanged == null || !DocumentsChanged.HasHandlers)
-            return;
-
-        await DocumentsChanged.InvokeAsync(this, new DocumentsChangeEventArgs<T>(changeType, documents, this, options)).AnyContext();
+    private async Task RaiseDocumentsChangedAsync(ChangeType changeType, IReadOnlyCollection<ModifiedDocument<T>> documents, ICommandOptions options)
+    {
+        if (DocumentsChanged is { HasHandlers: true })
+            await DocumentsChanged.InvokeAsync(this, new DocumentsChangeEventArgs<T>(changeType, documents, this, options)).AnyContext();
     }
 
     private async Task<IReadOnlyCollection<T>> GetOriginalDocumentsAsync(Ids ids, ICommandOptions options)

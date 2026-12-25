@@ -172,8 +172,9 @@ await repository.SaveAsync(employee);
 // Internally:
 // 1. Document is indexed to Elasticsearch
 // 2. Cache is invalidated for the document ID
-// 3. Document is added back to cache with updated values
+// 3. DocumentsSaved and DocumentsChanged handlers run
 // 4. EntityChanged notification is published
+// 5. Document is added back to cache with updated values
 ```
 
 ## Cache Behavior on Partial Failure

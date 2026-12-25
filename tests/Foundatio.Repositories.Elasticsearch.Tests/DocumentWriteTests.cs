@@ -296,6 +296,40 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal("newer", (await _repository.GetByIdAsync(conflicted.Id, o => o.Cache()))?.Name);
     }
 
+    [Theory]
+    [InlineData(ChangeType.Added)]
+    [InlineData(ChangeType.Saved)]
+    [InlineData(ChangeType.Removed)]
+    public async Task WriteAsync_WhenHandlerThrows_ClearsTheCacheFirst(ChangeType changeType)
+    {
+        // Arrange
+        var employee = NewEmployee("old");
+        employee.EmailAddress = "one@example.com";
+        if (changeType is not ChangeType.Added)
+            await _repository.AddAsync(employee, o => o.Cache());
+
+        // Caches a miss before the add, and the old document otherwise.
+        await _repository.GetByEmailAddressAsync(employee.EmailAddress);
+        const string emailCacheKey = "Employee:email:one@example.com";
+        Assert.True(await _cache.ExistsAsync(emailCacheKey));
+        _repository.DocumentsAdded.AddSyncHandler((_, _) => throw new InvalidOperationException());
+        _repository.DocumentsSaved.AddSyncHandler((_, _) => throw new InvalidOperationException());
+        _repository.DocumentsRemoved.AddSyncHandler((_, _) => throw new InvalidOperationException());
+        employee.Name = "new";
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => changeType switch
+        {
+            ChangeType.Added => _repository.AddAsync(employee),
+            ChangeType.Saved => _repository.SaveAsync(employee),
+            _ => _repository.RemoveAsync(employee)
+        });
+
+        // Assert
+        Assert.False(await _cache.ExistsAsync(emailCacheKey));
+        Assert.Equal(changeType is ChangeType.Removed ? null : "new", (await _repository.GetByIdAsync(employee.Id, o => o.Cache()))?.Name);
+    }
+
     [Fact]
     public async Task AddAsync_WhenAppliedButResponseIsLost_InvalidatesCachedMiss()
     {
