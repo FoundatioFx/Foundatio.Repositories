@@ -788,28 +788,21 @@ POST _aliases
 
 #### Deleting an old index that was kept
 
-Compare the two indexes before you delete the old one, also if you kept it on purpose with `DiscardIndexesOnReindex = false`. This query lists the documents that only one of them has. It needs Elasticsearch 8.14 or later:
+Compare the two indexes before you delete the old one, also if you kept it on purpose with `DiscardIndexesOnReindex = false`. This query lists the documents that only one of them has:
 
 ```json
-POST _query?format=txt
+POST _query?format=txt&allow_partial_results=false
 {
   "query": "FROM employees-v1, employees-v2 METADATA _index, _id | WHERE createdUtc >= \"2025-01-01\" AND createdUtc < \"2026-01-01\" | STATS indexes = VALUES(_index) BY _id | WHERE MV_COUNT(indexes) == 1 | LIMIT 10000"
 }
 ```
 
-Run it once for each date range. Elasticsearch keeps every id of the range in memory, so a large range fails with a `circuit_breaking_exception`, and it returns at most 10,000 rows. Use a field that never changes, such as `createdUtc`. Otherwise the two versions of a document can be in different ranges. A small index doesn't need the `WHERE createdUtc` part.
+With `allow_partial_results=false` the query fails if a shard is not available. Without it, Elasticsearch 8.19 and 9.1 or later leave out the documents of that shard without saying so, and documents that are still in use look like deleted ones. Elasticsearch 8.14 to 8.18 and 9.0 don't know the parameter and always fail in that case, so remove it there. The query itself needs Elasticsearch 8.14 or later.
 
-- **Only in the new index:** documents created after the aliases moved belong there. Unless you wrote to the new index yourself, older ones were deleted from the old index and the delete was not copied. Remove them with the repository. Without the old index you can't tell which documents these are.
-- **Only in the old index:** the document was not copied, a reindex script skipped it, or it was deleted from the new index after the aliases moved. If it is missing, copy it by its id. If the version has reindex scripts, add them to the request:
+Run it once for each date range. Elasticsearch keeps every id of the range in memory, so a large range fails with a `circuit_breaking_exception`, and it returns at most 10,000 rows. Use a field that never changes, such as `createdUtc`. Otherwise the two versions of a document can be in different ranges. Documents without the field are in none of the ranges, so run the query once more with `WHERE createdUtc IS NULL`. A small index doesn't need the first `WHERE` at all.
 
-```json
-POST _reindex
-{
-  "conflicts": "proceed",
-  "source": { "index": "employees-v1", "query": { "ids": { "values": ["<id>", "<id>"] } } },
-  "dest": { "index": "employees-v2", "op_type": "create" }
-}
-```
+- **Only in the new index:** the document was deleted from the old index after the reindex had copied it, or it was added after the aliases moved. Check each document before you remove it. An old `createdUtc` doesn't prove that it was deleted, because imported documents can have one too. Without the old index you can't tell which documents to check.
+- **Only in the old index:** a reindex script skipped the document, or it was deleted from the new index after the aliases moved. Nothing else is missing, because every change was copied before the aliases moved. The only exception is a reindex with `StartUtc`. Copy the documents you still need with [`_reindex`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) and `"op_type": "create"`, so that no newer document is replaced.
 
 ### Reindex Progress Monitoring
 
