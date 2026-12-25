@@ -6,9 +6,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.AsyncEx;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
+using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -199,6 +201,139 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetByIdsAsync_WithChildStoredUnderAnotherRoute_ReturnsOnlyTheRequestedRoute()
+    {
+        // Arrange
+        var index = await ConfigureShardedIndexAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        var repository = new ChildRepository(index, hasParent: true);
+        await repository.AddAsync(ChildGenerator.Generate("child", "parent-1"), o => o.ImmediateConsistency());
+
+        // Act
+        var single = await repository.GetByIdAsync(new Id("child", "parent-2"));
+        var results = await repository.GetByIdsAsync(new Ids(new Id("child", "parent-2")));
+
+        // Assert
+        Assert.Null(single);
+        Assert.Empty(results);
+
+        // Act
+        await repository.AddAsync(ChildGenerator.Generate("child", "parent-2"), o => o.ImmediateConsistency());
+        var unrouted = await repository.GetByIdsAsync(new Ids("child"));
+        var routed = await repository.GetByIdsAsync(new Ids(new Id("child", "parent-2"), new Id("child", "missing")));
+
+        // Assert
+        Assert.Equal(["parent-1", "parent-2"], unrouted.Select(c => c.ParentId).Order());
+        Assert.Equal("parent-2", Assert.Single(routed).ParentId);
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithChildStoredUnderAnotherRoute_DoesNotRemoveIt()
+    {
+        // Arrange
+        var index = await ConfigureShardedIndexAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        var repository = new ChildRepository(index, hasParent: true);
+        await repository.AddAsync(ChildGenerator.Generate("child", "parent-1"), o => o.ImmediateConsistency());
+
+        // Act
+        await repository.RemoveAsync(new Id("child", "parent-2"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.NotNull(await repository.GetByIdAsync(new Id("child", "parent-1")));
+    }
+
+    [Fact]
+    public async Task SaveAsync_WithChildMovedToAnotherParent_FindsTheOriginal()
+    {
+        // Arrange
+        var index = await ConfigureShardedIndexAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        var repository = new ChildRepository(index, hasParent: true);
+        var child = await repository.AddAsync(ChildGenerator.Generate("child", "parent-1"), o => o.ImmediateConsistency());
+        string? originalParentId = null;
+        repository.DocumentsSaving.AddHandler((_, args) =>
+        {
+            originalParentId = Assert.Single(args.Documents).Original?.ParentId;
+            return Task.CompletedTask;
+        });
+
+        // Act
+        child.ParentId = "parent-2";
+        await repository.SaveAsync(child, o => o.Originals());
+
+        // Assert
+        Assert.Equal("parent-1", originalParentId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithSearchForRemainingIds_ReturnsChildOnce(bool withOtherRoute)
+    {
+        // Arrange: the index has one shard, so Elasticsearch also finds the child through another route.
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await repository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        var ids = withOtherRoute ? new Ids(new Id(child.Id, "other-parent")) : new Ids(new Id(child.Id), new Id(child.Id, parent.Id));
+
+        // Act
+        var results = await repository.GetByIdsAsync(ids);
+
+        // Assert
+        Assert.Equal(child.Id, Assert.Single(results).Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithProjectionAddedToOptionsByBeforeQuery_DoesNotCachePartialDocumentById(bool multiple)
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        repository.BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Options.Include("id");
+            return Task.CompletedTask;
+        });
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = ChildGenerator.Default;
+        child.ChildProperty = "value";
+        await _childRepository.AddAsync(child, o => o.ImmediateConsistency());
+
+        // Act
+        var partial = multiple
+            ? Assert.Single(await repository.GetByIdsAsync(new Ids(child.Id), o => o.Cache().ImmediateConsistency()))
+            : await repository.GetByIdAsync(child.Id, o => o.Cache().ImmediateConsistency());
+        var full = await _childRepository.GetByIdAsync(new Id(child.Id, parent.Id), o => o.ReadCache());
+
+        // Assert
+        Assert.NotNull(partial);
+        Assert.Null(partial.ChildProperty);
+        Assert.Equal("value", full?.ChildProperty);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithProjectionAndDeletedOnlyMode_ReturnsDeletedChild(bool withRouting)
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = ChildGenerator.Default;
+        child.IsDeleted = true;
+        await repository.AddAsync(child, o => o.ImmediateConsistency());
+
+        // Act
+        var results = await repository.GetByIdsAsync(new Ids(new Id(child.Id, withRouting ? parent.Id : null)),
+            o => o.Include(c => c.Id).SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
+
+        // Assert
+        Assert.Equal(child.Id, Assert.Single(results).Id);
+    }
+
+    [Fact]
     public async Task DeletedParentWillFilterChild()
     {
         var parent = ParentGenerator.Default;
@@ -275,5 +410,17 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         await _childRepository.RemoveAsync(child.Id, o => o.ImmediateConsistency());
         var result = await _childRepository.GetByIdAsync(child.Id);
         Assert.Null(result);
+    }
+
+    /// <summary>
+    /// Creates an index in which "parent-1" and "parent-2" are stored in different shards.
+    /// </summary>
+    private async Task<ParentChildIndex> ConfigureShardedIndexAsync()
+    {
+        var index = new ParentChildIndex(_configuration, "parentchild-sharded", shards: 5);
+        await index.DeleteAsync();
+        await index.ConfigureAsync();
+        await new ParentRepository(index).AddAsync([ParentGenerator.Generate("parent-1"), ParentGenerator.Generate("parent-2")], o => o.ImmediateConsistency());
+        return index;
     }
 }

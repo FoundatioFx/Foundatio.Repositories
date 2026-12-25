@@ -383,6 +383,23 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindOneAsync_WithIncludedDefaultExclude_IsNotAnsweredByDocumentUnderDefaultCacheKey()
+    {
+        // Arrange
+        var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_configuration);
+        var log = await repository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var cached = await repository.FindOneAsync(q => q.Id(log.Id), o => o.DefaultCacheKey("default").Cache());
+
+        // Act
+        var hit = await repository.FindOneAsync(q => q.Id(log.Id).Include(e => e.CompanyId), o => o.DefaultCacheKey("default").Cache());
+
+        // Assert
+        Assert.NotNull(cached.Document);
+        Assert.Null(cached.Document.CompanyId);
+        Assert.Equal(log.CompanyId, hit.Document?.CompanyId);
+    }
+
+    [Fact]
     public async Task FindOneAsync_WithDefaultExcludesAndImmediateConsistency_CachesDocumentById()
     {
         // Arrange
@@ -445,6 +462,28 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Null(partial.Document.CompanyName);
         Assert.NotNull(full);
         Assert.Equal(employee.CompanyName, full.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindAsync_WithProjectionAndDefaultCacheKey_DoesNotCachePartialDocumentsUnderThatKey(bool projectWithOptions)
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var partial = await _employeeRepository.FindAsync(q => projectWithOptions ? q.Id(employee.Id) : q.Id(employee.Id).Include(e => e.Name),
+            o => projectWithOptions ? o.DefaultCacheKey("default").Cache().Include(e => e.Name) : o.DefaultCacheKey("default").Cache());
+        var full = await _employeeRepository.FindAsync(q => q.Id(employee.Id), o => o.DefaultCacheKey("default").Cache());
+        _cache.ResetStats();
+        var cached = await _employeeRepository.FindAsync(q => q.Id(employee.Id), o => o.DefaultCacheKey("default").Cache());
+
+        // Assert
+        Assert.Null(Assert.Single(partial.Documents).CompanyName);
+        Assert.Equal(employee.CompanyName, Assert.Single(full.Documents).CompanyName);
+        Assert.Equal(employee.CompanyName, Assert.Single(cached.Documents).CompanyName);
+        Assert.Equal(1, _cache.Hits);
     }
 
     [Fact]
@@ -2114,6 +2153,58 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         results = await _employeeRepository.GetByIdsAsync(ids, o => o.SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
         Assert.Single(results);
         Assert.Equal(deleted.Id, results.Single().Id);
+    }
+
+    [Theory]
+    [InlineData("Include")]
+    [InlineData("Exclude")]
+    [InlineData("IncludeMask")]
+    [InlineData("ExcludeMask")]
+    public async Task GetByIdAsync_WithProjectionWithoutIsDeleted_HonorsSoftDeleteMode(string projection)
+    {
+        // Arrange
+        var employee = EmployeeGenerator.Default;
+        employee.IsDeleted = true;
+        await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+        ICommandOptions<Employee> Project(ICommandOptions<Employee> o) => projection switch
+        {
+            "Include" => o.Include(e => e.Name),
+            "Exclude" => o.Exclude(e => e.IsDeleted),
+            "IncludeMask" => o.IncludeMask("name"),
+            _ => o.ExcludeMask("isDeleted")
+        };
+
+        // Act
+        var active = await _employeeRepository.GetByIdAsync(employee.Id, o => Project(o));
+        var activeByIds = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id), o => Project(o));
+        var deleted = await _employeeRepository.GetByIdAsync(employee.Id, o => Project(o).SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
+
+        // Assert
+        Assert.Null(active);
+        Assert.Empty(activeByIds);
+        Assert.Equal(employee.Name, deleted?.Name);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindOneAsync_WithSoftDeletedDocumentUnderCacheKey_DoesNotReturnIt(bool projected)
+    {
+        // Arrange: the repository override also caches saved documents by email address.
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        string cacheKey = $"email:{employee.EmailAddress!.ToLowerInvariant()}";
+        employee.IsDeleted = true;
+        await _employeeRepository.SaveAsync(employee, o => projected ? o.ImmediateConsistency() : o.Cache().ImmediateConsistency());
+        if (projected)
+            await _employeeRepository.FindOneAsync(q => q.Id(employee.Id).Include(e => e.Name), o => o.Cache(cacheKey).IncludeSoftDeletes());
+
+        // Act
+        var deleted = await _employeeRepository.FindOneAsync(q => q.Id(employee.Id), o => o.ReadCache().CacheKey(cacheKey).IncludeSoftDeletes());
+        var active = await _employeeRepository.GetByEmailAddressAsync(employee.EmailAddress);
+
+        // Assert
+        Assert.Equal(employee.Name, deleted.Document?.Name);
+        Assert.Null(active.Document);
     }
 
     [Fact]
