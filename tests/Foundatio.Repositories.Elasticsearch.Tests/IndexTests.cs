@@ -772,6 +772,25 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.False(existsResponse.Exists);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeleteAsync_WithClosedTimeSeriesIndex_DeletesOpenAndClosedIndexes(bool monthly)
+    {
+        DailyIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
+        await index.DeleteAsync();
+
+        var utcNow = DateTime.UtcNow;
+        await index.EnsureIndexAsync(utcNow);
+        await index.EnsureIndexAsync(utcNow.SubtractMonths(1));
+        await CloseIndexAsync(index.GetVersionedIndex(utcNow.SubtractMonths(1)));
+        Assert.Equal(2, (await GetOpenAndClosedIndexesAsync(index)).Count);
+
+        await index.DeleteAsync();
+
+        Assert.Empty(await GetOpenAndClosedIndexesAsync(index));
+    }
+
     [Fact]
     public async Task MaintainOnlyOldIndexesWithNoExistingAliasesAsync()
     {
@@ -823,6 +842,47 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         _logger.LogRequest(existsResponse);
         Assert.True(existsResponse.ApiCallDetails is { HasSuccessfulStatusCode: true } or { HttpStatusCode: 404 });
         Assert.False(existsResponse.Exists);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MaintainAsync_WithClosedTimeSeriesIndexes_DeletesOnlyExpiredIndexes(bool monthly)
+    {
+        DailyIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
+        await index.DeleteAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+
+        var utcNow = DateTime.UtcNow;
+        string expiredIndex = index.GetVersionedIndex(utcNow.SubtractMonths(3));
+        string retainedIndex = index.GetVersionedIndex(utcNow);
+        await index.EnsureIndexAsync(utcNow.SubtractMonths(3));
+        await index.EnsureIndexAsync(utcNow);
+        await CloseIndexAsync(expiredIndex);
+        await CloseIndexAsync(retainedIndex);
+        index.MaxIndexAge = TimeSpan.FromDays(35);
+
+        await index.MaintainAsync(includeOptionalTasks: false);
+        Assert.Equal([expiredIndex, retainedIndex], await GetOpenAndClosedIndexesAsync(index));
+
+        await index.MaintainAsync();
+        Assert.Equal([retainedIndex], await GetOpenAndClosedIndexesAsync(index));
+    }
+
+    private async Task CloseIndexAsync(string name)
+    {
+        var response = await _client.Indices.CloseAsync((Indices)name, TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse);
+    }
+
+    private async Task<List<string>> GetOpenAndClosedIndexesAsync(IIndex index)
+    {
+        var response = await _client.Indices.GetAsync((Indices)$"{index.Name}-v*", d => d.ExpandWildcards(ExpandWildcard.All), TestCancellationToken);
+        _logger.LogRequest(response);
+        Assert.True(response.IsValidResponse);
+
+        return response.Indices.Keys.Select(i => i.ToString()).Order(StringComparer.Ordinal).ToList();
     }
 
     [Theory]

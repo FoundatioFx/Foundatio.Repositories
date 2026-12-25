@@ -365,14 +365,19 @@ public class VersionedIndex : Index, IVersionedIndex
         return -1;
     }
 
-    protected virtual async Task<IList<IndexInfo>> GetIndexesAsync(int version = -1)
+    protected virtual Task<IList<IndexInfo>> GetIndexesAsync(int version = -1)
+    {
+        return GetIndexesAsync(version, ExpandWildcard.Open);
+    }
+
+    private protected async Task<IList<IndexInfo>> GetIndexesAsync(int version, ExpandWildcard state)
     {
         string filter = version < 0 ? $"{Name}-v*" : $"{Name}-v{version}";
         if (HasMultipleIndexes)
             filter += "-*";
 
         var sw = Stopwatch.StartNew();
-        var response = await Configuration.Client.Indices.GetAsync((Indices)(IndexName)filter, d => d.LimitToNamesAndAliases()).AnyContext();
+        var response = await Configuration.Client.Indices.GetAsync((Indices)(IndexName)filter, d => d.ExpandWildcards(state).LimitToNamesAndAliases()).AnyContext();
         sw.Stop();
         _logger.LogRequest(response);
 

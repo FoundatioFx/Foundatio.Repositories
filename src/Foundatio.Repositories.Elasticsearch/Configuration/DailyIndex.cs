@@ -297,14 +297,24 @@ public class DailyIndex : VersionedIndex
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
     {
+        bool deleteExpiredIndexes = includeOptionalTasks && DiscardExpiredIndexes && MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero;
+
         var indexes = await GetIndexesAsync().AnyContext();
-        if (indexes.Count == 0)
+        if (indexes.Count > 0)
+        {
+            await UpdateAliasesAsync(indexes).AnyContext();
+
+            if (deleteExpiredIndexes)
+                await DeleteOldIndexesAsync(indexes).AnyContext();
+        }
+
+        if (!deleteExpiredIndexes)
             return;
 
-        await UpdateAliasesAsync(indexes).AnyContext();
-
-        if (includeOptionalTasks && DiscardExpiredIndexes && MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero)
-            await DeleteOldIndexesAsync(indexes).AnyContext();
+        // Closed indexes expire too. Only retention looks at them, because they can't be read, written or reindexed.
+        var closedIndexes = await GetIndexesAsync(-1, ExpandWildcard.Closed).AnyContext();
+        if (closedIndexes.Count > 0)
+            await DeleteOldIndexesAsync(closedIndexes).AnyContext();
     }
 
     protected virtual async Task UpdateAliasesAsync(IList<IndexInfo> indexes)

@@ -266,7 +266,7 @@ public LogEventIndex(IElasticConfiguration configuration)
 
 1. Each index has an expiration date based on its date + `MaxIndexAge`
 2. `MaintainIndexesAsync()` checks for expired indexes
-3. If `DiscardExpiredIndexes = true`, expired indexes are deleted
+3. If `DiscardExpiredIndexes = true`, expired indexes are deleted, including closed ones. Alias updates and `ReindexAsync()` skip closed indexes
 4. Writes to dates older than `MaxIndexAge` throw `ArgumentException`
 
 ### Running Maintenance

@@ -198,7 +198,7 @@ flowchart TD
 
 - Current-version, non-expired indexes are **added** to the umbrella and any matching windowed aliases.
 - Expired indexes (age past `MaxIndexAge`) and superseded versions are **removed** from all aliases so queries stop hitting them.
-- When `DiscardExpiredIndexes` is `true`, expired physical indexes are then **deleted**.
+- When `DiscardExpiredIndexes` is `true`, expired physical indexes are then **deleted**, including closed ones.
 
 ```mermaid
 flowchart LR
@@ -974,6 +974,8 @@ public sealed class LogEventIndex : DailyIndex<LogEvent>
 // After 2024.04.15, this index is eligible for deletion
 ```
 
+Closing an index doesn't exempt it from retention: expired indexes are deleted whether they are open or closed. Maintenance doesn't change the aliases of closed indexes, and `ReindexAsync()` skips closed daily and monthly indexes. Reopen them first if they need the new version.
+
 ### Running Maintenance
 
 Call `MaintainIndexesAsync()` regularly (e.g., via a scheduled job):
@@ -1148,6 +1150,8 @@ await configuration.DeleteIndexesAsync();
 // Delete specific index
 await index.DeleteAsync();
 ```
+
+For `DailyIndex` and `MonthlyIndex`, `DeleteAsync()` deletes every index that matches `{Name}-v*`, open or closed.
 
 ### Reindex
 
