@@ -184,13 +184,13 @@ public class ElasticReindexer
 
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
         }
-        catch (Exception) when (!isNewIndexInUse)
+        catch (Exception ex) when (!isNewIndexInUse && ex is not ReindexIncompleteException { MayHaveMovedAliases: true })
         {
             await AllowWritesAsync(workItem).AnyContext();
             throw;
         }
 
-        // From here on the old index keeps refusing writes, because they would be missing from the new index.
+        // Once the aliases have moved, or may have moved, the old index keeps refusing writes, because they would be missing from the new index.
         await StopOtherReindexesAsync(workItem).AnyContext();
 
         // With a start time not everything is copied, or the new index is already in use and also holds other documents.
@@ -779,7 +779,8 @@ public class ElasticReindexer
         }
         catch (Exception ex) when (mayHaveMoved)
         {
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"the aliases may have moved, check which index they point to. {ex.Message}", ex);
+            string reason = $"the aliases may have moved and {workItem.OldIndex} still refuses writes. If the aliases point to it, run the reindex again to allow them. {ex.Message}";
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, reason, ex) { MayHaveMovedAliases = true };
         }
 
         return aliases.Keys;

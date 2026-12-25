@@ -310,6 +310,7 @@ public sealed class ElasticReindexerTests
             Assert.Contains("the aliases may have moved", (await Assert.ThrowsAsync<ReindexIncompleteException>(() => reindex)).Reason);
 
         Assert.Equal(aliasedIndex is "new", elasticsearch.Requests.Contains("DELETE /old"));
+        Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
     }
 
     [Fact]
@@ -355,12 +356,13 @@ public sealed class ElasticReindexerTests
 
         // Assert
         Assert.Contains("could not update aliases", ex.Reason);
+        Assert.Contains("PUT /old/_settings", elasticsearch.Requests);
         Assert.Single(elasticsearch.Requests, r => r is "POST /_aliases");
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 
     [Fact]
-    public async Task ReindexAsync_WhenItIsUnknownWhetherTheAliasMoved_SaysSo()
+    public async Task ReindexAsync_WhenItIsUnknownWhetherTheAliasMoved_SaysSoAndKeepsTheWriteBlock()
     {
         // Arrange
         var elasticsearch = new StubElasticsearch { ["POST /_aliases"] = (503, "{}") };
@@ -376,8 +378,10 @@ public sealed class ElasticReindexerTests
         // Act
         var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
 
-        // Assert
+        // Assert - a write to the old index would be missing from the new one if the aliases have moved
         Assert.Contains("the aliases may have moved", ex.Reason);
+        Assert.Contains("old still refuses writes", ex.Reason);
+        Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 

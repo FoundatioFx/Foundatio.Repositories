@@ -400,7 +400,7 @@ If an instance crashes mid-reindex, the lock is never explicitly released — it
 
 ### Failures
 
-`ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again (`ReindexAsync` creates a deleted new index with its mappings, a queued work item fails without it), unless the message says that the aliases may have moved. Then check where they point: if it is the new index, everything was copied before they moved. Rejected documents are recorded in `{newIndex}-error`.
+`ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again (`ReindexAsync` creates a deleted new index with its mappings, a queued work item fails without it), unless the message says that the aliases may have moved. Then the old index also keeps refusing writes. Check where the aliases point: if it is the new index, everything was copied before they moved. If it is the old one, writes fail until the reindex runs again. Rejected documents are recorded in `{newIndex}-error`.
 
 ### Catch-Up
 
