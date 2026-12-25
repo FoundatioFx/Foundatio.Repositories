@@ -366,7 +366,7 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task DeleteAsync_WhenTheNameIsAnAliasOfAnotherConfiguredIndex_KeepsItAndLogsWarning()
+    public async Task DeleteAsync_WhenTheNameIsAnAliasOfAnotherConfiguredIndex_ThrowsAndDeletesNothing()
     {
         // Arrange
         await using var _ = DeleteIndexesOnDispose();
@@ -378,11 +378,75 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         string renamedIndex = await RunUpgradeAssistantAsync($"{_name}-v1-2024.01.15");
 
         // Act
-        await view.DeleteAsync();
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => view.DeleteAsync());
 
         // Assert
+        Assert.Contains($"{view.Name} is an alias of {renamedIndex}, which belongs to the configured index {_name}.", ex.Message);
         Assert.Equal([renamedIndex], (await GetAliasesAsync()).Keys);
-        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Warning && l.Message.Contains(renamedIndex));
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    [InlineData(2, false)]
+    public async Task DeleteIndexesAsync_WhenAnIndexIsAViewOverAnother_DeletesTheIndexesOfTheOwner(int partitions, bool isOwnerFirst)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        var firstAttempt = new TaskCompletionSource();
+        async Task DeleteFirst(Func<Task> deleteAsync)
+        {
+            try
+            {
+                await deleteAsync();
+            }
+            finally
+            {
+                firstAttempt.TrySetResult();
+            }
+        }
+
+        async Task DeleteSecond(Func<Task> deleteAsync)
+        {
+            await firstAttempt.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+            await deleteAsync();
+        }
+
+        var owner = new OrderedDailyIndex(configuration, _name, isOwnerFirst ? DeleteFirst : DeleteSecond);
+        var view = new OrderedIndex(configuration, $"{_name}-recent", isOwnerFirst ? DeleteSecond : DeleteFirst);
+        configuration.AddIndex(view);
+        configuration.AddIndex(owner);
+        for (int i = 1; i <= partitions; i++)
+            await CreateIndexAsync($"{_name}-v1-2024.01.0{i}", _name, view.Name);
+
+        // Act
+        await configuration.DeleteIndexesAsync([view, owner]);
+
+        // Assert
+        Assert.Empty(await GetAliasesAsync());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task DeleteIndexesAsync_WhenTheOwnerOfAViewIsNotIncluded_ThrowsAndDeletesNothing(int partitions)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        configuration.AddIndex(new DailyIndex(configuration, _name));
+        var view = new Index(configuration, $"{_name}-recent");
+        configuration.AddIndex(view);
+        for (int i = 1; i <= partitions; i++)
+            await CreateIndexAsync($"{_name}-v1-2024.01.0{i}", _name, view.Name);
+
+        // Act
+        await Assert.ThrowsAsync<RepositoryException>(() => configuration.DeleteIndexesAsync([view]));
+
+        // Assert
+        Assert.Equal(partitions, (await GetAliasesAsync()).Count);
     }
 
     [Fact]
@@ -528,6 +592,16 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
     private sealed class MappedDailyIndex(IElasticConfiguration configuration, string name) : DailyIndex(configuration, name)
     {
         public TypeMapping? GetLatestMapping() => GetLatestIndexMapping();
+    }
+
+    private sealed class OrderedDailyIndex(IElasticConfiguration configuration, string name, Func<Func<Task>, Task> runInOrder) : DailyIndex(configuration, name)
+    {
+        public override Task DeleteAsync() => runInOrder(base.DeleteAsync);
+    }
+
+    private sealed class OrderedIndex(IElasticConfiguration configuration, string name, Func<Func<Task>, Task> runInOrder) : Index(configuration, name)
+    {
+        public override Task DeleteAsync() => runInOrder(base.DeleteAsync);
     }
 
     private sealed class AnalyzedIndex(IElasticConfiguration configuration, string name) : Index(configuration, name)

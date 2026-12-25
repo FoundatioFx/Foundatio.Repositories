@@ -370,7 +370,7 @@ await configuration.MaintainIndexesAsync();
 
 ### Index Ownership
 
-Wildcard deletion (`DailyIndex.DeleteAsync`), maintenance, reindexing, and mapping lookup only act on indexes that the configured index owns, and that no other configured index with a longer name owns. A delete logs a warning with the indexes it kept.
+Wildcard deletion (`DailyIndex.DeleteAsync`), maintenance, reindexing, and mapping lookup only act on indexes that the configured index owns, and that no other configured index with a longer name owns. A wildcard delete logs a warning with the indexes it kept. Deleting by a name that is an alias of another configured index's data, such as a view over `logs-today`, throws `RepositoryException`. `configuration.DeleteIndexesAsync()` retries failed deletes once after the others, so it works if the owner is included.
 
 - `DailyIndex` and `MonthlyIndex` own every name that starts with `{Name}-v{number}`, so an unconfigured `logs-v2-backup` counts as owned by `logs`.
 - `VersionedIndex` owns only `{Name}-v{number}` and its `-error` index. A derived class that adds a suffix must set `HasMultipleIndexes = true`.

@@ -1158,7 +1158,9 @@ Maintenance, reindexing, and mapping lookup leave the same indexes alone.
 
 An index that is not configured but reads as a version, such as `logs-v2-backup`, still counts as part of a `DailyIndex` or `MonthlyIndex` named `logs` and is deleted with it. Don't use the `{name}-v{number}` prefix for anything else. A `VersionedIndex` only owns `{name}-v{number}` and its `-error` index. If you derive from `VersionedIndex` and add a suffix to the index names, set `HasMultipleIndexes = true`, or `DeleteIndexAsync($"{Name}-v*")` keeps them.
 
-If the index name of an `Index<T>` (`employees`) or `VersionedIndex<T>` (`employees-v1`) is an alias, `DeleteAsync` deletes the index behind it (see [Indexes Replaced by the Upgrade Assistant](#indexes-replaced-by-the-upgrade-assistant)). An index that belongs to another configured index is kept, and a warning in the log names it. `DeleteAsync` throws `RepositoryException` and deletes nothing if the alias points to several indexes, or if Elasticsearch can't list the indexes. An index that doesn't exist is not an error.
+If the index name of an `Index<T>` (`employees`) or `VersionedIndex<T>` (`employees-v1`) is an alias, `DeleteAsync` deletes the index behind it (see [Indexes Replaced by the Upgrade Assistant](#indexes-replaced-by-the-upgrade-assistant)). It throws `RepositoryException` and deletes nothing if the alias points to several indexes or to an index that belongs to another configured index, or if Elasticsearch can't list the indexes. An index that doesn't exist is not an error.
+
+A configured index can be a view over another one, for example `new Index<LogEvent>(configuration, "logs-today")` over the alias `logs-today` of a `DailyIndex`. `DeleteAsync` on the view throws. `configuration.DeleteIndexesAsync()` works, because it deletes the owner too; it throws if you pass a list with the view but without its owner.
 
 ### Reindex
 

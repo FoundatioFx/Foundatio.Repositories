@@ -346,10 +346,11 @@ public class Index : IIndexCompatibility, IHaveLogger
             {
                 // The delete request below ignores aliases and still reports success.
                 var (index, aliases) = await Configuration.Client.ResolveIndexAsync(name, _logger).AnyContext();
-                if (index != name && Configuration.Indexes.OfType<Index>().Any(other => other.Name != Name && other.OwnsIndex(index, aliases)))
-                    _logger.LogWarning("Not deleting {Index} through its alias {Alias} because it belongs to another configured index", index, name);
-                else
-                    indexNames.Add(index);
+                var owner = index != name ? Configuration.Indexes.OfType<Index>().FirstOrDefault(other => other.Name != Name && other.OwnsIndex(index, aliases)) : null;
+                if (owner is not null)
+                    throw new RepositoryException($"{name} is an alias of {index}, which belongs to the configured index {owner.Name}. Delete {owner.Name} instead, or remove the alias and try again.");
+
+                indexNames.Add(index);
             }
         }
 
