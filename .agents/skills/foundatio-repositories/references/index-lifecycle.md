@@ -8,8 +8,8 @@ Full documentation: https://github.com/FoundatioFx/Foundatio.Repositories/blob/m
 
 | Type | Use Case | Naming | Key Properties |
 | --- | --- | --- | --- |
-| `Index<T>` | Simple entities, single index | `employees` | `BulkBatchSize`, `ReindexBatchSize`, `ReindexRequestsPerSecond` |
-| `VersionedIndex<T>` | Evolving schemas, automatic reindex | `employees-v2` + `employees` alias | `Version`, `DiscardIndexesOnReindex` |
+| `Index<T>` | Simple entities, single index | `employees` | `ReindexBatchSize`, `ReindexRequestsPerSecond` |
+| `VersionedIndex<T>` | Evolving schemas, reindexed into a new index per version | `employees-v2` + `employees` alias | `Version`, `DiscardIndexesOnReindex` |
 | `DailyIndex<T>` | High-volume time-series, short retention | `logs-v1-2024.01.15` + `logs` alias | `MaxIndexAge`, `DiscardExpiredIndexes` |
 | `MonthlyIndex<T>` | Lower-volume time-series, longer retention | `audit-v1-2024.01` + `audit` alias | `MaxIndexAge`, `DiscardExpiredIndexes` |
 
@@ -231,7 +231,7 @@ public EmployeeIndex(IElasticConfiguration configuration)
     : base(configuration, "employees", version: 3)
 {
     RenameFieldScript(2, "dept", "department");           // v2
-    AddReindexScript(3, "ctx._source.version = 3;");     // v3
+    AddReindexScript(3, "ctx._source.isActive = true;"); // v3
 }
 ```
 
@@ -272,8 +272,8 @@ public LogEventIndex(IElasticConfiguration configuration)
 ### Running Maintenance
 
 ```csharp
-// Use the built-in job
-services.AddJob<MaintainIndexesJob>(o => o.ApplyDefaults<MaintainIndexesJob>());
+// Schedule the built-in job. AddJob would run it in an endless loop without a delay.
+services.AddCronJob<MaintainIndexesJob>("0 * * * *");
 
 // Or call directly
 await _configuration.MaintainIndexesAsync();
@@ -329,7 +329,7 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 | **Roll forward** (do nothing) | Zero | Feature can wait until enough data accumulates via retention |
 | **PutMapping + update-by-query on all partitions** | High I/O | Need field searchable across all historical data immediately |
 | **Targeted backfill** (recent partitions only) | Moderate | Need field on recent data; older data will age out |
-| **Bump version** (full reindex) | High + disk doubling | Need type change on existing field |
+| **Bump version** (full reindex) | High, plus disk space for one more partition | Need type change on existing field |
 
 **Practical recommendation**: Roll forward by default. For a `DailyIndex` with `MaxIndexAge` of 30 days, waiting 30 days gives full coverage for free.
 
@@ -339,7 +339,7 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 |---|---|---|
 | `ElasticMappingResolver` field cache | Until refreshed; a field that cannot be resolved triggers a reload, at most every 5 seconds | `index.MappingResolver.RefreshMapping()` |
 | `_isEnsured` flag (Index/VersionedIndex) | Process lifetime | App restart or index deletion |
-| `_ensuredDates` (DailyIndex) | Process lifetime per-date | `DeleteAsync(name)` or `Dispose()` |
+| `_ensuredDates` (DailyIndex) | Process lifetime per-date | `DeleteAsync()` or `Dispose()` |
 | `ConfigureIndexesAsync` cache marker | 5 minutes (distributed) | Expires automatically; passing the indexes explicitly bypasses it |
 
 ## Index Operations
@@ -455,18 +455,6 @@ So the in-place diff compares desired root `Settings.Analysis` (from `ConfigureI
 `Settings.Index.Analysis` (from `GetSettingsAsync`). Reading the current set from the root `Settings.Analysis`
 returns nothing, which makes every existing component look new and falsely warns on every upgrade — always
 read current analysis from `Settings.Index.Analysis`.
-
-### Query Field Restrictions
-
-```csharp
-public class EmployeeIndex : VersionedIndex<Employee>
-{
-    // Restrict which fields can be queried via FilterExpression
-    public override ISet<string> AllowedQueryFields { get; } = new HashSet<string> { "company_id", "name", "age" };
-    public override ISet<string> AllowedAggregationFields { get; } = new HashSet<string> { "company_id", "age" };
-    public override ISet<string> AllowedSortFields { get; } = new HashSet<string> { "created_utc", "name" };
-}
-```
 
 ## Failure Log Messages
 

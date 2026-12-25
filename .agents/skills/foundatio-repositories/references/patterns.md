@@ -14,7 +14,7 @@ var results = await repository.FindAsync(q => q
 
 var hit = await repository.FindOneAsync(q => q
     .FieldEquals(e => e.EmailAddress, "jane@example.com"));
-var employee = hit?.Document;
+var employee = hit.Document;  // null if nothing matches
 ```
 
 **Available query methods:**
@@ -46,18 +46,18 @@ Range operators support DateTime, DateTimeOffset, numeric (int/long/double/float
 
 ### FilterExpression (Lucene-style)
 
-Use for dynamic or user-provided queries. Parsed by Foundatio.Parsers.
+Use for dynamic or user-provided queries. Parsed by Foundatio.Parsers. Use the field names as they are in Elasticsearch, which are camelCase by default.
 
 ```csharp
 var results = await repository.FindAsync(q => q
-    .FilterExpression($"company_id:{companyId} employment_type:FullTime age:>=25"));
+    .FilterExpression($"companyId:{companyId} department:Engineering age:>=25"));
 
 // OR logic
 var results = await repository.FindAsync(q => q
-    .FilterExpression("employment_type:FullTime OR employment_type:Contract"));
+    .FilterExpression("department:Engineering OR department:Sales"));
 
 // Build from collection
-string filter = String.Join(" OR ", companyIds.Select(id => $"company_id:{id}"));
+string filter = String.Join(" OR ", companyIds.Select(id => $"companyId:{id}"));
 ```
 
 ### Date Range with Daily Index Routing
@@ -104,14 +104,14 @@ Result key naming convention: `{type}_{field}`.
 ```csharp
 var result = await repository.CountAsync(q => q
     .FieldEquals(e => e.CompanyId, companyId)
-    .AggregationsExpression("terms:employment_type avg:age cardinality:company_id"));
+    .AggregationsExpression("terms:department avg:age cardinality:companyId"));
 
 double? avgAge = result.Aggregations.Average("avg_age")?.Value;
-double? unique = result.Aggregations.Cardinality("cardinality_company_id")?.Value;
+double? unique = result.Aggregations.Cardinality("cardinality_companyId")?.Value;
 
-foreach (var bucket in result.Aggregations.Terms("terms_employment_type").Buckets)
+foreach (var bucket in result.Aggregations.Terms("terms_department").Buckets)
 {
-    // bucket.Key = "FullTime", bucket.Total = 42
+    // bucket.Key = "Engineering", bucket.Total = 42
 }
 ```
 
@@ -119,12 +119,12 @@ foreach (var bucket in result.Aggregations.Terms("terms_employment_type").Bucket
 
 ```csharp
 var result = await repository.CountAsync(q => q
-    .AggregationsExpression("terms:(company_id~50 min:created_utc max:created_utc)"));
+    .AggregationsExpression("terms:(companyId~50 min:createdUtc max:createdUtc)"));
 
-foreach (var b in result.Aggregations.Terms("terms_company_id").Buckets)
+foreach (var b in result.Aggregations.Terms("terms_companyId").Buckets)
 {
-    DateTime earliest = b.Aggregations.Min<DateTime>("min_created_utc").Value;
-    DateTime latest = b.Aggregations.Max<DateTime>("max_created_utc").Value;
+    DateTime earliest = b.Aggregations.Min<DateTime>("min_createdUtc").Value;
+    DateTime latest = b.Aggregations.Max<DateTime>("max_createdUtc").Value;
 }
 ```
 
@@ -133,12 +133,12 @@ foreach (var b in result.Aggregations.Terms("terms_company_id").Buckets)
 ```csharp
 var result = await repository.CountAsync(q => q
     .FieldEquals(e => e.CompanyId, companyId)
-    .AggregationsExpression("date:(created_utc~1M cardinality:company_id)"));
+    .AggregationsExpression("date:(createdUtc~1M cardinality:companyId)"));
 
-foreach (var bucket in result.Aggregations.DateHistogram("date_created_utc").Buckets)
+foreach (var bucket in result.Aggregations.DateHistogram("date_createdUtc").Buckets)
 {
     // bucket.Date, bucket.Total
-    double? uniqueInMonth = bucket.Aggregations.Cardinality("cardinality_company_id")?.Value;
+    double? uniqueInMonth = bucket.Aggregations.Cardinality("cardinality_companyId")?.Value;
 }
 ```
 
@@ -188,16 +188,16 @@ Four patch types are available. All automatically set `UpdatedUtc` on models imp
 // PartialPatch -- update fields by value
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.CompanyId, companyId),
-    new PartialPatch(new { company_name = "New Corp" }));
+    new PartialPatch(new { companyName = "New Corp" }));
 
 // ScriptPatch -- atomic server-side update
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.years_employed++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.yearsEmployed++"));
 
 // ScriptPatch with params
 await repository.PatchAsync(id, new ScriptPatch(
     """
-    ctx._source.years_employed += params.years;
-    ctx._source.last_review = params.reviewDate;
+    ctx._source.yearsEmployed += params.years;
+    ctx._source.lastReview = params.reviewDate;
     """)
 {
     Params = new Dictionary<string, object>
@@ -219,7 +219,7 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
 
 // Patch multiple by IDs
 await repository.PatchAsync(new Ids(id1, id2, id3),
-    new ScriptPatch("ctx._source.years_employed++"));
+    new ScriptPatch("ctx._source.yearsEmployed++"));
 ```
 
 **Return values:** `PatchAsync(Id)` returns `Task<bool>`, `PatchAsync(Ids)` and `PatchAllAsync` return `Task<long>`.
@@ -274,7 +274,7 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 | `.Nested(e => e.Field, n => n.Properties(...))` | Nested objects needing independent querying | `nested` |
 | `.Object(e => e.Field, o => o.Properties(...))` | Embedded objects (flattened) | `object` |
 
-`.SetupDefaults()` automatically maps `Id` (keyword), `CreatedUtc` (date), `UpdatedUtc` (date), `IsDeleted` (boolean), and `Version` (keyword) based on which model interfaces are implemented.
+`.SetupDefaults()` maps `Id` (keyword), `CreatedUtc` (date, alias `created`), `UpdatedUtc` (date, alias `updated`) and `IsDeleted` (boolean, alias `deleted`) based on which model interfaces are implemented. It doesn't map `Version`.
 
 ### When to Bump the Index Version
 
@@ -283,7 +283,7 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 - For `Index<T>` / `VersionedIndex<T>`: `ConfigureIndexesAsync` (or the lazy first-write path) calls the PUT Mapping API on the existing index, adding the new field mapping additively.
 - For `DailyIndex<T>` / `MonthlyIndex<T>`: new daily/monthly physical indexes are created on-demand with the full current mapping. **Already-created daily/monthly indexes are NOT updated** -- `DailyIndex.ConfigureAsync` is a no-op.
 
-**Version bump IS required** -- changing an existing field's type or analyzer (e.g., `Text` to `Keyword`). Elasticsearch does not allow in-place type changes. Bump the `VersionedIndex` version to trigger creation of a new index with the correct mapping and automatic reindexing.
+**Version bump IS required** -- changing an existing field's type or analyzer (e.g., `Text` to `Keyword`). Elasticsearch does not allow in-place type changes. Bump the `VersionedIndex` version, then run `configuration.ReindexAsync()`. It creates the new index with the correct mapping and copies the documents.
 
 ### Existing Documents After Adding a New Mapping
 
@@ -305,5 +305,4 @@ For `DailyIndex`/`MonthlyIndex`, you must also apply the mapping to existing phy
 2. Add the mapping in `ConfigureIndexMapping` (choose the correct field type from the table above).
 3. If changing an existing field's mapping, bump the index version and add a reindex script.
 4. If brand-new field, no version bump is needed.
-5. Add to `AllowedQueryFields` / `AllowedAggregationFields` / `AllowedSortFields` if the index restricts those sets.
-6. Decide whether existing documents need to be searchable on the new field immediately. If yes, create a Foundatio migration to backfill.
+5. Decide whether existing documents need to be searchable on the new field immediately. If yes, create a Foundatio migration to backfill.
