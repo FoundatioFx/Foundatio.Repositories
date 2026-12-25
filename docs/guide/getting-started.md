@@ -4,8 +4,8 @@ This guide will help you install Foundatio.Repositories and create your first re
 
 ## Prerequisites
 
-- .NET 8.0 or later
-- Elasticsearch 7.x or 8.x (for the Elasticsearch implementation)
+- .NET 10 or later
+- Elasticsearch 8.x or 9.x
 - Basic understanding of the repository pattern
 
 ## Installation
@@ -68,7 +68,7 @@ Define how your entity is indexed in Elasticsearch:
 ```csharp
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
-using Foundatio.Parsers.ElasticQueries;
+using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 
@@ -165,8 +165,11 @@ Configure the indexes (creates them if they don't exist):
 
 ```csharp
 var config = provider.GetRequiredService<MyElasticConfiguration>();
-await config.ConfigureIndexesAsync();
+await config.ConfigureIndexesAsync(beginReindexingOutdated: false);
+await config.ReindexAsync();
 ```
+
+`ReindexAsync` upgrades indexes when you raise their `version`. It does nothing while they are up to date.
 
 Use the repository:
 
@@ -201,7 +204,11 @@ await repository.RemoveAsync(employee);
 
 ## ASP.NET Core Integration
 
-For ASP.NET Core applications, configure indexes on startup:
+For ASP.NET Core applications, configure indexes on startup with the `Foundatio.Extensions.Hosting` package:
+
+```bash
+dotnet add package Foundatio.Extensions.Hosting
+```
 
 ```csharp
 using Foundatio.Extensions.Hosting.Startup;
@@ -216,7 +223,8 @@ builder.Services.AddSingleton<IEmployeeRepository, EmployeeRepository>();
 builder.Services.AddStartupAction("ConfigureIndexes", async sp =>
 {
     var configuration = sp.GetRequiredService<MyElasticConfiguration>();
-    await configuration.ConfigureIndexesAsync();
+    await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+    await configuration.ReindexAsync();
 });
 
 var app = builder.Build();
@@ -236,10 +244,10 @@ docker run -d --name elasticsearch \
   -p 9200:9200 \
   -e "discovery.type=single-node" \
   -e "xpack.security.enabled=false" \
-  docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+  docker.elastic.co/elasticsearch/elasticsearch:9.5.0
 ```
 
-Or use the provided `docker-compose.yml`:
+Or clone the repository and use its `docker-compose.yml`, which also starts Kibana:
 
 ```bash
 docker compose up -d
