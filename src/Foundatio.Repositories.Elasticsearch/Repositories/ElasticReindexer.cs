@@ -136,14 +136,18 @@ public class ElasticReindexer
                     aliasActions.Add(new JsonObject { ["remove"] = new JsonObject { ["index"] = workItem.OldIndex, ["alias"] = alias } });
 
                     // Add to new index, which keeps its own definition if it already has the alias
-                    var definition = newAliases.GetValueOrDefault(alias, oldDefinition).DeepClone();
+                    var newDefinition = newAliases.GetValueOrDefault(alias, oldDefinition);
+                    if (oldDefinition.Count > 0 && !JsonNode.DeepEquals(newDefinition, oldDefinition))
+                        _logger.LogWarning("Alias {Alias} keeps its definition on {NewIndex}, which replaces the one on {OldIndex}: {OldDefinition}", alias, workItem.NewIndex, workItem.OldIndex, oldDefinition.ToJsonString());
+
+                    var definition = newDefinition.DeepClone();
                     definition["index"] = workItem.NewIndex;
                     definition["alias"] = alias;
                     aliasActions.Add(new JsonObject { ["add"] = definition });
                 }
 
                 string request = new JsonObject { ["actions"] = aliasActions }.ToJsonString();
-                var bulkResponse = await _client.Transport.PostAsync<UpdateAliasesResponse>("/_aliases", PostData.String(request)).AnyContext();
+                var bulkResponse = await _client.Transport.PostAsync<UpdateAliasesResponse>(GetRequestPath("_aliases"), PostData.String(request)).AnyContext();
 
                 if (!bulkResponse.IsValidResponse)
                 {
@@ -535,11 +539,19 @@ public class ElasticReindexer
     }
 
     /// <summary>
+    /// Returns the path as the client builds it for its own requests: without a leading slash, which would drop the path of the node's URL, and with the query string of the client settings.
+    /// </summary>
+    private string GetRequestPath(string path)
+    {
+        return new DefaultRequestParameters().CreatePathWithQueryStrings(path, _client.ElasticsearchClientSettings);
+    }
+
+    /// <summary>
     /// Returns the alias definitions of the index by alias name, or null if they could not be read.
     /// </summary>
     private async Task<Dictionary<string, JsonObject>?> GetIndexAliasesAsync(string index)
     {
-        var aliasesResponse = await _client.Transport.GetAsync<IndexAliasesResponse>($"/{Uri.EscapeDataString(index)}/_alias").AnyContext();
+        var aliasesResponse = await _client.Transport.GetAsync<IndexAliasesResponse>(GetRequestPath($"{Uri.EscapeDataString(index)}/_alias")).AnyContext();
         _logger.LogRequest(aliasesResponse);
 
         if (aliasesResponse.IsValidResponse)

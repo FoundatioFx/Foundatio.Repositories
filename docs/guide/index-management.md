@@ -408,10 +408,11 @@ await configuration.ReindexAsync();
 These rules apply to every index type:
 
 - **Aliases are copied unchanged.** The new index gets the filter, routing, `is_write_index` and `is_hidden` settings exactly as Elasticsearch returns them for the old index.
-- **The new version's definition wins.** If the new index already has an alias of the same name, for example from `ConfigureIndexAliases`, the alias keeps the definition of the new index. Declare the alias there to change its filter with an upgrade.
+- **The new version's definition wins.** If the new index already has an alias of the same name, for example from `ConfigureIndexAliases`, the alias keeps the definition of the new index. If this replaces another filter or other settings, the reindex logs a warning. Declare the alias there to change its filter with an upgrade.
 - **A filter that doesn't fit the new mapping stops the upgrade.** Elasticsearch rejects it, for example when a field with a `prefix` filter becomes a number. The reindex logs an error and stops, and all aliases stay on the old index. The same happens if the aliases of either index can't be read.
+- **A filter on a field that no longer exists doesn't stop it.** Elasticsearch accepts such a filter, which then finds nothing, or everything if it excludes documents. If the new version renames or removes a field that an alias filter uses, declare the alias on the new version.
 
-To continue after a rejected filter, give the new index the same alias with a filter that fits, and run the reindex again. An existing index doesn't get aliases that you declare later, so add the alias with the Elasticsearch update aliases API. While all aliases are still on the old index, you can instead delete the new index, declare the alias, and let the index be created again.
+To continue after a rejected filter, give the new index the same alias with a filter that fits, and run the reindex again. An existing index doesn't get aliases that you declare later, so add the alias with the Elasticsearch update aliases API. While all aliases are still on the old index, you can instead delete the new index, declare the alias, and let the index be created again. Delete it with the Elasticsearch delete index API. Don't call `DeleteAsync` on the index class, which also deletes the old index and its documents.
 
 ### Version Upgrades for Time-Series Indexes (Daily/Monthly)
 
