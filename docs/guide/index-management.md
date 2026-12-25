@@ -1367,6 +1367,7 @@ PUT employees-v1/_settings
 
 - **A write block that you set yourself is removed too.** The reindex can't tell it from one that an interrupted reindex left behind.
 - **Deletes aren't copied.** A document that is deleted from the old index after it was copied is still in the new index. The document counts then differ, so the old index is kept and a warning is logged.
+- **A patch of several documents can miss the switch.** `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read the documents from, not to the alias. If one reads before the alias moves and writes after it, a kept old index accepts the change and the new index doesn't get it. Don't run such patches during a reindex, or run them again afterwards.
 - **An index without sequence numbers (`index.disable_sequence_numbers: true`) must not change during a reindex.** The changes can't be found, so the reindex throws.
 
 ### Unique Index Names
