@@ -201,7 +201,7 @@ public class ElasticReindexer
         // With a start time not everything is copied, or the new index is already in use and also holds other documents.
         bool isDeleted = false;
         if (oldCount is null || oldCount != newCount || skippedCount > 0 || workItem.StartUtc.HasValue)
-            _logger.LogWarning("Keeping old index {OldIndex}, which refuses writes from now on, after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}, Skipped by the script: {SkippedCount}, Only copied changes since: {StartUtc}",
+            _logger.LogWarning("Keeping old index {OldIndex}, which refuses writes from now on, after reindexing to {NewIndex} because they may not hold the same documents. Compare the two before deleting the old one, because documents that were deleted from it may still be in the new index. Old Docs: {OldCount}, New Docs: {NewCount}, Skipped by the script: {SkippedCount}, Only copied changes since: {StartUtc}",
                 workItem.OldIndex, workItem.NewIndex, oldCount, newCount, skippedCount, workItem.StartUtc);
         else if (workItem.DeleteOld)
             isDeleted = await DeleteOldIndexAsync(workItem).AnyContext();

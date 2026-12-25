@@ -493,7 +493,7 @@ The old index for a period is deleted at the very end of *that period's* reindex
 - Every reindex pass completed without failures.
 - Both partitions hold the same number of documents, and no [script skipped documents](#skipping-documents).
 
-If a pass fails or documents are missing from the new partition, the aliases [stay on the old one](#error-handling-during-reindex). Otherwise, if a condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. It still [refuses writes](#going-back-to-the-old-version). This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
+If a pass fails or documents are missing from the new partition, the aliases [stay on the old one](#error-handling-during-reindex). Otherwise, if a condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. It still [refuses writes](#going-back-to-the-old-version). This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. [Compare the two](#deleting-an-old-index-that-was-kept) and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
 #### What actually triggers a reindex
 
@@ -761,7 +761,7 @@ public EmployeeIndex(IElasticConfiguration configuration)
 }
 ```
 
-Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. If documents are missing from the new index, the reindex [throws](#error-handling-during-reindex) and the aliases don't move. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
+Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged. If documents are missing from the new index, the reindex [throws](#error-handling-during-reindex) and the aliases don't move. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
 
 #### Going Back to the Old Version
 
@@ -785,6 +785,31 @@ POST _aliases
 - **Changes since the upgrade are only in `employees-v2`.** Copy the ones you need before you delete it.
 - **Move every alias of the index, with its [settings](#alias-settings-during-an-upgrade).** Repeat both requests for each partition of a time-series index.
 - **Delete `employees-v2` before you upgrade again.** Otherwise it keeps the documents that you deleted in the meantime. Use the Elasticsearch API, because `DeleteAsync()` of the index class also deletes `employees-v1`.
+
+#### Deleting an old index that was kept
+
+Compare the two indexes before you delete the old one, also if you kept it on purpose with `DiscardIndexesOnReindex = false`. This query lists the documents that only one of them has. It needs Elasticsearch 8.14 or later:
+
+```json
+POST _query?format=txt
+{
+  "query": "FROM employees-v1, employees-v2 METADATA _index, _id | WHERE createdUtc >= \"2025-01-01\" AND createdUtc < \"2026-01-01\" | STATS indexes = VALUES(_index) BY _id | WHERE MV_COUNT(indexes) == 1 | LIMIT 10000"
+}
+```
+
+Run it once for each date range. Elasticsearch keeps every id of the range in memory, so a large range fails with a `circuit_breaking_exception`, and it returns at most 10,000 rows. Use a field that never changes, such as `createdUtc`. Otherwise the two versions of a document can be in different ranges. A small index doesn't need the `WHERE createdUtc` part.
+
+- **Only in the new index:** documents created after the aliases moved belong there. Unless you wrote to the new index yourself, older ones were deleted from the old index and the delete was not copied. Remove them with the repository. Without the old index you can't tell which documents these are.
+- **Only in the old index:** the document was not copied, a reindex script skipped it, or it was deleted from the new index after the aliases moved. If it is missing, copy it by its id. If the version has reindex scripts, add them to the request:
+
+```json
+POST _reindex
+{
+  "conflicts": "proceed",
+  "source": { "index": "employees-v1", "query": { "ids": { "values": ["<id>", "<id>"] } } },
+  "dest": { "index": "employees-v2", "op_type": "create" }
+}
+```
 
 ### Reindex Progress Monitoring
 
