@@ -558,7 +558,7 @@ catch (VersionConflictDocumentException ex)
 
 All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConflictDocumentException` (HTTP 409). Other Elasticsearch errors produce a `DocumentException`.
 
-`PatchAsync(ids)` throws one exception after it has patched the documents it can. It is a `DocumentNotFoundException` only when every failed ID is missing. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind.
+`PatchAsync(ids)` throws one exception after it has patched the documents it can. It is a `DocumentNotFoundException` only when every failed ID is missing. `Ids` then holds the missing IDs, and `Id` is only set when there is exactly one. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind.
 
 | Patch Type | 404 (Not Found) | 409 (Version Conflict) | Notes |
 |------------|-----------------|------------------------|-------|
