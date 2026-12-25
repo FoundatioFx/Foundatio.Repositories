@@ -1034,17 +1034,15 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task SaveAsync_WithVersionCheckOption_ChecksOnlyWhenTrue()
+    public async Task SaveAsync_WithSkipVersionCheck_OverwritesNewerDocument()
     {
         // Arrange
         var employee = await _repository.AddAsync(NewEmployee("one"));
         employee.Version = "1:9999";
 
         // Act & Assert
-#pragma warning disable CS0618 // Obsolete, but it still has to do what its parameter says.
-        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee, o => o.VersionCheck(true)));
-        await _repository.SaveAsync(employee, o => o.VersionCheck(false));
-#pragma warning restore CS0618
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee));
+        await _repository.SaveAsync(employee, o => o.SkipVersionCheck());
     }
 
     [Fact]
