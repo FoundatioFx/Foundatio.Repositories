@@ -435,7 +435,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         PatchTarget? rejected = null;
         foreach (var batch in targets.Chunk(batchSize))
         {
-            // Elasticsearch is still overloaded, and each of the other batches would wait just as long.
+            // Elasticsearch is still overloaded or the index is still blocked, and each of the other batches would wait just as long.
             if (rejected is not null)
             {
                 Array.ForEach(batch, t => t.Result = rejected.Result);
@@ -444,7 +444,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             // Report each attempt, so an exception in a later one doesn't hide what is already written.
             await PatchWithRetriesAsync(batch, operation, options, onPatchedAsync).AnyContext();
-            rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected);
+            rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
         }
     }
 
@@ -519,13 +519,16 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// <summary>Makes one attempt to patch the documents. Returns one result per document, in order.</summary>
     private async Task<WriteResult[]> SendPatchAsync(IReadOnlyList<PatchTarget> targets, IPatchOperation operation, ICommandOptions options)
     {
-        WriteResult[] results;
-        if (UsesUpdateApi(operation))
-            results = await UpdateDocumentsAsync(targets, operation, options).AnyContext();
-        else if (operation is ScriptPatch script)
-            results = [await UpdateDocumentByQueryAsync(targets.Single(), script, options).AnyContext()];
-        else
-            results = await ReadPatchAndIndexAsync(targets, operation, options).AnyContext();
+        var results = await SendWriteAsync(targets.Count, async () =>
+        {
+            if (UsesUpdateApi(operation))
+                return await UpdateDocumentsAsync(targets, operation, options).AnyContext();
+
+            if (operation is ScriptPatch script)
+                return [await UpdateDocumentByQueryAsync(targets.Single(), script, options).AnyContext()];
+
+            return await ReadPatchAndIndexAsync(targets, operation, options).AnyContext();
+        }).AnyContext();
 
         await InvalidateFailedPatchesAsync(targets.Where((_, i) => results[i].IsStoredDocumentUnknown).ToList()).AnyContext();
         return results;
@@ -632,7 +635,18 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             Docs = targets.Select(t => new MultiGetOperation(t.Id.Value) { Index = t.Index, Routing = t.Id.Routing is null ? null : new Elastic.Clients.Elasticsearch.Routing(t.Id.Routing) }).ToList()
         };
-        var getResponse = await _client.MultiGetAsync<T>(getRequest).AnyContext();
+
+        MultiGetResponse<T> getResponse;
+        try
+        {
+            getResponse = await _client.MultiGetAsync<T>(getRequest).AnyContext();
+        }
+        catch (UnexpectedTransportException ex)
+        {
+            // The connection dropped in the middle of the answer. Nothing was written, so it is safe to read again.
+            return Enumerable.Repeat(new WriteResult(WriteStatus.Rejected, ex.Message, ex), targets.Count).ToArray();
+        }
+
         _logger.LogRequest(getResponse, options.GetQueryLogLevel());
 
         if (WriteResult.GetFailure(getResponse, getResponse.Docs?.Count, targets.Count) is { } failure)

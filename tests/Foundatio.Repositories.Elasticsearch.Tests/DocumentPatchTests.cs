@@ -400,9 +400,10 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(PatchType.Action, false)]
-    [InlineData(PatchType.Script, true)]
-    public async Task PatchAsync_WhenStillRejectedAfterRetries_DoesNotSendTheRest(PatchType patchType, bool usePipeline)
+    [InlineData(PatchType.Action, false, 429, "es_rejected_execution_exception", "queue full")]
+    [InlineData(PatchType.Script, true, 429, "es_rejected_execution_exception", "queue full")]
+    [InlineData(PatchType.Action, false, 403, "cluster_block_exception", "blocked by: [FORBIDDEN/8/index write (api)];")]
+    public async Task PatchAsync_WhenStillRejectedAfterRetries_DoesNotSendTheRest(PatchType patchType, bool usePipeline, int status, string type, string reason)
     {
         // Arrange
         IRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
@@ -410,7 +411,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var employees = NewEmployees(3);
         await repository.AddAsync(employees, o => o.ImmediateConsistency());
         int requestsBefore = _invoker.CountRequests(HttpMethod.POST, path);
-        _invoker.Respond(HttpMethod.POST, path, 429, """{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":429}""", count: 2);
+        _invoker.Respond(HttpMethod.POST, path, status, $$"""{"error":{"type":"{{type}}","reason":"{{reason}}"},"status":{{status}}}""", count: 2);
 
         // Act
         var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.Retry(1).PageLimit(1)));
@@ -445,6 +446,37 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal("applied", (await repository.GetByIdAsync(employees[0].Id, o => o.Cache()))?.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, false, 1)]
+    [InlineData(PatchType.Json, false, 1)]
+    [InlineData(PatchType.Partial, false, 1)]
+    [InlineData(PatchType.Script, false, 1)]
+    [InlineData(PatchType.Script, true, 1)]
+    [InlineData(PatchType.Action, false, 2)]
+    [InlineData(PatchType.Json, false, 2)]
+    [InlineData(PatchType.Partial, false, 2)]
+    [InlineData(PatchType.Script, false, 2)]
+    [InlineData(PatchType.Script, true, 2)]
+    public async Task PatchAsync_WhenConnectionDropsInTheAnswer_PatchesOnceAndInvalidatesCache(PatchType patchType, bool usePipeline, int count)
+    {
+        // Arrange
+        IRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
+        string path = usePipeline ? "/_update_by_query" : "/_bulk";
+        var employees = NewEmployees(count);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency().Cache());
+        int requestsBefore = _invoker.CountRequests(HttpMethod.POST, path);
+        _notified.Clear();
+        _invoker.DropResponse(HttpMethod.POST, path);
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(repository, employees, Set(patchType, "name", "patched")));
+
+        // Assert: update by query sends one request per ID, and only the first answer is lost
+        Assert.Equal(usePipeline ? count : 1, _invoker.CountRequests(HttpMethod.POST, path) - requestsBefore);
+        Assert.Equal(usePipeline ? count - 1 : 0, _notified.Count);
+        Assert.All(await repository.GetByIdsAsync(GetIds(employees), o => o.Cache()), e => Assert.Equal("patched", e.Name));
     }
 
     [Theory]
@@ -499,13 +531,18 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     [InlineData(2, 502)]
     [InlineData(1, 200)]
     [InlineData(2, 200)]
-    public async Task PatchAsync_WhenReadFails_Retries(int count, int statusCode)
+    [InlineData(1, null)]
+    [InlineData(2, null)]
+    public async Task PatchAsync_WhenReadFails_Retries(int count, int? statusCode)
     {
         // Arrange
         var employees = NewEmployees(count);
         await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
         var errors = employees.Select(e => $$"""{"_index":"employees","_id":"{{e.Id}}","error":{"type":"no_shard_available_action_exception","reason":"no shard"} }""");
-        _invoker.Respond(HttpMethod.POST, "/_mget", statusCode, statusCode is 200 ? $$"""{"docs":[{{String.Join(",", errors)}}]}""" : "{}");
+        if (statusCode is null)
+            _invoker.DropResponse(HttpMethod.POST, "/_mget");
+        else
+            _invoker.Respond(HttpMethod.POST, "/_mget", statusCode.Value, statusCode is 200 ? $$"""{"docs":[{{String.Join(",", errors)}}]}""" : "{}");
 
         // Act
         await PatchAsync(_employeeRepository, employees, new ActionPatch<Employee>(e => e.Age++));
@@ -795,13 +832,19 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     [InlineData(PatchType.Script, 2, 429)]
     [InlineData(PatchType.Action, 1, 503)]
     [InlineData(PatchType.Action, 2, 503)]
+    [InlineData(PatchType.Action, 1, 403)]
+    [InlineData(PatchType.Script, 1, 403)]
+    [InlineData(PatchType.Action, 2, 403)]
+    [InlineData(PatchType.Script, 2, 403)]
     public async Task PatchAsync_WhenRejected_Retries(PatchType patchType, int count, int statusCode)
     {
         // Arrange
-        string rejected = $$"""{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":{{statusCode}}}""";
+        string rejected = statusCode is 403
+            ? """{"error":{"type":"cluster_block_exception","reason":"blocked by: [FORBIDDEN/8/index write (api)];"},"status":403}"""
+            : $$"""{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":{{statusCode}}}""";
         var employees = NewEmployees(count);
         await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
-        if (patchType is PatchType.Action or PatchType.Json)
+        if (statusCode is not 403 && patchType is (PatchType.Action or PatchType.Json))
             _invoker.Respond(HttpMethod.POST, "/_mget", statusCode, rejected);
         _invoker.Respond(HttpMethod.POST, "/_bulk", statusCode, rejected);
 

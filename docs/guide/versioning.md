@@ -123,7 +123,7 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID**: documents rejected with 429 or 503, or because the index is blocked for writes and no version is checked. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID**: documents rejected with 429 or 503, or because the index is blocked for writes (unless a save or remove checks the version). Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
 - **JsonPatch, ActionPatch and pipeline Partial patches by ID**: version conflicts and failed reads too. The documents that failed are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
 - **ScriptPatch with a default pipeline**: version conflicts, with the same default, delay and time limit. The index is refreshed first, because update-by-query finds the document by searching.
