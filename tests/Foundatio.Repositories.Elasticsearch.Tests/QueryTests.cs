@@ -2093,19 +2093,24 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.Equal(typeof(AgeQuery), queryType);
     }
 
-    [Fact]
-    public async Task PatchAllAsync_WithSystemFilterAndCache_InvalidatesCacheWithSystemFilterConditions()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WithSystemFilterAndCache_InvalidateCacheWithSystemFilterConditions(bool remove)
     {
         // Arrange
         var (both, _, _) = await AddSystemFilterEmployeesAsync();
         var repository = new QueryInvalidationEmployeeRepository(_configuration);
+        var query = new RepositoryQuery<Employee>().Id(both.Id).SystemFilter(new CompanySystemFilter(both.CompanyId));
+        var options = new CommandOptions<Employee>().ImmediateConsistency();
 
         // Act
-        long patched = await repository.PatchAllAsync(q => q.Id(both.Id).SystemFilter(new CompanySystemFilter(both.CompanyId)),
-            new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+        long changed = remove
+            ? await repository.RemoveAllAsync(query, options.Cache(false))
+            : await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), options);
 
         // Assert
-        Assert.Equal(1, patched);
+        Assert.Equal(1, changed);
         Assert.Equal(both.CompanyId, Assert.Single(repository.InvalidatedConditions).Value);
     }
 
