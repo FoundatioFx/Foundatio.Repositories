@@ -401,6 +401,8 @@ If an instance crashes mid-reindex, the lock is never explicitly released — it
 
 `ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again (`ReindexAsync` creates a deleted new index with its mappings, a queued work item fails without it), unless the message says that the aliases have moved or may have moved. In that case the old index is kept, running it again copies nothing, and the documents changed since the time in the message have to be copied by hand (`_reindex` with `op_type: create`, then compare the ones in both). Rejected documents are recorded in `{newIndex}-error`.
 
+A pass that fails only because of load is copied again from the beginning, up to 3 times (about 5, 10 and 20 seconds apart). That means a task error of type `es_rejected_execution_exception` or `circuit_breaking_exception`, or status 429/503 for every failed document. On ES 9.5 a search that fails on some shards is an error too; every entry in its `failed_shards` has to be one of those types. Only the last attempt's failures are recorded. This applies to the first pass and to the catch-up before the alias moves, which looks up the changes again each time. Passes that write to an index in use are never repeated, because newer documents could be overwritten: those after the alias moved, and all passes of a work item with a `StartUtc` whose alias had already moved.
+
 ### Catch-Up
 
 More passes copy documents that were added or updated during the first: one before the alias moves, and up to five after it, a second apart, until the old index stops changing. If it changed again right before it would be deleted, it is kept with a warning. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
@@ -489,5 +491,6 @@ public class EmployeeIndex : VersionedIndex<Employee>
 | Error | `Error getting task status while reindexing: {OldIndex} -> {NewIndex}` | Task status poll failed (e.g. `es_rejected_execution_exception` from indexing pressure); retried with exponential backoff (1s, doubling, capped at 30s) |
 | Warning | `Keeping old index {OldIndex} after reindexing to {NewIndex} because it may hold changes that were not copied.` | The new index is in use. Compare the two, then delete the old index yourself |
 | Warning | `Canceling reindex task {ReindexTaskId} because it still writes to {NewIndex}` | An earlier reindex stopped before its Elasticsearch task did |
+| Warning | `Elasticsearch throttled the reindex {OldIndex} -> {NewIndex}, copying again in {Delay}` | The pass failed only because of load. If it happens often, lower `ReindexBatchSize` or `ReindexRequestsPerSecond` |
 
 DailyIndex never emits mapping errors from the built-in configuration path (since `ConfigureAsync` is a no-op).

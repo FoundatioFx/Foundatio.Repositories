@@ -36,6 +36,7 @@ public class ElasticReindexer
     private readonly IResiliencePolicy _resiliencePolicy;
     private const string ID_FIELD = "id";
     private const int MAX_STATUS_FAILS = 10;
+    private const int MAX_THROTTLE_RETRIES = 3;
     private const int MAX_LAST_PASSES = 5;
     private const int CHANGES_PAGE_SIZE = 10_000;
 
@@ -80,7 +81,8 @@ public class ElasticReindexer
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
     /// if it is set. A warning is logged if the old index still changes after that or the number of copied documents doesn't
     /// match, and the old index is then never deleted. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex,
-    /// unless the aliases have already moved.
+    /// unless the aliases have already moved. If Elasticsearch rejects a pass only because of load, it is repeated up to 3 times,
+    /// but only while the aliases don't point to the new index yet.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
     /// Documents may be missing from the new index. Unless the message says that the aliases have moved or may have moved, they still point to the
@@ -137,11 +139,13 @@ public class ElasticReindexer
 
         var firstPassState = await GetWriteStateAsync(workItem).AnyContext();
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
-        var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 85, workItem.StartUtc.HasValue ? CreateRangeQuery(workItem.TimestampField, workItem.StartUtc.Value) : null).AnyContext();
+        var firstPassQuery = workItem.StartUtc.HasValue ? CreateRangeQuery(workItem.TimestampField, workItem.StartUtc.Value) : null;
+        var firstPassResult = await RepeatWhileThrottledAsync(workItem, progressCallbackAsync, new ReindexPass(0, 85, CanRepeat: !isNewIndexInUse),
+            pass => InternalReindexAsync(workItem, progressCallbackAsync, pass, firstPassQuery)).AnyContext();
 
         // Catch up before moving the aliases so that the new index isn't missing the writes made during the first pass.
-        var catchUpState = await GetWriteStateAsync(workItem).AnyContext();
-        await CopyChangesAsync(workItem, progressCallbackAsync, 85, 90, firstPassState, catchUpState).AnyContext();
+        var catchUpState = await RepeatWhileThrottledAsync(workItem, progressCallbackAsync, new ReindexPass(85, 90, CanRepeat: !isNewIndexInUse),
+            pass => CatchUpAsync(workItem, progressCallbackAsync, pass, firstPassState)).AnyContext();
 
         // Once the new index is in use it also holds other documents, so its count doesn't tell what was copied.
         await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
@@ -160,6 +164,43 @@ public class ElasticReindexer
     }
 
     /// <summary>
+    /// Runs a pass and, if it can be repeated, runs it again when Elasticsearch rejected it only because of load.
+    /// </summary>
+    private async Task<T> RepeatWhileThrottledAsync<T>(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, Func<ReindexPass, Task<T>> copyAsync)
+    {
+        for (int retry = 1; pass.CanRepeat && retry <= MAX_THROTTLE_RETRIES; retry++)
+        {
+            try
+            {
+                return await copyAsync(pass).AnyContext();
+            }
+            catch (ReindexThrottledException ex)
+            {
+                var delay = GetRetryDelay(retry, TimeSpan.FromSeconds(5));
+                _logger.LogWarning("Elasticsearch throttled the reindex {OldIndex} -> {NewIndex}, copying again in {Delay} (retry {Retry} of {MaxRetries}): {Reason}",
+                    workItem.OldIndex, workItem.NewIndex, delay, retry, MAX_THROTTLE_RETRIES, ex.Message);
+                await Task.Delay(delay, _timeProvider).AnyContext();
+            }
+
+            // This throws if the lock was lost or the caller wants to stop.
+            await progressCallbackAsync(pass.StartProgress, "Copying again because Elasticsearch was overloaded").AnyContext();
+        }
+
+        return await copyAsync(pass with { CanRepeat = false }).AnyContext();
+    }
+
+    /// <summary>
+    /// Copies what changed in the old index since the first pass began. Returns how far the old index had been written when the
+    /// changes were looked up. A repeated catch-up looks them up again, so that less is left to copy after the aliases have moved.
+    /// </summary>
+    private async Task<WriteState> CatchUpAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, WriteState firstPassState)
+    {
+        var catchUpState = await GetWriteStateAsync(workItem).AnyContext();
+        await CopyChangesAsync(workItem, progressCallbackAsync, pass, firstPassState, catchUpState).AnyContext();
+        return catchUpState;
+    }
+
+    /// <summary>
     /// Copies what the old index accepted before its aliases moved and then deletes it, if requested and nothing was missed.
     /// </summary>
     private async Task CopyLastChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState firstPassState, WriteState catchUpState, long? copiedCount)
@@ -172,7 +213,7 @@ public class ElasticReindexer
                 var currentState = await GetWriteStateAsync(workItem).AnyContext();
                 if (currentState.GetShardsChangedSince(copiedState).Any())
                 {
-                    copiedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, copiedState, currentState).AnyContext();
+                    copiedCount += await CopyChangesAsync(workItem, progressCallbackAsync, new ReindexPass(92, 96), copiedState, currentState).AnyContext();
                     copiedState = currentState;
                 }
                 else if (pass > 0 || !currentState.GetShardsChangedSince(firstPassState).Any())
@@ -222,7 +263,7 @@ public class ElasticReindexer
     /// Copies the documents that changed in the old index between the two states and returns how many of them are new.
     /// Unlike timestamps and ids, sequence numbers also reveal late writes and updates, but not deletes.
     /// </summary>
-    private async Task<long> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, WriteState before, WriteState after)
+    private async Task<long> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, WriteState before, WriteState after)
     {
         long created = 0;
         foreach (int shard in after.GetShardsChangedSince(before))
@@ -235,7 +276,7 @@ public class ElasticReindexer
                     break;
 
                 var query = new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(changes.Select(c => c.Id)) };
-                var result = await InternalReindexAsync(workItem, progressCallbackAsync, startProgress, endProgress, query).AnyContext();
+                var result = await InternalReindexAsync(workItem, progressCallbackAsync, pass, query).AnyContext();
                 created += result.Created;
                 copiedSequenceNumber = changes.Last().SeqNo!.Value;
             }
@@ -288,7 +329,7 @@ public class ElasticReindexer
         }
     }
 
-    private async Task<TaskReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, Query? query)
+    private async Task<TaskReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, ReindexPass pass, Query? query)
     {
         var taskId = await StartReindexTaskAsync(workItem, query).AnyContext();
         _logger.LogInformation("Reindex Task Id: {ReindexTaskId}", taskId.FullyQualifiedId);
@@ -296,7 +337,7 @@ public class ElasticReindexer
         TaskWithReindexResponse task;
         try
         {
-            task = await WaitForReindexTaskAsync(workItem, taskId, progressCallbackAsync, startProgress, endProgress).AnyContext();
+            task = await WaitForReindexTaskAsync(workItem, taskId, progressCallbackAsync, pass.StartProgress, pass.EndProgress).AnyContext();
         }
         catch (Exception)
         {
@@ -304,12 +345,17 @@ public class ElasticReindexer
             throw;
         }
 
+        bool isThrottled = IsThrottled(task);
+        if (isThrottled && pass.CanRepeat)
+            throw new ReindexThrottledException(task.Error?.Reason ?? task.Response?.Failures?.First().Message);
+
+        string advice = isThrottled ? $". Elasticsearch throttled the reindex. If it is overloaded, use a lower {nameof(workItem.ReindexBatchSize)} or {nameof(workItem.ReindexRequestsPerSecond)}" : String.Empty;
         if (task.Error is not null)
         {
             // If a shard can't be read, the error only says that some shards failed.
             string? cause = (task.Error.CausedBy ?? task.Error.FailedShards?.FirstOrDefault()?.Reason)?.Reason;
             _logger.LogError("Error reindex: {Type}, {Reason}, Cause: {CausedBy} Stack: {Stack}", task.Error.Type, task.Error.Reason, cause, String.Join("\r\n", task.Error.ScriptStack ?? []));
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{task.Error.Type}: {task.Error.Reason} {cause}".TrimEnd());
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{task.Error.Type}: {task.Error.Reason} {cause}".TrimEnd() + advice);
         }
 
         if (task.Response is null)
@@ -317,8 +363,16 @@ public class ElasticReindexer
 
         if (task.Response.Failures is { Count: > 0 } failures)
         {
-            await RecordFailuresAsync(workItem, failures).AnyContext();
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}");
+            try
+            {
+                await RecordFailuresAsync(workItem, failures).AnyContext();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error recording the documents that could not be copied to {NewIndex}: {Message}", workItem.NewIndex, ex.Message);
+            }
+
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}{advice}");
         }
 
         // A canceled or timed out task also completes, without reporting an error.
@@ -327,6 +381,23 @@ public class ElasticReindexer
 
         return task.Response;
     }
+
+    /// <summary>
+    /// Returns true if Elasticsearch rejected the reindex only because of load, or because its disk is full.
+    /// </summary>
+    private static bool IsThrottled(TaskWithReindexResponse task)
+    {
+        // A bulk or search request that is rejected as a whole fails the task and isn't listed as a failure.
+        if (task.Error is { FailedShards: { Count: > 0 } failedShards })
+            return failedShards.All(s => IsThrottled(s.Reason?.Type));
+
+        if (task.Error is not null)
+            return IsThrottled(task.Error.CausedBy?.Type ?? task.Error.Type);
+
+        return task.Response is { Canceled: null, TimedOut: false, Failures: { Count: > 0 } failures } && failures.All(f => f.Status is 429 or 503);
+    }
+
+    private static bool IsThrottled(string? errorType) => errorType is "es_rejected_execution_exception" or "circuit_breaking_exception";
 
     /// <summary>
     /// Starts a copy. This is only tried again if Elasticsearch refused the request or never received it. Without a clear answer the
@@ -577,7 +648,12 @@ public class ElasticReindexer
 
         // Let Elasticsearch generate the id, because documents with a different routing can share one.
         string errorIndex = $"{workItem.NewIndex}-error";
-        var indexResponse = await _client.IndexAsync(new IndexRequest<object>(errorDocument, errorIndex, null)).AnyContext();
+        var request = new IndexRequest<object>(errorDocument, errorIndex, null)
+        {
+            // A buffered request would be logged, including the document.
+            RequestConfiguration = new RequestConfiguration { DisableDirectStreaming = false }
+        };
+        var indexResponse = await _client.IndexAsync(request).AnyContext();
         if (indexResponse.IsValidResponse)
             _logger.LogRequest(indexResponse);
         else
@@ -815,32 +891,28 @@ public class ElasticReindexer
         return startProgress + (int)((100 * (double)completed / total) * (((double)endProgress - startProgress) / 100));
     }
 
-    private static readonly Func<int, TimeSpan> _statusRetryExponentialDelay = ResiliencePolicy.ExponentialDelay(TimeSpan.FromSeconds(1));
-    private static readonly TimeSpan _maxStatusRetryDelay = TimeSpan.FromSeconds(30);
-
-    // Any attempt count at or beyond this already saturates the exponential delay past _maxStatusRetryDelay
-    // (2^(6-1) = 32s > 30s cap), so clamping here is purely overflow-safety headroom for Math.Pow, not a
-    // behavioral limit. It intentionally isn't tied to MAX_STATUS_FAILS - those are separate concerns that
-    // happen to share the same value today.
-    private const int MaxAttemptsForDelayCalculation = 10;
+    private static readonly TimeSpan _maxRetryDelay = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Computes the backoff delay before retrying a failed task status check, e.g. after Elasticsearch
-    /// rejects the request due to indexing pressure (HTTP 429). Grows exponentially starting at 1 second,
-    /// caps at 30 seconds so repeated failures don't hammer a struggling cluster, and applies +/-25% jitter
-    /// (matching <see cref="ResiliencePolicy"/>'s own jitter formula) so multiple reindex operations failing
-    /// at the same time due to a cluster-wide condition don't retry in lockstep.
+    /// rejects the request due to indexing pressure (HTTP 429), starting at 1 second.
     /// </summary>
-    internal static TimeSpan GetStatusRetryDelay(int failedAttempts)
+    internal static TimeSpan GetStatusRetryDelay(int failedAttempts) => GetRetryDelay(failedAttempts, TimeSpan.FromSeconds(1));
+
+    /// <summary>
+    /// Doubles the delay with every failed attempt up to 30 seconds so repeated failures don't hammer a struggling
+    /// cluster, and applies +/-25% jitter so multiple reindex operations failing at the same time due to a
+    /// cluster-wide condition don't retry in lockstep.
+    /// </summary>
+    private static TimeSpan GetRetryDelay(int failedAttempts, TimeSpan firstDelay)
     {
-        int clampedAttempts = Math.Clamp(failedAttempts, 1, MaxAttemptsForDelayCalculation);
-        var delay = _statusRetryExponentialDelay(clampedAttempts);
+        double maxSeconds = _maxRetryDelay.TotalSeconds;
+        double seconds = Math.Min(firstDelay.TotalSeconds * Math.Pow(2, Math.Max(failedAttempts, 1) - 1), maxSeconds);
 
-        double offset = delay.TotalMilliseconds * 0.25;
-        double jitteredMilliseconds = delay.TotalMilliseconds + (delay.TotalMilliseconds * 0.5 * Random.Shared.NextDouble() - offset);
-        delay = TimeSpan.FromMilliseconds(Math.Max(0, jitteredMilliseconds));
-
-        return delay > _maxStatusRetryDelay ? _maxStatusRetryDelay : delay;
+        // The upper bound is limited before picking a delay, because limiting the result would make all late delays the same.
+        double shortest = seconds * 0.75;
+        double longest = Math.Min(seconds * 1.25, maxSeconds);
+        return TimeSpan.FromSeconds(shortest + (longest - shortest) * Random.Shared.NextDouble());
     }
 
     private static readonly TimeSpan DefaultNoProgressTimeout = TimeSpan.FromMinutes(10);
@@ -881,6 +953,13 @@ public class ElasticReindexer
         var throttledTimeout = TimeSpan.FromSeconds(throttledTimeoutSeconds);
         return throttledTimeout > DefaultNoProgressTimeout ? throttledTimeout : DefaultNoProgressTimeout;
     }
+
+    /// <param name="StartProgress">The progress to report when the pass starts.</param>
+    /// <param name="EndProgress">The progress to report when the pass has finished.</param>
+    /// <param name="CanRepeat">Whether to throw a <see cref="ReindexThrottledException"/> on load. Must be false if the new index may be in use, because copying again could replace newer documents.</param>
+    private record ReindexPass(int StartProgress, int EndProgress, bool CanRepeat = false);
+
+    private sealed class ReindexThrottledException(string? reason) : Exception(reason);
 
     private record WriteState(DateTime Time, IReadOnlyList<ShardWriteState> Shards)
     {

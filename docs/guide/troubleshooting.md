@@ -394,6 +394,12 @@ ReindexRequestsPerSecond = 500; // default: unlimited
 
 See [Throttling Reindex Load](./index-management.md#throttling-reindex-load) for more on both properties. Reindex task-status polling also backs off automatically (starting at 1 second, doubling up to a 30 second cap, with +/-25% jitter) after this library's fix for this exact scenario, so transient rejections while polling no longer retry in a tight loop or in lockstep with other reindex operations hitting the same cluster-wide condition.
 
+Elasticsearch retries rejected documents itself for about a minute. If a copy still fails only because of load, the library waits about 5, 10 and then 20 seconds and copies again, up to 3 times. That is the case when the whole task was rejected (`es_rejected_execution_exception` or `circuit_breaking_exception`) or when every failed document has the status `429` or `503`. Each attempt starts from the beginning, so the reported progress goes back, and logs a warning that starts with `Elasticsearch throttled the reindex`. If the last attempt fails too, the `ReindexIncompleteException` names the two settings above, and only the failures of that attempt are added to the error index. Any other failure, such as a mapping error, fails the reindex at once.
+
+Only the first pass and the catch-up before the alias moves are repeated. Once the new index is in use, copying again could overwrite newer documents. The passes after the alias has moved therefore fail at once, and so does every pass of a `ReindexWorkItem` with a `StartUtc` whose alias had already moved. The request that starts a pass is different: if it never reaches Elasticsearch, or Elasticsearch refuses it with `429` or `503`, nothing was copied, so it is sent again in every pass. See [Error Handling During Reindex](./index-management.md#error-handling-during-reindex) for how to copy the missing documents.
+
+Elasticsearch also reports a full disk (flood-stage watermark) as `429`. In that case, free up disk space instead of lowering the settings.
+
 If you configure a low `ReindexRequestsPerSecond` to work around this, note that the reindex's stall-detection timeout (10 minutes by default) automatically extends to accommodate the resulting longer pause between batches, so throttling to avoid indexing pressure rejections won't itself cause the reindex to be cancelled as falsely "stalled."
 
 ## Notification Issues

@@ -7,6 +7,7 @@ using Elastic.Clients.Elasticsearch;
 using Elastic.Transport;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Resilience;
+using Microsoft.Extensions.Logging;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
 
@@ -24,6 +25,7 @@ internal sealed class StubElasticsearch : IRequestInvoker
     public const string Rejection = """{ "error": { "type": "es_rejected_execution_exception", "reason": "rejected execution" }, "status": 429 }""";
 
     private readonly InMemoryRequestInvoker _responseFactory = new();
+    private readonly ImmediateTimeProvider _timeProvider = new();
     private readonly Dictionary<string, (int StatusCode, string Body)> _responses = new()
     {
         ["GET /_alias/alias"] = (200, """{ "old": { "aliases": { "alias": {} } } }"""),
@@ -43,7 +45,10 @@ internal sealed class StubElasticsearch : IRequestInvoker
         ["POST /_aliases"] = (200, """{ "acknowledged": true }"""),
         ["POST /old/_count"] = (200, """{ "count": 10, "_shards": { "total": 1, "successful": 1, "failed": 0 } }"""),
         ["POST /new/_count"] = (200, """{ "count": 10, "_shards": { "total": 1, "successful": 1, "failed": 0 } }"""),
-        ["DELETE /old"] = (200, """{ "acknowledged": true }""")
+        ["DELETE /old"] = (200, """{ "acknowledged": true }"""),
+        ["HEAD /new-error"] = (404, ""),
+        ["PUT /new-error"] = (200, """{ "acknowledged": true, "shards_acknowledged": true, "index": "new-error" }"""),
+        ["POST /new-error/_doc"] = (201, """{ "_index": "new-error", "_id": "a", "_version": 1, "result": "created", "_shards": { "total": 1, "successful": 1, "failed": 0 }, "_seq_no": 0, "_primary_term": 1 }""")
     };
 
     public (int StatusCode, string Body) this[string request] { get => _responses[request]; set => _responses[request] = value; }
@@ -52,6 +57,10 @@ internal sealed class StubElasticsearch : IRequestInvoker
     /// <summary>The error of the next request to start a reindex, which then isn't answered.</summary>
     public Exception? ReindexError { get; set; }
     public List<string> Requests { get; } = [];
+
+    /// <summary>How long the reindexer waited each time. The waits end immediately.</summary>
+    public List<TimeSpan> Delays => _timeProvider.Delays;
+
     public ResponseFactory ResponseFactory => _responseFactory.ResponseFactory;
 
     /// <summary>The statistics of the old index after a write with this sequence number.</summary>
@@ -62,15 +71,15 @@ internal sealed class StubElasticsearch : IRequestInvoker
 
     /// <summary>The search result for a document that was written with this sequence number.</summary>
     public static string CreateChange(long sequenceNumber) =>
-        $$"""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [{ "_index": "old", "_id": "{{sequenceNumber}}", "_seq_no": {{sequenceNumber}}, "_primary_term": 1 }] } }""";
+        $$"""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [{ "_index": "old", "_id": "{{sequenceNumber}}", "_seq_no": {{sequenceNumber}}, "_primary_term": 1, "_source": { "name": "confidential" } }] } }""";
 
-    public ElasticReindexer CreateReindexer()
+    public ElasticReindexer CreateReindexer(ILogger? logger = null)
     {
-        // Two nodes, because the client only repeats requests on another node.
+        // Two nodes, because the client only repeats requests on another node. Buffered requests show up in the log if they are logged.
         var nodes = new StaticNodePool([new Uri("http://localhost:9200"), new Uri("http://localhost:9201")]);
-        var client = new ElasticsearchClient(new ElasticsearchClientSettings(nodes, this).DisablePing());
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(nodes, this).DisablePing().DisableDirectStreaming());
         var resiliencePolicyProvider = new ResiliencePolicyProvider().WithPolicy<ElasticReindexer>(p => p.WithMaxAttempts(2).WithDelay(TimeSpan.Zero));
-        return new ElasticReindexer(client, new Foundatio.Serializer.SystemTextJsonSerializer(), new ImmediateTimeProvider(), resiliencePolicyProvider);
+        return new ElasticReindexer(client, new Foundatio.Serializer.SystemTextJsonSerializer(), _timeProvider, resiliencePolicyProvider, logger);
     }
 
     public Task<TResponse> RequestAsync<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData, CancellationToken cancellationToken = default) where TResponse : TransportResponse, new()
@@ -102,8 +111,14 @@ internal sealed class StubElasticsearch : IRequestInvoker
 /// </summary>
 internal sealed class ImmediateTimeProvider : TimeProvider
 {
+    public List<TimeSpan> Delays { get; } = [];
+
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
-        return base.CreateTimer(callback, state, dueTime > TimeSpan.Zero ? TimeSpan.Zero : dueTime, period);
+        if (dueTime <= TimeSpan.Zero)
+            return base.CreateTimer(callback, state, dueTime, period);
+
+        Delays.Add(dueTime);
+        return base.CreateTimer(callback, state, TimeSpan.Zero, period);
     }
 }
