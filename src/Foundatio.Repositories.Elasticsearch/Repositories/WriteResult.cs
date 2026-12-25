@@ -19,7 +19,7 @@ internal enum WriteStatus
     /// <summary>Any failure not listed below. The write may have been applied, for example when the request timed out.</summary>
     Failed,
 
-    /// <summary>Elasticsearch turned the write away because of load, so it is safe to send again.</summary>
+    /// <summary>Nothing was written, because of load or a document that couldn't be read, so it is safe to send again.</summary>
     Rejected,
 
     /// <summary>Nothing was written, because the index is blocked for writes. A reindex does that for a moment, until the alias points to the new index.</summary>
@@ -139,7 +139,7 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
             409 => WriteStatus.Conflict,
             429 => WriteStatus.Rejected,
             // The documents of a multi get have an error without a status.
-            null when errorType is "es_rejected_execution_exception" => WriteStatus.Rejected,
+            null when errorType is "es_rejected_execution_exception" or "no_shard_available_action_exception" => WriteStatus.Rejected,
             // A gateway can also answer 503, after Elasticsearch may have applied the write.
             503 when errorType is not null => WriteStatus.Rejected,
             _ => WriteStatus.Failed
