@@ -755,10 +755,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private void ThrowForFailedPatches(IReadOnlyList<PatchTarget> targets, WriteResult[] results)
     {
         if (results.Max(r => r.Status) is WriteStatus.NotFound)
-        {
-            var ids = targets.Where((_, i) => results[i].Status is WriteStatus.NotFound).Select(t => t.Id.Value).ToList();
-            throw new DocumentNotFoundException(String.Join(", ", ids.Take(MaxReportedIds)) + (ids.Count > MaxReportedIds ? ", ..." : ""));
-        }
+            throw new DocumentNotFoundException(targets.Where((_, i) => results[i].Status is WriteStatus.NotFound).Select(t => t.Id.Value).ToList());
 
         ThrowForFailedWrites(targets, results, "patching", t => (t.Id.Value, t.Index, (t.Document as IVersioned)?.Version));
     }

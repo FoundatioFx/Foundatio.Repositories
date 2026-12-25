@@ -281,6 +281,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(employees[0].Id, exception.Id);
+        Assert.Equal([employees[0].Id], exception.Ids);
         Assert.Equal([employees[1].Id], _notified);
         Assert.Equal("patched", (await repository.GetByIdAsync(employees[1].Id, o => o.Cache(false)))?.Name);
     }
@@ -1057,9 +1058,13 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await _client.Indices.DeleteAsync("employees", TestCancellationToken);
 
         // Act
-        await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(GetIds(NewEmployees(2)), Set(patchType, "name", "patched")));
+        var employees = NewEmployees(12);
+        var exception = await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched")));
 
         // Assert
+        Assert.Null(exception.Id);
+        Assert.Equal(employees.Select(e => e.Id).Order(), exception.Ids.Order());
+        Assert.Contains("12 documents", exception.Message);
         var response = await _client.Indices.GetMappingAsync("employees", TestCancellationToken);
         Assert.NotEmpty(response.Mappings.Values.Single().Mappings.Properties!);
     }
