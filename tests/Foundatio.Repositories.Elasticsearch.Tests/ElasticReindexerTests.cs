@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -613,6 +614,31 @@ public sealed class ElasticReindexerTests
         Assert.Equal(2, CountLastPasses(elasticsearch));
         Assert.Contains("DELETE /old", elasticsearch.Requests);
     }
+
+    private const string RejectedDocuments = """ "response": { "total": 10, "updated": 8, "failures": [{ "index": "new", "id": "1", "status": 429, "cause": { "type": "es_rejected_execution_exception", "reason": "rejected execution of primary operation" } }, { "index": "new", "status": 503, "cause": { "type": "unavailable_shards_exception", "reason": "primary shard is not active" } }] } """;
+
+    [Theory]
+    [InlineData("HEAD /new-error")]
+    [InlineData("POST /old/_search")]
+    [InlineData("POST /new-error/_doc")]
+    public async Task ReindexAsync_WhenFailuresCannotBeRecorded_StillReportsTheIncompleteCopy(string request)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
+        elasticsearch.OnRequest = current =>
+        {
+            if (current == request)
+                throw new IOException("Unexpected end of stream");
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("2 failure(s) while copying documents", ex.Reason);
+    }
+
+    private static (int StatusCode, string Body) GetTaskResponse(string result) => (200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, {{result}} }""");
 
     private static int CountLastPasses(StubElasticsearch elasticsearch)
     {

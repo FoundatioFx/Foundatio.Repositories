@@ -341,7 +341,15 @@ public class ElasticReindexer
 
         if (task.Response.Failures is { Count: > 0 } failures)
         {
-            await RecordFailuresAsync(workItem, failures).AnyContext();
+            try
+            {
+                await RecordFailuresAsync(workItem, failures).AnyContext();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error recording the documents that could not be copied to {NewIndex}: {Message}", workItem.NewIndex, ex.Message);
+            }
+
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}");
         }
 

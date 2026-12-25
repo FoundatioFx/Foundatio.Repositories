@@ -45,7 +45,10 @@ internal sealed class StubElasticsearch : IRequestInvoker
         ["POST /_aliases"] = (200, """{ "acknowledged": true }"""),
         ["POST /old/_count"] = (200, """{ "count": 10, "_shards": { "total": 1, "successful": 1, "failed": 0 } }"""),
         ["POST /new/_count"] = (200, """{ "count": 10, "_shards": { "total": 1, "successful": 1, "failed": 0 } }"""),
-        ["DELETE /old"] = (200, """{ "acknowledged": true }""")
+        ["DELETE /old"] = (200, """{ "acknowledged": true }"""),
+        ["HEAD /new-error"] = (404, ""),
+        ["PUT /new-error"] = (200, """{ "acknowledged": true, "shards_acknowledged": true, "index": "new-error" }"""),
+        ["POST /new-error/_doc"] = (201, """{ "_index": "new-error", "_id": "a", "_version": 1, "result": "created", "_shards": { "total": 1, "successful": 1, "failed": 0 }, "_seq_no": 0, "_primary_term": 1 }""")
     };
 
     public (int StatusCode, string Body) this[string request] { get => _responses[request]; set => _responses[request] = value; }
