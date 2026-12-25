@@ -313,6 +313,25 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheNewIndexAlreadyHadTheAlias_DoesNotTakeItForMoved()
+    {
+        // Arrange - the new version declares the alias, and the update that removes it from the old index is lost
+        var workItem = new ReindexWorkItem { OldIndex = "old", NewIndex = "new", Alias = "", DeleteOld = true };
+        var elasticsearch = new StubElasticsearch
+        {
+            ["GET /new/_alias"] = (200, """{ "new": { "aliases": { "alias": {} } } }"""),
+            ["POST /_aliases"] = (502, "{}")
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(workItem));
+
+        // Assert
+        Assert.Contains("the aliases may have moved", ex.Reason);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheOldIndexHasTheAlias_OnlyMovesItFromThere()
     {
         // Arrange
