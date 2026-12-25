@@ -87,6 +87,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <exception cref="System.ArgumentException">Thrown when the ID is empty.</exception>
     /// <exception cref="Exceptions.DocumentNotFoundException">Thrown when the document does not exist.</exception>
     /// <exception cref="Exceptions.VersionConflictDocumentException">Thrown when the document version conflicts (HTTP 409).</exception>
+    /// <exception cref="Exceptions.DocumentValidationException">Thrown when an <see cref="ActionPatch{T}"/> leaves the document invalid.</exception>
     /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails.</exception>
     /// <remarks>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> uses document-based cache invalidation
@@ -108,12 +109,14 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <exception cref="System.ArgumentException">Thrown when an ID is empty.</exception>
     /// <exception cref="Exceptions.DocumentNotFoundException">Thrown when the only failures are documents that do not exist.</exception>
     /// <exception cref="Exceptions.VersionConflictDocumentException">Thrown when a document still conflicts after the retries.</exception>
+    /// <exception cref="Exceptions.DocumentValidationException">Thrown when an <see cref="ActionPatch{T}"/> leaves a document invalid.</exception>
     /// <exception cref="Exceptions.DocumentException">Thrown when patching a document fails for another reason.</exception>
     /// <remarks>
     /// <para>A document that fails does not stop the others. The exception is thrown after they are patched, invalidated in the
-    /// cache and notified. An ID that is listed twice is patched once. If the patch itself throws, nothing in its batch is written
-    /// and the call stops. It also stops when Elasticsearch still rejects documents after the retries. The exception of an event
-    /// handler is logged, and only thrown when every document was patched.</para>
+    /// cache and notified. An ID that is listed twice is patched once. If the patch itself throws or an <see cref="ActionPatch{T}"/>
+    /// leaves a document invalid, nothing in that batch is written, except by an earlier attempt, and the call stops. It also stops
+    /// when Elasticsearch still rejects documents after the retries. The exception of an event handler is logged, and only thrown
+    /// when every document was patched.</para>
     /// <para><see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> only patch documents that the repository's
     /// query filters, such as <c>BeforeQuery</c> handlers, let through, and report the others as not found. Other patches by ID only
     /// apply the filters when they have to search for the document, for example for a child ID without its routing.</para>

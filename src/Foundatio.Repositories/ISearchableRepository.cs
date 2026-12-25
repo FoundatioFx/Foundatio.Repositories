@@ -27,6 +27,9 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <remarks>
     /// <para>Throws a <see cref="Exceptions.DocumentException"/> after patching the documents it can. It is a
     /// <see cref="Exceptions.VersionConflictDocumentException"/> when a document changed while it was being patched.</para>
+    /// <para>If an <see cref="ActionPatch{T}"/> leaves a document invalid, the call stops with a
+    /// <see cref="Exceptions.DocumentValidationException"/>. Nothing on that page is written, except by an earlier attempt, and the
+    /// pages before it stay patched.</para>
     /// <para>Finds documents like a search does, so it can miss changes that were saved just before.
     /// <c>o.ImmediateConsistency()</c> refreshes the index first.</para>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and <see cref="JsonPatch"/> use
