@@ -263,7 +263,11 @@ public class ElasticConfiguration : IElasticConfiguration
         {
             int currentVersion = await versionedIndex.GetCurrentVersionAsync().AnyContext();
             if (versionedIndex.Version <= currentVersion)
+            {
+                // There is nothing to copy, but this warns if the index of an older version still exists.
+                await versionedIndex.ReindexAsync().AnyContext();
                 continue;
+            }
 
             outdatedIndexes.Add(versionedIndex);
         }

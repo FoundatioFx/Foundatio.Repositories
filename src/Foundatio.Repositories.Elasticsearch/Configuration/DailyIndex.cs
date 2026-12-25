@@ -244,7 +244,10 @@ public class DailyIndex : VersionedIndex
     {
         int currentVersion = await GetCurrentVersionAsync().AnyContext();
         if (currentVersion < 0 || currentVersion >= Version)
+        {
+            await WarnAboutOldIndexesAsync().AnyContext();
             return;
+        }
 
         string lockKey = ElasticReindexer.GetLockName(Name);
         await using var reindexLock = await Configuration.LockProvider.AcquireAsync(lockKey, TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30)).AnyContext();
@@ -269,7 +272,10 @@ public class DailyIndex : VersionedIndex
 
             // An earlier run already moved this partition to a newer version and kept the old index.
             if (index.CurrentVersion < 0 && await GetVersionFromAliasAsync(GetIndexByDate(index.DateUtc)).AnyContext() > index.Version)
+            {
+                WarnAboutOldIndex(index);
                 continue;
+            }
 
             var reindexWorkItem = new ReindexWorkItem
             {
