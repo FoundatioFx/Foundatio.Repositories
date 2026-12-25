@@ -282,6 +282,14 @@ public class Index : IIndex, IHaveLogger
         WarnOnNewAnalysisComponents(settings.Analysis?.Normalizers?.Select(kvp => kvp.Key), currentAnalysis?.Normalizers?.Select(kvp => kvp.Key), "normalizer");
         WarnOnNewAnalysisComponents(settings.Analysis?.CharFilters?.Select(kvp => kvp.Key), currentAnalysis?.CharFilters?.Select(kvp => kvp.Key), "char filter");
 
+        // Outside of "index", Elasticsearch ignores the analysis settings without an error if the live index has none of these components yet.
+        if (settings.Analysis is not null && settings.Index?.Analysis is null)
+        {
+            settings.Index ??= new IndexSettings();
+            settings.Index.Analysis = settings.Analysis;
+            settings.Analysis = null;
+        }
+
         var updateResponse = await Configuration.Client.Indices.PutSettingsAsync(name, d => d.Reopen().Settings(settings)).AnyContext();
 
         if (updateResponse.IsValidResponse)

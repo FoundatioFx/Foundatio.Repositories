@@ -28,6 +28,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     private const int AddAnalyzerWarningVersion = 5;
     private const int UpgradeInPlaceVersion = 6;
     private const int NewAnalyzerUsableVersion = 7;
+    private const int FirstAnalyzerVersion = 8;
 
     public IndexTests(ITestOutputHelper output) : base(output)
     {
@@ -716,6 +717,40 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.NotNull(response.Tokens);
         var tokens = response.Tokens.Select(t => t.Token).ToList();
         Assert.Equal(new[] { "foo", "bar", "baz" }, tokens);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfigureAsync_WhenNoDeclaredAnalyzerExistsYet_AddsTheAnalyzerAndItsField(bool hasOtherAnalyzer)
+    {
+        // Arrange
+        var index = new VersionedEmployeeIndex(_configuration, FirstAnalyzerVersion, d => d.Settings(s =>
+        {
+            s.NumberOfReplicas(0);
+            if (hasOtherAnalyzer)
+                s.Analysis(a => a.Analyzers(an => an.Custom("existing", c => c.Tokenizer("whitespace"))));
+        }));
+        await index.DeleteAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        await index.ConfigureAsync();
+
+        // Act
+        var upgradedIndex = new VersionedEmployeeIndex(_configuration, FirstAnalyzerVersion,
+            d => d.Settings(s => s.NumberOfReplicas(0).Analysis(a => a.Analyzers(an => an.Custom("added", c => c.Filter("lowercase").Tokenizer("whitespace"))))),
+            m => m.Properties(p => p.Text("addedField", t => t.Analyzer("added"))));
+        await upgradedIndex.ConfigureAsync();
+
+        // Assert
+        var settings = await _client.Indices.GetSettingsAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
+        var analyzers = settings.Settings[index.VersionedName].Settings?.Index?.Analysis?.Analyzers;
+        Assert.NotNull(analyzers);
+        Assert.Equal(hasOtherAnalyzer ? ["added", "existing"] : ["added"], analyzers.Select(a => a.Key).Order());
+
+        // The field mapping API finds nothing until the shards have started again.
+        var mapping = await _client.Indices.GetMappingAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
+        Assert.Contains("addedField", mapping.Mappings[index.VersionedName].Mappings.Properties!.Select(p => p.Key.Name));
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel is LogLevel.Error);
     }
 
     [Fact]
