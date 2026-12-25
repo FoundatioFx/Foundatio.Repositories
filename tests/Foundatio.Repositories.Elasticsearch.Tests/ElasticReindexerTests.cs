@@ -711,7 +711,27 @@ public sealed class ElasticReindexerTests
 
         // Assert
         Assert.Contains("POST /_aliases", elasticsearch.Requests);
-        Assert.Contains("PUT /old/_settings", elasticsearch.Requests);
+        Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
+        Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenItFailsAfterTheAliasMoved_KeepsTheWriteBlock()
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "POST /_aliases")
+                elasticsearch["GET /_tasks"] = (403, "{}");
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("the aliases have moved", ex.Reason);
+        Assert.DoesNotContain("PUT /old/_settings", elasticsearch.Requests);
         Assert.DoesNotContain("DELETE /old", elasticsearch.Requests);
     }
 }

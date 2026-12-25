@@ -33,6 +33,7 @@ public interface IIndex : IDisposable
     /// <param name="progressCallbackAsync">Called with the progress in percent and a message. An exception stops the reindex.</param>
     /// <remarks>
     /// Elasticsearch refuses writes to the index with the status 403 while the last changes are copied and the aliases move.
+    /// An index of an older version that is kept still refuses writes afterwards.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
     /// A complete copy wasn't confirmed, so the aliases still point to the older version unless the message says otherwise. Always

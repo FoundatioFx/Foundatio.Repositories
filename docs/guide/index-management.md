@@ -492,7 +492,7 @@ The old index for a period is deleted at the very end of *that period's* reindex
 - Every reindex pass completed without failures.
 - Both partitions hold the same number of documents, and no [script skipped documents](#skipping-documents).
 
-If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
+If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. It still [refuses writes](#going-back-to-the-old-version). This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again only logs a warning about it, and [maintenance](#retention-policy-for-time-series-indexes) leaves it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
 #### What actually triggers a reindex
 
@@ -759,6 +759,29 @@ public EmployeeIndex(IElasticConfiguration configuration)
 ```
 
 Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
+
+#### Going Back to the Old Version
+
+An old index that is kept **refuses writes** with a `403` (`index.blocks.write`). The aliases point to the new index, so a write that still went to the old one would get lost without an error. An app that still runs the old version keeps working: it can start and configure its index, and its writes go through the alias to the new index.
+
+To use the old index again, stop the app, allow writes to the index and move the aliases back:
+
+```json
+PUT employees-v1/_settings
+{ "index.blocks.write": false }
+
+POST _aliases
+{
+  "actions": [
+    { "remove": { "index": "employees-v2", "alias": "employees" } },
+    { "add": { "index": "employees-v1", "alias": "employees" } }
+  ]
+}
+```
+
+- **Changes since the upgrade are only in `employees-v2`.** Copy the ones you need before you delete it.
+- **Move every alias of the index, with its [settings](#alias-settings-during-an-upgrade).** Repeat both requests for each partition of a time-series index.
+- **Delete `employees-v2` before you upgrade again.** Otherwise it keeps the documents that you deleted in the meantime.
 
 ### Reindex Progress Monitoring
 
@@ -1356,7 +1379,7 @@ Documents that are written during the first pass are copied by more passes. Elas
 
 1. **While writes are still allowed**, one pass copies what changed during the first pass.
 2. **Then Elasticsearch refuses writes to the old index** with the status `403`. It first waits for the writes that are already in progress. Now nothing can change, and one more pass copies the rest. This usually takes less than a second, and longer if many documents changed during the pass before or the cluster is overloaded.
-3. **The alias moves** and new writes go to the new index. The old index is deleted, or accepts writes again if it is kept.
+3. **The alias moves** and new writes go to the new index. The old index is deleted. If it is kept, it still refuses writes (see [Going Back to the Old Version](#going-back-to-the-old-version)).
 
 If anything fails before the alias has moved, the old index accepts writes again and stays in use. If the process dies in that moment, writes fail until the reindex runs again, which first allows them and then copies everything from the beginning. You can also allow them by hand:
 
@@ -1365,9 +1388,9 @@ PUT employees-v1/_settings
 { "index.blocks.write": false }
 ```
 
-- **A write block that you set yourself is removed too.** The reindex can't tell it from one that an interrupted reindex left behind.
+- **A write block that you set yourself is removed too**, unless the alias has already moved. The reindex can't tell it from one that an interrupted reindex left behind.
 - **Deletes aren't copied.** A document that is deleted from the old index after it was copied is still in the new index. The document counts then differ, so the old index is kept and a warning is logged.
-- **A patch of several documents can miss the switch.** `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read the documents from, not to the alias. If one reads before the alias moves and writes after it, a kept old index accepts the change and the new index doesn't get it. Don't run such patches during a reindex, or run them again afterwards.
+- **A patch of several documents can miss the switch.** `PatchAllAsync`, and `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, write to the index they read the documents from, not to the alias. If one reads before the alias moves and writes after it, a kept old index refuses the change and the patch throws. Run it again.
 - **An index without sequence numbers (`index.disable_sequence_numbers: true`) must not change during a reindex.** The changes can't be found, so the reindex throws.
 
 ### Unique Index Names
