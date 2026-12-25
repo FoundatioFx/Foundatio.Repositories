@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.Serialization;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
+using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Utility;
 
@@ -111,8 +112,11 @@ public class FindResults<T> : CountResult, IFindResults<T> where T : class
     /// Advances to the next page of results.
     /// </summary>
     /// <returns><c>true</c> if there was a next page; <c>false</c> if there are no more results.</returns>
+    /// <exception cref="DocumentException">The async query for the current or the next page is still running.</exception>
     public virtual async Task<bool> NextPageAsync()
     {
+        this.ThrowIfAsyncQueryIsRunning();
+
         if (!HasMore)
         {
             Aggregations = EmptyReadOnly<string, IAggregate>.Dictionary;
@@ -133,6 +137,7 @@ public class FindResults<T> : CountResult, IFindResults<T> where T : class
         }
 
         var results = await ((IFindResults<T>)this).GetNextPageFunc(this).AnyContext();
+        results?.ThrowIfAsyncQueryIsRunning();
         if (results == null || results.Hits.Count == 0)
         {
             Aggregations = EmptyReadOnly<string, IAggregate>.Dictionary;

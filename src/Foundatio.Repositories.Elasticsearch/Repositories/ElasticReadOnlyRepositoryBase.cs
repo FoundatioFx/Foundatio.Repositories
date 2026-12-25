@@ -406,6 +406,11 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     public virtual async Task<FindResults<TResult>> FindAsAsync<TResult>(IRepositoryQuery query, ICommandOptions? options = null) where TResult : class, new()
     {
         options = ConfigureOptions(options?.As<T>());
+
+        // Elasticsearch can't scroll an async query, but a point in time gives it the same unchanging view of the documents.
+        if (options.ShouldUseSnapshotPaging() && !options.HasSnapshotScrollId() && (options.ShouldUseAsyncQuery() || options.HasAsyncQueryId()))
+            options.SearchAfterPaging(SearchAfterPagingMode.PointInTime);
+
         var pagingStrategy = GetPagingStrategy(options);
         // don't use caching with paged modes or cursors, which aren't part of the cache key.
         bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal && !options.HasSearchAfter() && !options.HasSearchBefore();
@@ -543,10 +548,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         if (options.HasAsyncQueryId())
-            throw new InvalidOperationException("An async query ID only returns the page it was created for. To read the next page, run the original query again with the search after token of these results.");
-
-        if (options.ShouldUseSnapshotPaging())
-            throw new InvalidOperationException("Async queries can't read the next page with snapshot paging, because Elasticsearch doesn't support scrolling them. Use search after paging instead.");
+            throw new InvalidOperationException("An async query ID only returns the page it was created for. To read the next page, run the original query again with the same paging options and the token of these results.");
 
         // Leave the options as they are, because the caller may retry this page or use them for another search.
         options = options.Clone();
@@ -562,20 +564,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         options.PageNumber(previousResults.Page + 1);
-        var nextResults = await FindAsAsync<TResult>(query, options).AnyContext();
-        ThrowIfAsyncQueryIsRunning(nextResults);
-
-        return nextResults;
-    }
-
-    /// <summary>
-    /// Fails when a page isn't ready after the wait time, because paging would take its missing documents for the end of the results.
-    /// </summary>
-    private protected static void ThrowIfAsyncQueryIsRunning(IHaveData results)
-    {
-        // The query isn't canceled, because that can also fail an identical search that waits for the same cached result.
-        if (results.IsAsyncQueryRunning())
-            throw new DocumentException($"The async query for this page is still running after the wait time. Use a longer async query wait time to page through the results. Query ID: {results.GetAsyncQueryId()}");
+        return await FindAsAsync<TResult>(query, options).AnyContext();
     }
 
     private async Task<FindResults<TResult>> GetNextScrollPageAsync<TResult>(string scrollId, ICommandOptions options) where TResult : class, new()

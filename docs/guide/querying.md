@@ -991,19 +991,24 @@ if (results.Total == 0 && results.IsAsyncQueryRunning())
 
 ### Paging Async Queries
 
-`NextPageAsync()` and the `BatchProcessAsync()` methods run a new async query for each page. If a page is still running after the wait time, they throw a `DocumentException` with the query ID instead of ending early, so choose a wait time that is long enough for one page. You can call `NextPageAsync()` again to retry the page.
+`NextPageAsync()` and the `BatchProcessAsync()` methods run a new async query for each page. If a page is still running after the wait time, they throw a `DocumentException` with the query ID instead of ending early, so choose a wait time that is long enough for one page. You can call `NextPageAsync()` again to retry a page.
 
-An async query ID only returns the page it was created for. Calling `NextPageAsync()` on results that you read by ID throws an `InvalidOperationException` when there are more pages, and so does `BatchProcessAsync()` after the first page. Run the original query again with the search after token instead:
+Elasticsearch can't scroll async queries, so `SnapshotPaging()` uses a point in time for them.
+
+An async query ID only returns the page it was created for:
+
+- Read it with the same paging options as the original query: the page limit, paging mode, and any cursor. A different page limit can hide that there are more pages, so `BatchProcessAsync()` throws an `ArgumentException` when you pass an ID without a page limit.
+- When there are more pages, `NextPageAsync()` throws an `InvalidOperationException`, and so does `BatchProcessAsync()` after the first page. Run the original query again with the token from the results:
 
 ```csharp
 var nextResults = await repository.FindAsync(
     query,
-    o => o.AsyncQuery().SearchAfterToken(laterResults.GetSearchAfterToken(), serializer));
+    o => o.AsyncQuery().PageLimit(100).SearchAfterToken(laterResults.GetSearchAfterToken(), serializer));
 ```
 
-Elasticsearch can't scroll async queries, so `NextPageAsync()` also throws an `InvalidOperationException` when you combine them with `SnapshotPaging()`. Use `SearchAfterPaging()` instead.
+If the original query used a point in time, also add `.SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(laterResults.GetPointInTimeId())`. To page backward, use `SearchBeforeToken()` with the search before token instead.
 
-If an async query with `SearchAfterPagingMode.PointInTime` is still running when it returns, its point in time stays open. Pass the results to `ClosePointInTimeAsync()` when you're done with them, or let the point in time expire.
+A point in time stays open while its async query is running. Pass the results to `ClosePointInTimeAsync()` when you're done with them, or let the point in time expire.
 
 ## Next Steps
 

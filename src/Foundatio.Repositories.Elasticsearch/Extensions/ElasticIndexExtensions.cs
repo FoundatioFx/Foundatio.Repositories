@@ -197,14 +197,6 @@ public static class ElasticIndexExtensions
         return details is { HttpStatusCode: 404 } && !options.ShouldUseSearchAfterPagingPointInTime();
     }
 
-    /// <summary>
-    /// The options of a query that is read by ID may not say that it used a point in time, but only a missing index leaves no search response.
-    /// </summary>
-    private static bool IsMissingIndex<T>(GetAsyncSearchResponse<T> response)
-    {
-        return response.ApiCallDetails is { HttpStatusCode: 404 } && response.Response is null;
-    }
-
     public static IEnumerable<FindHit<T>> ToFindHits<T>(this IEnumerable<Hit<T>> hits) where T : class
     {
         return hits.Select(h => h.ToFindHit());
@@ -258,7 +250,8 @@ public static class ElasticIndexExtensions
 
         if (IsFailedAsyncSearch(response))
         {
-            if (IsMissingIndex(response))
+            // The options may not say that the query used a point in time, but an expired one leaves a search response.
+            if (response.Response is null && IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
@@ -313,7 +306,8 @@ public static class ElasticIndexExtensions
     {
         if (IsFailedAsyncSearch(response))
         {
-            if (IsMissingIndex(response))
+            // The options may not say that the query used a point in time, but an expired one leaves a search response.
+            if (response.Response is null && IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while counting"), response.OriginalException());

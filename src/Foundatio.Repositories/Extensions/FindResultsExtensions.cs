@@ -1,4 +1,5 @@
-﻿using Foundatio.Utility;
+﻿using Foundatio.Repositories.Exceptions;
+using Foundatio.Utility;
 
 namespace Foundatio.Repositories.Extensions;
 
@@ -23,6 +24,16 @@ public static class FindResultsExtensions
     public static bool IsAsyncQueryRunning(this IHaveData results)
     {
         return results.Data.GetBoolean(AsyncQueryDataKeys.IsRunning, false);
+    }
+
+    /// <summary>
+    /// Throws a <see cref="DocumentException"/> if the query is still running, because its missing documents look like the end of the results.
+    /// </summary>
+    public static void ThrowIfAsyncQueryIsRunning(this IHaveData results)
+    {
+        // The query isn't canceled, because that can also fail an identical search that waits for the same cached result.
+        if (results.IsAsyncQueryRunning())
+            throw new DocumentException($"The async query for this page is still running after the wait time. Use a longer async query wait time to page through the results. Query ID: {results.GetAsyncQueryId()}");
     }
 }
 

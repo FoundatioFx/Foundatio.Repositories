@@ -1313,7 +1313,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (field is not null && !includes.Contains(field))
                     query.Include(field);
 
-            if (!options.HasPageLimit())
+            if (!options.HasPageLimit() && !options.HasAsyncQueryId())
                 options.PageLimit(1000);
 
             var removeOptions = options.Clone();
@@ -1402,13 +1402,19 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (!options.ShouldUseSnapshotPaging())
             options.SearchAfterPaging();
         if (!options.HasPageLimit())
+        {
+            // The results don't contain the limit they were created with, and another limit would hide that there are more pages.
+            if (options.HasAsyncQueryId())
+                throw new ArgumentException("Set the page limit of the original query to process the results of an async query ID.", nameof(options));
+
             options.PageLimit(500);
+        }
 
         long recordsProcessed = 0;
         var results = await FindAsAsync<TResult>(query, options).AnyContext();
         try
         {
-            ThrowIfAsyncQueryIsRunning(results);
+            results.ThrowIfAsyncQueryIsRunning();
 
             do
             {

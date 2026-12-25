@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -33,37 +34,94 @@ public sealed class AsyncQueryPagingTests : ElasticRepositoryTestBase
         await RemoveDataAsync();
     }
 
-    [Fact]
-    public async Task NextPageAsync_WithAsyncQueryId_ThrowsInvalidOperationException()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextPageAsync_WithAsyncQueryId_ThrowsInvalidOperationException(bool usePointInTime)
     {
         // Arrange
         await AddEmployeesAsync();
-        var running = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => o.PageLimit(150).AsyncQuery(TimeSpan.Zero));
+        var running = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => Configure(o.AsyncQuery(TimeSpan.Zero)));
         Assert.True(running.IsAsyncQueryRunning());
 
-        var results = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => o.PageLimit(150).AsyncQueryId(running.GetAsyncQueryId()!, _longWait));
+        var results = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => Configure(o.AsyncQueryId(running.GetAsyncQueryId()!, _longWait)));
         Assert.Equal(150, results.Documents.Count);
         Assert.True(results.HasMore);
 
         // Act & Assert
         await Assert.ThrowsAsync<InvalidOperationException>(() => results.NextPageAsync());
 
-        // The token starts a query for the remaining documents.
-        var next = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => o.PageLimit(150).AsyncQuery(_longWait).SearchAfterToken(results.GetSearchAfterToken(), _serializer));
+        // The original query returns the remaining documents when it continues from the token.
+        var next = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => Configure(o.AsyncQuery(_longWait)).PointInTimeId(results.GetPointInTimeId()).SearchAfterToken(results.GetSearchAfterToken(), _serializer));
         Assert.Equal(50, next.Documents.Count);
         Assert.Empty(next.Documents.Select(d => d.Id).Intersect(results.Documents.Select(d => d.Id)));
+
+        ICommandOptions<Employee> Configure(ICommandOptions<Employee> options)
+        {
+            options.PageLimit(150);
+            return usePointInTime ? options.SearchAfterPaging(SearchAfterPagingMode.PointInTime) : options;
+        }
     }
 
     [Fact]
-    public async Task NextPageAsync_WithAsyncQueryAndSnapshotPaging_ThrowsInvalidOperationException()
+    public async Task NextPageAsync_WithAsyncQueryAndSnapshotPaging_ReturnsAllDocumentsFromPointInTime()
     {
         // Arrange
-        await AddEmployeesAsync(3);
-        var results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(1).SnapshotPaging().AsyncQuery(_longWait));
-        Assert.True(results.HasMore);
+        await AddEmployeesAsync(5);
+
+        // Act
+        var results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(2).SnapshotPaging().AsyncQuery(_longWait));
+        string? pointInTimeId = results.GetPointInTimeId();
+        await AddEmployeesAsync(1);
+
+        var ids = new List<string>();
+        do
+        {
+            ids.AddRange(results.Documents.Select(d => d.Id));
+        } while (ids.Count < 10 && await results.NextPageAsync());
+
+        // Assert
+        Assert.Equal(5, ids.Count);
+        Assert.Equal(5, ids.Distinct().Count());
+        Assert.NotNull(pointInTimeId);
+        Assert.False(await _employeeRepository.ClosePointInTimeAsync(pointInTimeId));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public async Task RemoveAllAsync_WithAsyncQueryAndSnapshotPaging_RemovesAllDocuments(int pageLimit)
+    {
+        // Arrange
+        await AddEmployeesAsync(5);
+
+        // Act
+        long removed = await _employeeRepository.RemoveAllAsync(q => q, o => o.PageLimit(pageLimit).SnapshotPaging().AsyncQuery(_longWait).ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(5, removed);
+        Assert.Equal(0, await _employeeRepository.CountAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextPageAsync_WhenFirstPageIsStillRunning_ThrowsAndKeepsIds(bool readById)
+    {
+        // Arrange
+        await AddEmployeesAsync();
+        var results = await _employeeRepository.FindAsync(q => q.ElasticFilter(_slowFilter), o => o.PageLimit(200).SearchAfterPaging(SearchAfterPagingMode.PointInTime).AsyncQuery(TimeSpan.Zero));
+        string? pointInTimeId = results.GetPointInTimeId();
+        string queryId = results.GetAsyncQueryId()!;
+        if (readById)
+            results = await _employeeRepository.FindAsync(q => q, o => o.PageLimit(200).AsyncQueryId(queryId, TimeSpan.Zero));
 
         // Act & Assert
-        await Assert.ThrowsAsync<InvalidOperationException>(() => results.NextPageAsync());
+        Assert.True(results.IsAsyncQueryRunning());
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => results.NextPageAsync());
+        Assert.Contains(queryId, exception.Message);
+        Assert.Equal(queryId, results.GetAsyncQueryId());
+        Assert.True(await _employeeRepository.ClosePointInTimeAsync(pointInTimeId));
     }
 
     [Theory]
@@ -144,6 +202,25 @@ public sealed class AsyncQueryPagingTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task BatchProcessAsync_WithAsyncQueryIdAndNoPageLimit_ThrowsBeforeProcessing()
+    {
+        // Arrange
+        await AddEmployeesAsync(20);
+        var submitted = await _client.AsyncSearch.SubmitAsync<Employee>(s => s.Indices(_configuration.Employees.Name).Size(11).KeepOnCompletion().WaitForCompletionTimeout(_longWait), TestCancellationToken);
+        int processed = 0;
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.BatchProcessAsync(q => q, results =>
+        {
+            processed += results.Documents.Count;
+            return Task.FromResult(true);
+        }, o => o.AsyncQueryId(submitted.Id!)));
+        await Assert.ThrowsAsync<ArgumentException>(() => _employeeRepository.RemoveAllAsync(q => q, o => o.AsyncQueryId(submitted.Id!)));
+        Assert.Equal(0, processed);
+        Assert.Equal(20, await _employeeRepository.CountAsync());
+    }
+
+    [Fact]
     public async Task FindAsync_WithPointInTimeAndRunningAsyncQuery_ReturnsPointInTimeId()
     {
         // Arrange
@@ -188,6 +265,19 @@ public sealed class AsyncQueryPagingTests : ElasticRepositoryTestBase
         // Act & Assert
         await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.FindAsync(q => q, o => o.AsyncQueryId(queryId)));
         await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.CountAsync(q => q, o => o.AsyncQueryId(queryId)));
+    }
+
+    [Fact]
+    public async Task FindAsync_WithIdOfAsyncQueryOnPointInTimeOfDeletedIndex_ThrowsDocumentException()
+    {
+        // Arrange
+        await _client.IndexAsync(EmployeeGenerator.Default, i => i.Index("deleted-index"), TestCancellationToken);
+        var pointInTime = await _client.OpenPointInTimeAsync("deleted-index", p => p.KeepAlive("1m"), TestCancellationToken);
+        await _client.Indices.DeleteAsync("deleted-index", TestCancellationToken);
+        string queryId = await SubmitFailingQueryAsync(new SubmitAsyncSearchRequest { Pit = new PointInTimeReference(pointInTime.Id!), AllowPartialSearchResults = false });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.FindAsync(q => q, o => o.SearchAfterPaging(SearchAfterPagingMode.PointInTime).AsyncQueryId(queryId)));
     }
 
     private async Task<string> SubmitFailingQueryAsync(SubmitAsyncSearchRequest request)
