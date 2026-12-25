@@ -653,13 +653,15 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.Empty(await GetReindexTasksAsync());
     }
 
-    [Fact]
-    public async Task ReindexAsync_WhenAnotherReindexAllowsWritesTooEarly_DoesNotMoveTheAlias()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReindexAsync_WhenAnotherReindexAllowsWritesTooEarly_DoesNotMoveTheAlias(bool blocksWritesAgain)
     {
         // Arrange
         await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
 
-        // Act - the other reindex fails and allows writes again, while this one has just copied the last changes
+        // Act - the other reindex allows writes again, while this one has just copied the last changes
         var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem(), async (progress, _) =>
         {
             if (progress is 91)
@@ -669,7 +671,9 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
             else if (progress is 96)
             {
                 await AllowWritesAsync(OldIndex);
-                await AddAsync(OldIndex, new Doc("3", "not copied", LongAgo));
+                await AddAsync(OldIndex, new Doc("1", "not copied", LongAgo));
+                if (blocksWritesAgain)
+                    await BlockWritesAsync(OldIndex);
             }
         }));
 

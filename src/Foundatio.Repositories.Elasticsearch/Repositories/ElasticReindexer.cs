@@ -171,15 +171,16 @@ public class ElasticReindexer
 
         try
         {
-            skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
+            var blockedState = await GetWriteStateAsync(workItem).AnyContext();
+            skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, catchUpState, blockedState).AnyContext();
 
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
             oldCount = await CountAsync(workItem, workItem.OldIndex).AnyContext();
             newCount = await CountAsync(workItem, workItem.NewIndex).AnyContext();
 
-            // A reindex that doesn't share a lock with this one may have removed the block, so that later writes were not copied.
-            if (!await RefusesWritesAsync(workItem).AnyContext())
+            // A reindex that doesn't share a lock with this one may have removed the block, and set it again, so that later writes were not copied.
+            if (!await RefusesWritesAsync(workItem).AnyContext() || !(await GetWriteStateAsync(workItem).AnyContext()).HasSameWritesAs(blockedState))
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} were allowed again too early. Another reindex may be running");
 
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
@@ -1044,6 +1045,11 @@ public class ElasticReindexer
         public IEnumerable<int> GetShardsChangedSince(WriteState earlier)
         {
             return Enumerable.Range(0, Shards.Count).Where(shard => Shards[shard].MaxSequenceNumber > earlier.Shards[shard].GlobalCheckpoint);
+        }
+
+        public bool HasSameWritesAs(WriteState other)
+        {
+            return Shards.Select(s => s.MaxSequenceNumber).SequenceEqual(other.Shards.Select(s => s.MaxSequenceNumber));
         }
     }
 
