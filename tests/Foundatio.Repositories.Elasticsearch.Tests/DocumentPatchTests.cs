@@ -545,9 +545,28 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(repository, employees, new ActionPatch<Employee>(e => e.Age++)));
 
         // Assert
-        Assert.Equal(hasTwoNodes ? 2 : 1, configuration.Invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
+        Assert.Equal(1, configuration.Invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
         var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
         Assert.Equal(employees.Select(e => (e.Id, e.Age + 1)).Order(), stored.Select(e => (e.Id, e.Age)).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAsync_WhenScriptRanButResponseIsLost_RunsItOnceWithTwoNodes(bool usePipeline)
+    {
+        // Arrange
+        using var configuration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { HasTwoNodes = true };
+        IRepository<Employee> repository = usePipeline ? new EmployeeWithPipelineRepository(configuration.Employees, PipelineId) : new EmployeeRepository(configuration);
+        var employee = await repository.AddAsync(NewEmployees(1)[0], o => o.ImmediateConsistency());
+        configuration.Invoker.LoseResponse(HttpMethod.POST, usePipeline ? "/_update_by_query" : "/_bulk", 502);
+
+        // Act
+        var exception = await Record.ExceptionAsync(async () => await repository.PatchAsync(employee.Id, new ScriptPatch("ctx._source.age++;")));
+
+        // Assert
+        Assert.Equal(employee.Age + 1, (await repository.GetByIdAsync(employee.Id, o => o.Cache(false)))?.Age);
+        Assert.IsType<DocumentException>(exception);
     }
 
     [Theory]
