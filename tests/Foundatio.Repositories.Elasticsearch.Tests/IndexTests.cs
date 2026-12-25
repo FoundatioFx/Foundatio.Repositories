@@ -1896,11 +1896,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         configuration.AddIndex(index);
         configuration.AddIndex(new DailyIndex(configuration, $"{name}-v2"));
         configuration.AddIndex(new Configuration.Index(configuration, $"{name}-v3"));
+        configuration.AddIndex(new DailyIndex(configuration, $"audit-{name}"));
 
         string[] owned = [$"{name}-v1-2024.01.15", $"{name}-v2-2024.01.15", $"{name}-v2-2024.01.15-error", $"{name}-copy1"];
-        string[] registered = [$"{name}-copy2", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
+        string[] registered = [$"audit-{name}-v1-2024.01.15", $"{name}-copy2", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
         string[] unregistered = [$"{name}-other", $"{name}-vault", $"{name}-video-v1-2024.01.15"];
         await using var _ = await CreateIndexesAsync([.. owned, .. registered, .. unregistered]);
+        await AddAliasesAsync($"audit-{name}-v1-2024.01.15", $"{name}-v1-2024.01.13");
         await AddAliasesAsync($"{name}-copy1", $"{name}-v1-2024.01.14");
         await AddAliasesAsync($"{name}-copy2", $"{name}-v2", $"{name}-v2-v1-2024.01.14");
         await AddAliasesAsync($"{name}-other", $"{name}-viewers");
@@ -1946,12 +1948,78 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ConfigureIndexesAsync_WhenCurrentIndexWasRenamed_LogsWarningWithoutQueueingReindex()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        string renamed = $"reindexed-v9-{name}-v1";
+        using var index = new VersionedIndex(_configuration, name, 2);
+        await using var _ = await CreateIndexesAsync(renamed);
+        await AddAliasesAsync(renamed, name, $"{name}-v1");
+        await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
+
+        // Act
+        await _configuration.ConfigureIndexesAsync([index]);
+
+        // Assert
+        Assert.Equal(-1, await index.GetCurrentVersionAsync());
+        Assert.Equal(0, (await _workItemQueue.GetQueueStatsAsync()).Enqueued);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains(renamed));
+    }
+
+    [Fact]
+    public async Task GetCurrentVersionAsync_WhenAliasIncludesUnversionedIndex_ReturnsVersionOfAlias()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var index = new VersionedIndex(_configuration, name, 3);
+        await using var _ = await CreateIndexesAsync($"{name}-v1", $"{name}-v2", $"archive-{name}");
+        await AddAliasesAsync($"{name}-v2", name);
+        await AddAliasesAsync($"archive-{name}", name);
+
+        // Act & Assert
+        Assert.Equal(2, await index.GetCurrentVersionAsync());
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(false, 3)]
+    [InlineData(true, 2)]
+    [InlineData(true, 3)]
+    public async Task ReindexAsync_WhenCurrentIndexWasRenamed_DoesNotCopyRetainedVersion(bool isDaily, int version)
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        string partition = isDaily ? "-2024.01.15" : String.Empty;
+        string retained = $"{name}-v1{partition}";
+        string renamed = $"reindexed-v9-{name}-v2{partition}";
+        using var index = isDaily ? new DailyIndex(_configuration, name, version) : new VersionedIndex(_configuration, name, version);
+        await using var _ = await CreateIndexesAsync(retained, renamed);
+        await AddAliasesAsync(renamed, name, $"{name}{partition}", $"{name}-v2{partition}");
+        await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
+        var indexResponse = await _client.IndexAsync(new { Name = "outdated" }, i => i.Index(retained).Refresh(Refresh.True), TestCancellationToken);
+        Assert.True(indexResponse.IsValidResponse, indexResponse.DebugInformation);
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        var refreshResponse = await _client.Indices.RefreshAsync(name, TestCancellationToken);
+        Assert.True(refreshResponse.IsValidResponse, refreshResponse.DebugInformation);
+        var countResponse = await _client.CountAsync(c => c.Indices(name), TestCancellationToken);
+        Assert.True(countResponse.IsValidResponse, countResponse.DebugInformation);
+        Assert.Equal(0, countResponse.Count);
+    }
+
+    [Fact]
     public async Task MaintainAsync_WithDailyIndex_AddsNoAliasesToIndexesItDoesNotOwn()
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
+        string renamed = $"reindexed-v9-{name}-v1-2024.01.14";
         using var index = new DailyIndex(_configuration, name);
-        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-video-v1-2024.01.15");
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-video-v1-2024.01.15", renamed);
+        await AddAliasesAsync(renamed, $"{name}-v1-2024.01.14");
 
         // Act
         await index.MaintainAsync();
@@ -1960,6 +2028,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
         Assert.Equal([name, $"{name}-2024.01.15"], response.Indices[$"{name}-v1-2024.01.15"].Aliases!.Keys.Order(StringComparer.Ordinal));
         Assert.Empty(response.Indices[$"{name}-video-v1-2024.01.15"].Aliases!);
+        Assert.Equal([$"{name}-v1-2024.01.14"], response.Indices[renamed].Aliases!.Keys);
     }
 
     [Fact]
@@ -1972,6 +2041,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         configuration.AddIndex(index);
         configuration.AddIndex(new DailyIndex(configuration, $"{name}-v1"));
         await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-v1-v1-2024.01.15");
+        await AddAliasesAsync($"{name}-v1-v1-2024.01.15", $"{name}-v1");
         await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
 
         // Act
@@ -1979,6 +2049,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal([$"{name}-v1-v1-2024.01.15", $"{name}-v2-2024.01.15"], await GetIndexNamesAsync(name));
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains($"{name}-v1-v1-2024.01.15"));
     }
 
     [Theory]
@@ -2021,26 +2092,6 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.IsType<KeywordProperty>(mapping?.Properties?["message"]);
     }
 
-    private async Task<AsyncDisposableAction> CreateIndexesAsync(params string[] names)
-    {
-        foreach (string name in names)
-        {
-            var response = await _client.Indices.CreateAsync(name, cancellationToken: TestCancellationToken);
-            Assert.True(response.IsValidResponse, response.DebugInformation);
-        }
-
-        return new AsyncDisposableAction(async () => await _client.Indices.DeleteAsync(Indices.Parse(String.Join(",", names)), d => d.IgnoreUnavailable()));
-    }
-
-    private async Task AddAliasesAsync(string index, params string[] aliases)
-    {
-        foreach (string alias in aliases)
-        {
-            var response = await _client.Indices.PutAliasAsync(index, alias, TestCancellationToken);
-            Assert.True(response.IsValidResponse, response.DebugInformation);
-        }
-    }
-
     private async Task<IEnumerable<string>> GetIndexNamesAsync(string name)
     {
         var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
@@ -2049,11 +2100,17 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     /// <summary>
-    /// Accepts any text around the date, so a partition can be named "logs-v1-2024.01.15-archive".
+    /// Finds the version and the date anywhere in the name, so a partition can be named "logs-v1-2024.01.15-archive".
     /// </summary>
     private sealed class SuffixedDailyIndex(IElasticConfiguration configuration, string name) : DailyIndex(configuration, name)
     {
         public TypeMapping? GetLatestMapping() => GetLatestIndexMapping();
+
+        protected override int GetIndexVersion(string name)
+        {
+            var match = Regex.Match(name, @"-v(\d+)-");
+            return match.Success ? Int32.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) : -1;
+        }
 
         protected override DateTime GetIndexDate(string index)
         {

@@ -422,12 +422,15 @@ public class Index : IIndexCompatibility, IHaveLogger
     /// <param name="name">The physical index name.</param>
     /// <param name="aliases">
     /// The aliases of the index, to recognize a renamed copy that uses the original name as an alias, such as one created by
-    /// Elastic's Upgrade Assistant.
+    /// Elastic's Upgrade Assistant. They only count when no configured index uses the name itself.
     /// </param>
     internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
     {
-        string[] names = [name, .. aliases ?? []];
-        return names.Any(IsPhysicalIndexName) && !Configuration.Indexes.OfType<Index>().Any(other =>
+        var configuredIndexes = Configuration.Indexes.OfType<Index>().ToList();
+        bool isNameInUse = IsPhysicalIndexName(name) || configuredIndexes.Any(i => i.IsPhysicalIndexName(name));
+        string[] names = isNameInUse ? [name] : [.. aliases ?? []];
+
+        return names.Any(IsPhysicalIndexName) && !configuredIndexes.Any(other =>
             other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) && names.Any(other.IsPhysicalIndexName));
     }
 
