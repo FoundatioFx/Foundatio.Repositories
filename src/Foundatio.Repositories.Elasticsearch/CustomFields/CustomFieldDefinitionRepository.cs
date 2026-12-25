@@ -38,7 +38,8 @@ public interface ICustomFieldDefinitionRepository : ISearchableRepository<Custom
 
     /// <summary>
     /// Creates a new <see cref="CustomFieldDefinition"/> with an automatically assigned slot and adds it to the repository.
-    /// If a definition with the same name and type already exists for this tenant, the existing definition is returned.
+    /// If a definition with the same name and type already exists for this tenant, nothing is added and the returned
+    /// definition has the existing slot but no <c>Id</c>. Use <see cref="GetFieldMappingAsync"/> to get the stored definition.
     /// </summary>
     /// <param name="entityType">The entity type name (e.g., <c>nameof(Employee)</c>).</param>
     /// <param name="tenantKey">The tenant key returned by <see cref="IHaveCustomFields.GetTenantKey"/>.</param>
