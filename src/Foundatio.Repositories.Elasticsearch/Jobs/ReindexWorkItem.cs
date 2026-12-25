@@ -4,12 +4,24 @@ namespace Foundatio.Repositories.Elasticsearch.Jobs;
 
 public record ReindexWorkItem
 {
+    /// <summary>The name of the index to copy from. It must be a single index, not an alias.</summary>
     public required string OldIndex { get; init; }
+
+    /// <summary>The name of the index to copy to. It must be a single index that exists, not an alias.</summary>
     public required string NewIndex { get; init; }
+
     public required string Alias { get; init; }
     public string? Script { get; init; }
     public bool DeleteOld { get; set; }
     public string? TimestampField { get; init; }
+
+    /// <summary>
+    /// Only copies documents that changed since this time, according to <see cref="TimestampField"/>. Defaults to null, which copies all of them.
+    /// </summary>
+    /// <remarks>
+    /// The old index is never deleted, because older documents may be missing from the new one. If the alias has already moved,
+    /// this still copies and replaces newer documents in the new index.
+    /// </remarks>
     public DateTime? StartUtc { get; init; }
 
     /// <summary>
@@ -33,6 +45,7 @@ public record ReindexWorkItem
     /// by this value) exceeds the reindex's no-progress stall timeout (10 minutes by default) automatically
     /// extends that timeout, so an intentionally slow, throttled reindex isn't mistaken for a stalled one and
     /// cancelled. See <see cref="ElasticReindexer.GetNoProgressTimeout"/>.
+    /// The last changes are copied without this limit, because Elasticsearch refuses writes to the old index until then.
     /// </remarks>
     public float? ReindexRequestsPerSecond { get; init; }
 }

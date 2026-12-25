@@ -244,7 +244,10 @@ public class DailyIndex : VersionedIndex
     {
         int currentVersion = await GetCurrentVersionAsync().AnyContext();
         if (currentVersion < 0 || currentVersion >= Version)
+        {
+            await WarnAboutOldIndexesAsync().AnyContext();
             return;
+        }
 
         string lockKey = ElasticReindexer.GetLockName(Name);
         await using var reindexLock = await Configuration.LockProvider.AcquireAsync(lockKey, TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30)).AnyContext();
@@ -257,6 +260,7 @@ public class DailyIndex : VersionedIndex
         if (indexes.Count == 0)
             return;
 
+        var failures = new List<Exception>();
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, _logger);
         foreach (var index in indexes)
         {
@@ -265,6 +269,13 @@ public class DailyIndex : VersionedIndex
 
             if (index.CurrentVersion > Version)
                 continue;
+
+            // An earlier run already moved this partition to a newer version and kept the old index.
+            if (index.CurrentVersion < 0 && await GetVersionFromAliasAsync(GetIndexByDate(index.DateUtc)).AnyContext() > index.Version)
+            {
+                WarnAboutOldIndex(index);
+                continue;
+            }
 
             var reindexWorkItem = new ReindexWorkItem
             {
@@ -279,20 +290,45 @@ public class DailyIndex : VersionedIndex
 
             reindexWorkItem.DeleteOld = DiscardIndexesOnReindex && reindexWorkItem.OldIndex != reindexWorkItem.NewIndex;
 
-            // attempt to create the index. If it exists the index will not be created.
-            await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
-
-            await reindexLock.RenewAsync().AnyContext();
-            await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
+            try
             {
-                await reindexLock.RenewAsync().AnyContext();
+                // attempt to create the index. If it exists the index will not be created.
+                await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
 
-                if (progressCallbackAsync is not null)
-                    await progressCallbackAsync(progress, message).AnyContext();
-                else
-                    _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
-            }).AnyContext();
+                await reindexLock.RenewAsync().AnyContext();
+                await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
+                {
+                    await reindexLock.RenewAsync().AnyContext();
+
+                    if (progressCallbackAsync is not null)
+                        await progressCallbackAsync(progress, message).AnyContext();
+                    else
+                        _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
+                }).AnyContext();
+            }
+            catch (RepositoryException ex)
+            {
+                // The other partitions don't depend on this one.
+                _logger.LogError(ex, "Failed to reindex {OldIndex}: {Message}", index.Index, ex.Message);
+                failures.Add(ex);
+            }
+            catch (Exception ex) when (failures.Count > 0)
+            {
+                // Stop, for example because the lock was lost, but also report the partitions that failed before.
+                failures.Add(ex);
+                break;
+            }
         }
+
+        if (failures.Count > 0)
+            throw new AggregateException($"Failed to reindex {failures.Count} partitions of {Name}", failures);
+    }
+
+    protected override async Task<IList<IndexInfo>> GetIndexesAsync(int version = -1)
+    {
+        // An index without a date isn't a partition, such as the one with the documents that a reindex could not copy.
+        var indexes = await base.GetIndexesAsync(version).AnyContext();
+        return indexes.Where(i => i.DateUtc < DateTime.MaxValue).ToList();
     }
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
@@ -322,7 +358,7 @@ public class DailyIndex : VersionedIndex
             if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate)
             {
                 var oldestIndex = indexGroup.First();
-                if (oldestIndex.CurrentVersion < 0)
+                if (indexGroup.All(i => i.CurrentVersion < 0))
                 {
                     try
                     {

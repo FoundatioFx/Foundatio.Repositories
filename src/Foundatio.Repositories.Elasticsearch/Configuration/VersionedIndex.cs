@@ -266,7 +266,10 @@ public class VersionedIndex : Index, IVersionedIndex
     {
         int currentVersion = await GetCurrentVersionAsync().AnyContext();
         if (currentVersion < 0 || currentVersion >= Version)
+        {
+            await WarnAboutOldIndexesAsync().AnyContext();
             return;
+        }
 
         string lockKey = ElasticReindexer.GetLockName(Name);
         await using var reindexLock = await Configuration.LockProvider.AcquireAsync(lockKey, TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30)).AnyContext();
@@ -276,6 +279,9 @@ public class VersionedIndex : Index, IVersionedIndex
             return;
 
         var reindexWorkItem = CreateReindexWorkItem(currentVersion);
+
+        // attempt to create the index. If it exists the index will not be created.
+        await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
 
         Func<int, string?, Task> wrappedCallback = async (progress, message) =>
         {
@@ -293,6 +299,23 @@ public class VersionedIndex : Index, IVersionedIndex
 
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, _logger);
         await reindexer.ReindexAsync(reindexWorkItem, wrappedCallback).AnyContext();
+    }
+
+    /// <summary>
+    /// Warns about the indexes of older versions that are not in use anymore.
+    /// </summary>
+    protected async Task WarnAboutOldIndexesAsync()
+    {
+        var indexes = await GetIndexesAsync().AnyContext();
+        foreach (var index in indexes.Where(i => i.Version < Version && i.CurrentVersion < 0 && !i.Index.EndsWith("-error")))
+            WarnAboutOldIndex(index);
+    }
+
+    protected void WarnAboutOldIndex(IndexInfo index)
+    {
+        // Otherwise the old index is kept on purpose.
+        if (DiscardIndexesOnReindex)
+            _logger.LogWarning("Old index {OldIndex} still exists because an earlier reindex to a newer version of {IndexName} was interrupted or could not confirm that both hold the same documents. Compare them before you delete it", index.Index, Name);
     }
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
