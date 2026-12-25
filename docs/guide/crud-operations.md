@@ -214,6 +214,8 @@ When no event listeners are registered and caching is disabled, `RemoveAllAsync`
 The returned count is the cumulative number of documents deleted across all attempts. If conflicts persist after the retry budget is exhausted, a warning is logged and the partial count is returned; no exception is thrown. Check the logs, or re-query, if you need to know that everything matching was deleted. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 :::
 
+A `delete_by_query` request has no runtime fields. If the query uses any, `RemoveAllAsync` searches for the documents first and then deletes exactly those, one page at a time. Every page computes the runtime fields again, so set a larger page with `o.PageLimit(...)` for many documents.
+
 ### Soft Delete vs Hard Delete
 
 If your entity implements `ISupportSoftDeletes`:

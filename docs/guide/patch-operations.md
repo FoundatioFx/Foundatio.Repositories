@@ -331,6 +331,12 @@ await repository.PatchAllAsync(
     });
 ```
 
+A `ScriptPatch` with caching disabled uses update by query. That request has no runtime fields, so if the query uses any, the repository searches for the documents first and patches exactly those, one page at a time. It doesn't matter whether the runtime fields come from `RuntimeField(...)`, a runtime field resolver, a system filter or a `BeforeQuery` handler. In this case:
+
+- If the script fails for a document, the call throws, but other documents may already be patched.
+- If the repository has a `DefaultPipeline`, the call throws `NotSupportedException` before it patches anything.
+- Every page computes the runtime fields again. For many documents, set a larger page with `o.PageLimit(...)`.
+
 ## Patch Options
 
 ```csharp

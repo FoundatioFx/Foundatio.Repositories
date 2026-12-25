@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
+using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Transport.Extensions;
 using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -843,6 +844,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// <para>When using ScriptPatch or PartialPatch with update-by-query, version conflicts are
     /// silently skipped (Conflicts.Proceed). The returned count reflects only successfully patched
     /// documents. Conflicting documents are not retried.</para>
+    /// <para>If the query uses runtime fields, a ScriptPatch without caching searches for the documents first and
+    /// patches them one page at a time, because update-by-query has no runtime fields.</para>
     /// <para>For guaranteed delivery to individual documents, use
     /// <see cref="PatchAsync(Id, IPatchOperation, ICommandOptions?)"/> which uses RetriesOnConflict.</para>
     /// </remarks>
@@ -1067,7 +1070,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (operation is not ScriptPatch and not PartialPatch)
                 throw new ArgumentException("Unknown operation type", nameof(operation));
 
-            if (!IsCacheEnabled && operation is ScriptPatch scriptOperation)
+            bool searchFirst = !IsCacheEnabled && operation is ScriptPatch && await RequiresSearchAsync(query, options).AnyContext();
+            if (searchFirst && DefaultPipeline is not null)
+                throw new NotSupportedException("A script patch for a query with runtime fields can't run the default pipeline of the repository.");
+
+            if (!IsCacheEnabled && !searchFirst && operation is ScriptPatch scriptOperation)
             {
                 var request = new UpdateByQueryRequest(Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query))))
                 {
@@ -1158,6 +1165,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             }
             else
             {
+                if (searchFirst)
+                    query = query.Clone().OnlyIds();
+
                 if (HasIdentity && !query.GetIncludes().Contains(_idField!.Value))
                     query.Include(_idField!.Value);
 
@@ -1241,6 +1251,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     else
                     {
                         _logger.LogErrorRequest(bulkResult, "Error occurred while bulk updating");
+                        if (searchFirst)
+                            ThrowForBulkErrors(BulkResult.From(bulkResult), operationLabel: "patching");
+
                         return false;
                     }
 
@@ -1334,30 +1347,50 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
         int maxAttempts = options.GetRetryCount() + 1;
-        int attempt = 0;
         long totalDeleted = 0;
-        long lastConflicts;
+        long remainingConflicts = 0;
 
-        do
+        async Task DeleteAsync(Query matchingQuery)
         {
-            attempt++;
-            var response = await _client.DeleteByQueryAsync(new DeleteByQueryRequest(indices)
+            int attempt = 0;
+            long lastConflicts;
+
+            do
             {
-                // Force a refresh on retry passes so the next snapshot observes the resolved versions and converges.
-                Refresh = attempt > 1 || options.GetRefreshMode(DefaultConsistency) != Refresh.False,
-                Conflicts = Conflicts.Proceed,
-                IgnoreUnavailable = true,
-                Query = esQuery
-            }, DisposedCancellationToken).AnyContext();
-            _logger.LogRequest(response, options.GetQueryLogLevel());
+                attempt++;
+                var response = await _client.DeleteByQueryAsync(new DeleteByQueryRequest(indices)
+                {
+                    // Force a refresh on retry passes so the next snapshot observes the resolved versions and converges.
+                    Refresh = attempt > 1 || options.GetRefreshMode(DefaultConsistency) != Refresh.False,
+                    Conflicts = Conflicts.Proceed,
+                    IgnoreUnavailable = true,
+                    Query = matchingQuery
+                }, DisposedCancellationToken).AnyContext();
+                _logger.LogRequest(response, options.GetQueryLogLevel());
 
-            if (!response.IsValidResponse)
-                throw new DocumentException(response.GetErrorMessage("Error removing documents"), response.OriginalException());
+                if (!response.IsValidResponse)
+                    throw new DocumentException(response.GetErrorMessage("Error removing documents"), response.OriginalException());
 
-            totalDeleted += response.Deleted ?? 0;
-            lastConflicts = response.VersionConflicts ?? 0;
+                totalDeleted += response.Deleted ?? 0;
+                lastConflicts = response.VersionConflicts ?? 0;
+            }
+            while (lastConflicts > 0 && attempt < maxAttempts && !DisposedCancellationToken.IsCancellationRequested);
+
+            remainingConflicts += lastConflicts;
         }
-        while (lastConflicts > 0 && attempt < maxAttempts && !DisposedCancellationToken.IsCancellationRequested);
+
+        if (await RequiresSearchAsync(query, options).AnyContext())
+        {
+            await BatchProcessAsync(query.Clone().OnlyIds(), async results =>
+            {
+                await DeleteAsync(MatchDocuments(results)).AnyContext();
+                return true;
+            }, options.Clone()).AnyContext();
+        }
+        else
+        {
+            await DeleteAsync(esQuery).AnyContext();
+        }
 
         if (totalDeleted > 0)
         {
@@ -1368,10 +1401,36 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             await SendQueryNotificationsAsync(ChangeType.Removed, query, options).AnyContext();
         }
 
-        if (lastConflicts > 0)
-            _logger.LogWarning("RemoveAll: {Deleted} records removed after {Attempts} attempts ({Conflicts} unresolved version conflicts)", totalDeleted, attempt, lastConflicts);
+        if (remainingConflicts > 0)
+            _logger.LogWarning("RemoveAll: {Deleted} records removed after {Attempts} attempts ({Conflicts} unresolved version conflicts)", totalDeleted, maxAttempts, remainingConflicts);
 
         return totalDeleted;
+    }
+
+    /// <summary>
+    /// Returns whether a search has to find the documents first. Update and delete by query requests have no runtime fields,
+    /// so they would select other documents than a search. The fields can also come from a system filter, a handler or a resolver.
+    /// </summary>
+    private async Task<bool> RequiresSearchAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        query = query.Clone();
+        options = options.Clone();
+        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+
+        SearchRequest search = await CreateSearchDescriptorAsync(query, options).AnyContext();
+        return search.RuntimeMappings is { Count: > 0 };
+    }
+
+    private static Query MatchDocuments(FindResults<T> results)
+    {
+        // Several indexes can have a document with the same ID.
+        return new BoolQuery
+        {
+            Should = results.Hits.GroupBy(h => h.GetIndex()!).Select(g => (Query)new BoolQuery
+            {
+                Filter = [new TermQuery("_index", g.Key), new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(g.Select(h => h.Id!)) }]
+            }).ToList()
+        };
     }
 
     public Task<long> BatchProcessAsync(RepositoryQueryDescriptor<T> query, Func<FindResults<T>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null)
