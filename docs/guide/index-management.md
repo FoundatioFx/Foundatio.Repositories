@@ -491,7 +491,7 @@ The old index for a period is deleted at the very end of *that period's* reindex
 
 - `DiscardIndexesOnReindex` is `true` (the default).
 - Every reindex pass completed without failures.
-- Both partitions hold the same number of documents.
+- Both partitions hold the same number of documents, and no [script skipped documents](#skipping-documents).
 
 If any condition fails, the old partition is **kept** and a warning is logged, even though the aliases already point at the new partition. This also happens when documents were deleted from the old partition during the reindex, because the deletes are not copied, or when the new partition already held documents that the old one doesn't have. Compare the two and delete the old partition yourself. Reindexing again and [maintenance](#retention-policy-for-time-series-indexes) both leave it alone until it expires. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
@@ -679,6 +679,18 @@ public EmployeeIndex(IElasticConfiguration configuration)
 }
 ```
 
+#### Skipping Documents
+
+Set `ctx.op` to `delete` if a document should not be in the new index:
+
+```csharp
+AddReindexScript(4, "if (ctx._source.status == 'archived') ctx.op = 'delete';");
+```
+
+Don't use `noop` for this. A document can change while the reindex runs and is then copied a second time. If it should be skipped now, `noop` leaves the first copy in the new index, and `delete` removes it.
+
+The document counts can't confirm a complete copy if a script skipped documents, so the old index is then always kept, even with `DiscardIndexesOnReindex = true`. Delete it yourself after you compared the two.
+
 ### Multi-Version Migration
 
 Scripts are applied incrementally. When upgrading, only scripts with a version greater than the current index version (and less than or equal to the target version) are applied. If upgrading from v1 to v3, both v2 and v3 scripts run:
@@ -747,7 +759,7 @@ public EmployeeIndex(IElasticConfiguration configuration)
 }
 ```
 
-Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed and both indexes hold the same number of documents. Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
+Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged, so you can compare the two indexes and delete it yourself. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
 
 ### Reindex Progress Monitoring
 

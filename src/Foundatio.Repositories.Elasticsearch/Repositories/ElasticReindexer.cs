@@ -79,8 +79,8 @@ public class ElasticReindexer
     /// <remarks>
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
     /// if it is set. While the last changes are copied and the aliases move, Elasticsearch refuses writes to the old index with the
-    /// status 403. If the number of documents doesn't match, the old index is kept and a warning is logged. An exception thrown by
-    /// <paramref name="progressCallbackAsync"/> stops the reindex.
+    /// status 403. If the number of documents doesn't match or the script skipped some, the old index is kept and a warning is
+    /// logged. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
     /// Documents may be missing from the new index. Unless the message says that the aliases have moved or may have moved, they still point to the
@@ -148,18 +148,18 @@ public class ElasticReindexer
 
         // Catch up before moving the aliases so that the new index isn't missing the writes made during the first pass.
         var catchUpState = await GetWriteStateAsync(workItem).AnyContext();
-        await CopyChangesAsync(workItem, progressCallbackAsync, 85, 90, firstPassState, catchUpState).AnyContext();
+        long skippedCount = firstPassResult.Skipped + await CopyChangesAsync(workItem, progressCallbackAsync, 85, 90, firstPassState, catchUpState).AnyContext();
 
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
-        await SwitchToNewIndexAsync(workItem, progressCallbackAsync, catchUpState, isNewIndexInUse, oldIndexHadAlias).AnyContext();
+        await SwitchToNewIndexAsync(workItem, progressCallbackAsync, catchUpState, skippedCount, isNewIndexInUse, oldIndexHadAlias).AnyContext();
         await progressCallbackAsync(100, "Reindex complete").AnyContext();
     }
 
     /// <summary>
     /// Copies the last changes and moves the aliases while the old index refuses writes, so that nothing can change in between.
-    /// Then deletes the old index, if requested and both indexes hold the same number of documents.
+    /// Then deletes the old index, if requested, both indexes hold the same number of documents and the script didn't skip any.
     /// </summary>
-    private async Task SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState catchUpState, bool isNewIndexInUse, bool oldIndexHadAlias)
+    private async Task SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState catchUpState, long skippedCount, bool isNewIndexInUse, bool oldIndexHadAlias)
     {
         long? oldCount, newCount;
         IReadOnlyCollection<string> aliases;
@@ -168,7 +168,7 @@ public class ElasticReindexer
         await BlockWritesAsync(workItem).AnyContext();
         try
         {
-            await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
+            skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
 
             // Once the new index is in use it also holds other documents, so its count doesn't tell what was copied.
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
@@ -179,9 +179,9 @@ public class ElasticReindexer
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
             await StopOtherReindexesAsync(workItem).AnyContext();
 
-            if (oldCount is null || oldCount != newCount)
-                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}",
-                    workItem.OldIndex, workItem.NewIndex, oldCount, newCount);
+            if (oldCount is null || oldCount != newCount || skippedCount > 0)
+                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}, Skipped by the script: {SkippedCount}",
+                    workItem.OldIndex, workItem.NewIndex, oldCount, newCount, skippedCount);
             else if (workItem.DeleteOld)
                 isDeleted = await DeleteOldIndexAsync(workItem).AnyContext();
         }
@@ -248,11 +248,12 @@ public class ElasticReindexer
     }
 
     /// <summary>
-    /// Copies the documents that changed in the old index between the two states.
+    /// Copies the documents that changed in the old index between the two states and returns how many of them the script skipped.
     /// Unlike timestamps and ids, sequence numbers also reveal late writes and updates, but not deletes.
     /// </summary>
-    private async Task CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, WriteState before, WriteState after)
+    private async Task<long> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, WriteState before, WriteState after)
     {
+        long skippedCount = 0;
         foreach (int shard in after.GetShardsChangedSince(before))
         {
             long copiedSequenceNumber = before.Shards[shard].GlobalCheckpoint;
@@ -263,10 +264,13 @@ public class ElasticReindexer
                     break;
 
                 var query = new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(changes.Select(c => c.Id)) };
-                await InternalReindexAsync(workItem, progressCallbackAsync, startProgress, endProgress, query).AnyContext();
+                var result = await InternalReindexAsync(workItem, progressCallbackAsync, startProgress, endProgress, query).AnyContext();
+                skippedCount += result.Skipped;
                 copiedSequenceNumber = changes.Last().SeqNo!.Value;
             }
         }
+
+        return skippedCount;
     }
 
     /// <summary>
@@ -1011,6 +1015,10 @@ public class ElasticReindexer
         public string? Canceled { get; init; }
 
         public IReadOnlyCollection<BulkIndexByScrollFailure>? Failures { get; init; }
+
+        /// <summary>The number of documents that a script didn't copy, with <c>ctx.op</c> set to <c>noop</c> or <c>delete</c>.</summary>
+        [JsonIgnore]
+        public long Skipped => Deleted + Noops;
 
         /// <summary>The number of documents that were handled, including those a script or a version conflict skipped.</summary>
         [JsonIgnore]
