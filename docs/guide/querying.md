@@ -830,10 +830,10 @@ public class EventRepository : ElasticRepositoryBase<Event>
 
 ### Caching Impact
 
-When includes or excludes are active, the repository skips ID-based caching to avoid storing incomplete documents in the cache. This means:
+When includes or excludes are active, the repository doesn't cache results by ID, to avoid storing incomplete documents in the cache. This means:
 
-- `GetByIdAsync` / `GetByIdsAsync` with field restrictions will always hit Elasticsearch directly.
-- Queries with custom cache keys still function normally since they cache the complete filtered result as-is.
+- `GetByIdAsync` / `GetByIdsAsync` with field restrictions go to Elasticsearch unless the complete document is already cached. See [What Is Cached by ID](caching.md#what-is-cached-by-id).
+- Queries with custom cache keys still function normally since they cache the complete filtered result as-is. Filtered results are not stored under the repository's `DefaultCacheKey`.
 
 If performance is important and you frequently fetch partial documents, consider using a dedicated query with a custom cache key rather than relying on ID-based caching.
 
