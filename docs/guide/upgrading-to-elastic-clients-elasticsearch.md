@@ -256,7 +256,7 @@ public override IPromise<IAliases> ConfigureIndexAliases(AliasesDescriptor alias
 ```csharp
 public override void ConfigureIndexAliases(FluentDictionaryOfNameAlias aliases)
 {
-    aliases.Add("my-alias", a => a);
+    aliases.Add("my-alias");
 }
 ```
 
@@ -376,7 +376,7 @@ settings.RefreshInterval(TimeSpan.FromSeconds(30));
 
 **After:**
 ```csharp
-settings.RefreshInterval(Duration.FromSeconds(30));
+settings.RefreshInterval(new Duration(TimeSpan.FromSeconds(30)));
 ```
 
 ## TopHits Aggregation Round-Trip
