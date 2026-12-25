@@ -1737,11 +1737,12 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         // Arrange
         using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
         _faultConfiguration.TimeProvider = new SkippedDelayTimeProvider(onDelay: repository.Dispose);
-        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: false));
+        _invoker.RespondWithTask(isCompleted: false);
 
         // Act & Assert
         await Assert.ThrowsAsync<OperationCanceledException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.GET, "/_tasks/"));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_cancel"));
     }
 
     [Fact]
@@ -1780,11 +1781,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     {
         // Arrange
         using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
-        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, """
-            {"completed":true,"task":{"node":"n","id":1,"type":"transport","action":"indices:data/write/update/byquery","start_time_in_millis":1,"running_time_in_nanos":1,"cancellable":true,"cancelled":false,"headers":{},
-              "status":{"total":0,"updated":0,"created":0,"deleted":0,"batches":0,"version_conflicts":0,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"canceled":"by user request","throttled_until_millis":0} },
-              "response":{"took":1,"timed_out":false,"total":0,"updated":0,"created":0,"deleted":0,"batches":0,"version_conflicts":0,"noops":0,"canceled":"by user request","failures":[]} }
-            """);
+        _invoker.RespondWithTask(isCompleted: true, isCanceled: true);
 
         // Act
         var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
@@ -1825,8 +1822,8 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
         var timeProvider = new SkippedDelayTimeProvider();
         _faultConfiguration.TimeProvider = timeProvider;
-        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: false), count: 9);
-        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: true));
+        _invoker.RespondWithTask(isCompleted: false, count: 9);
+        _invoker.RespondWithTask(isCompleted: true, total: 3, updated: 3);
 
         // Act
         long modified = await repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched"));
@@ -1844,10 +1841,10 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _faultConfiguration.TimeProvider = new SkippedDelayTimeProvider();
         for (int i = 0; i < 2; i++)
         {
-            _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: false), count: 25);
+            _invoker.RespondWithTask(isCompleted: false, count: 25);
             _invoker.Respond(HttpMethod.GET, "/_tasks/", 500, "{}", count: 19);
         }
-        _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: true));
+        _invoker.RespondWithTask(isCompleted: true, total: 3, updated: 3);
 
         // Act & Assert
         Assert.Equal(3, await repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
@@ -2030,14 +2027,6 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Waits for a scheduled refresh that is still running, which could otherwise make the next write searchable.
         await _client.Indices.RefreshAsync("employees", TestCancellationToken);
-    }
-
-    private static string GetTask(bool isCompleted)
-    {
-        return $$"""
-            {"completed":{{(isCompleted ? "true" : "false")}},"task":{"node":"n","id":1,"type":"transport","action":"indices:data/write/update/byquery","start_time_in_millis":1,"running_time_in_nanos":1,"cancellable":true,"headers":{},
-              "status":{"total":3,"updated":3,"created":0,"deleted":0,"batches":1,"version_conflicts":0,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"throttled_until_millis":0} } }
-            """;
     }
 
     private static List<Employee> NewEmployees(int count)

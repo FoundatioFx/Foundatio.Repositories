@@ -909,7 +909,8 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var pointInTime = await _client.OpenPointInTimeAsync("daily-logevents-*", p => p.KeepAlive("1m"), TestCancellationToken);
         await _client.ClosePointInTimeAsync(p => p.Id(pointInTime.Id), TestCancellationToken);
         _invoker.Respond(HttpMethod.POST, "/_pit", 200, $$"""{"id":"{{pointInTime.Id}}"}""");
-        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"took":1,"timed_out":false,"total":3,"deleted":2,"version_conflicts":1,"failures":[]}""");
+        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"task":"n:1"}""");
+        _invoker.RespondWithTask(isCompleted: true, total: 3, deleted: 2, conflicts: 1);
 
         // Act
         long removed = await _logRepository.RemoveAllAsync(q => q, o => o.Retry(3));
@@ -1453,11 +1454,79 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAllAsync_WhileDeleteByQueryRuns_KeepsWaiting()
+    {
+        // Arrange
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.RespondWithTask(isCompleted: false, count: 3);
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q);
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.True(_invoker.CountRequests(HttpMethod.GET, "/_tasks/") > 3);
+    }
+
+    [Theory]
+    [InlineData(3, 1, 1, "2 of 3")]
+    [InlineData(0, 0, 0, "0 of 0")]
+    public async Task RemoveAllAsync_WhenDeleteByQueryTaskIsCanceled_Throws(int total, int deleted, int conflicts, string expected)
+    {
+        // Arrange: a canceled task succeeds, and doesn't know the total before its first search ends
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.RespondWithTask(isCompleted: true, total: total, deleted: deleted, conflicts: conflicts, isCanceled: true);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(q => q));
+
+        // Assert
+        Assert.Contains(expected, exception.Message);
+        Assert.Contains("cancelled by user request", exception.Message);
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDisposedDuringDeleteByQuery_CancelsTaskAndThrows()
+    {
+        // Arrange
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.RespondWithTask(isCompleted: false, count: 100);
+
+        // Act
+        var remove = _logRepository.RemoveAllAsync(q => q);
+        while (_invoker.CountRequests(HttpMethod.GET, "/_tasks/") is 0 && !remove.IsCompleted)
+            await Task.Delay(1, TestCancellationToken);
+        _logRepository.Dispose();
+
+        // Assert
+        await Assert.ThrowsAsync<OperationCanceledException>(() => remove);
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_cancel"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenTaskStatusIsForbidden_ThrowsAtOnce()
+    {
+        // Arrange: reading a task needs a cluster privilege
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.Respond(HttpMethod.GET, "/_tasks/", 403, """{"error":{"type":"security_exception","reason":"unauthorized"},"status":403}""");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(q => q));
+
+        // Assert
+        Assert.Contains("monitor", exception.Message);
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.GET, "/_tasks/"));
+    }
+
+    [Fact]
     public async Task RemoveAllAsync_WhenConflictsRemainAfterRetry_LogsThem()
     {
         // Arrange
         await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
-        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"deleted":0,"version_conflicts":1}""", count: 2);
+        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"task":"n:1"}""");
+        _invoker.RespondWithTask(isCompleted: true, total: 1, conflicts: 1);
+        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"task":"n:1"}""");
+        _invoker.RespondWithTask(isCompleted: true, total: 1, conflicts: 1);
 
         // Act
         long removed = await _logRepository.RemoveAllAsync(q => q, o => o.Retry(1));
@@ -1644,7 +1713,8 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         // Arrange
         using var repository = new IdentityWithNoCachingRepository(_faultConfiguration);
         await repository.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
-        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"deleted":0,"version_conflicts":1}""");
+        _invoker.Respond(HttpMethod.POST, "/_delete_by_query", 200, """{"task":"n:1"}""");
+        _invoker.RespondWithTask(isCompleted: true, total: 1, conflicts: 1);
 
         // Act & Assert
         Assert.Equal(1, await repository.RemoveAllAsync(o => o.Retry(Int32.MaxValue)));
