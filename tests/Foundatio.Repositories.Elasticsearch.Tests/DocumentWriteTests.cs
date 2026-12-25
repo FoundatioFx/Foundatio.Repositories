@@ -1225,17 +1225,42 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal(4, await repository.CountAsync(o => o.ImmediateConsistency()));
     }
 
-    [Fact]
-    public async Task RemoveAllAsync_WhenHandlerCancels_StopsAfterThePage()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task RemoveAllAsync_WhenHandlerCancels_StopsAfterThePage(int cancelledPage)
     {
-        // Arrange
+        // Arrange: a handler that fails on an earlier page doesn't hide the cancellation
         using var repository = new DailyLogEventRepository(_faultConfiguration);
         await repository.AddAsync(Enumerable.Range(0, 3).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList(), o => o.ImmediateConsistency());
-        repository.DocumentsRemoved.AddSyncHandler((_, _) => throw new OperationCanceledException());
+        int page = 0;
+        repository.DocumentsRemoved.AddSyncHandler((_, _) => throw (++page == cancelledPage ? new OperationCanceledException() : new InvalidOperationException()));
 
         // Act & Assert
         await Assert.ThrowsAsync<OperationCanceledException>(() => repository.RemoveAllAsync(q => q, o => o.PageLimit(1)));
-        Assert.Equal(2, await repository.CountAsync(o => o.ImmediateConsistency()));
+        Assert.Equal(3 - cancelledPage, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenHandlerCancelsAndADocumentFails_StopsAndReportsTheDocument()
+    {
+        // Arrange
+        using var repository = new DailyLogEventRepository(_faultConfiguration);
+        await repository.AddAsync(Enumerable.Range(0, 4).Select(_ => LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)).ToList(), o => o.ImmediateConsistency());
+        int calls = 0;
+        repository.DocumentsRemoved.AddSyncHandler((_, _) => throw new OperationCanceledException($"call {++calls}"));
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, """
+            {"errors":true,"took":1,"items":[
+              {"delete":{"_index":"i","_id":"1","status":400,"error":{"type":"illegal_argument_exception","reason":"failed"}}},
+              {"delete":{"_index":"i","_id":"2","status":200,"result":"deleted"}}]}
+            """);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAllAsync(q => q, o => o.PageLimit(2)));
+
+        // Assert
+        Assert.StartsWith("Error removing 1 of 2 documents", exception.Message);
+        Assert.Equal(1, calls);
     }
 
     [Theory]

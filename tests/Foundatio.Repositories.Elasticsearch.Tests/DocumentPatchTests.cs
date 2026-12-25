@@ -139,6 +139,16 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         }
     }
 
+    private sealed class FailingFirstMessageRepository(MyAppElasticConfiguration configuration) : EmployeeRepository(configuration)
+    {
+        private int _messages;
+
+        protected override Task PublishMessageAsync(EntityChanged message, TimeSpan? delay = null)
+        {
+            return ++_messages is 1 ? throw new InvalidOperationException("Message bus is down") : base.PublishMessageAsync(message, delay);
+        }
+    }
+
     private sealed class FailingCacheRepository(MyAppElasticConfiguration configuration) : EmployeeRepository(configuration)
     {
         protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query) => throw new InvalidOperationException("Cache is down");
@@ -1580,6 +1590,22 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var stored = await _employeeRepository.GetAllAsync(o => o.ImmediateConsistency());
         Assert.Equal(["patched", "employee 2", "employee 3"], stored.Documents.OrderBy(e => e.Id).Select(e => e.Name));
         Assert.Equal(1, changes);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenUpdateCallbackCancelsAfterAnotherError_StopsAfterThePage()
+    {
+        // Arrange: the message about the first page fails, and the callback cancels on the second one
+        await _employeeRepository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
+        using var repository = new FailingFirstMessageRepository(_configuration);
+
+        // Act
+        await Assert.ThrowsAsync<OperationCanceledException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Partial, "name", "patched"),
+            o => o.PageLimit(1).UpdateCallback(_ => throw new OperationCanceledException())));
+
+        // Assert
+        var stored = await _employeeRepository.GetAllAsync(o => o.ImmediateConsistency());
+        Assert.Equal(2, stored.Documents.Count(e => e.Name == "patched"));
     }
 
     [Fact]

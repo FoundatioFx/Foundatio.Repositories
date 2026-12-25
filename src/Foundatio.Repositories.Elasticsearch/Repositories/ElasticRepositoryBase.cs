@@ -938,6 +938,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (removedDocs.Count > 0)
             handlerError = await RunHandlersAsync(() => OnDocumentsRemovedAsync(removedDocs, options)).AnyContext();
 
+        if (found is not null)
+            found.HandlerError = handlerError;
+
         ThrowForFailedWrites(docs, results, "removing", handlerError);
     }
 
@@ -950,6 +953,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// </summary>
     private sealed record FoundDocuments(IIndex Index, IReadOnlyDictionary<T, PatchTarget> Targets)
     {
+        /// <summary>The error of the event handlers or the cache. RemoveAsync only throws it when every document was removed.</summary>
+        public ExceptionDispatchInfo? HandlerError { get; set; }
+
         public void SetResults(IReadOnlyList<T> documents, WriteResult[] results)
         {
             for (int i = 0; i < results.Length; i++)
@@ -1105,7 +1111,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             modified += patched.Count;
             var error = await RunHandlersAsync(() => OnDocumentsPatchedAsync(patched, patchOptions, isByQuery: true)).AnyContext();
-            result.HandlerError ??= error;
+            result.AddHandlerError(error);
         }
 
         await WritePagesAsync(result, query.Clone<RepositoryQuery<T>>().OnlyIds(), options.Clone().Cache(false).ReadCache(false), "patching", async (page, useAlias) =>
@@ -1129,7 +1135,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                 await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
             }).AnyContext();
-            result.HandlerError ??= error;
+            result.AddHandlerError(error);
         }
 
         ThrowForFailedPages(result, "patching");
@@ -1145,8 +1151,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         /// <summary>The error that stopped the paging, for example a search that failed.</summary>
         public ExceptionDispatchInfo? Exception { get; set; }
 
-        /// <summary>The first error of the event handlers, the cache or a callback. It only stops the paging when it is a cancellation.</summary>
-        public ExceptionDispatchInfo? HandlerError { get; set; }
+        /// <summary>The first error of the event handlers, the cache or a callback, or the cancellation that stopped the paging.</summary>
+        public ExceptionDispatchInfo? HandlerError { get; private set; }
+
+        public void AddHandlerError(ExceptionDispatchInfo? error)
+        {
+            if (HandlerError is null || error?.SourceException is OperationCanceledException)
+                HandlerError = error;
+        }
     }
 
     /// <summary>
@@ -1548,10 +1560,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             }
             catch (Exception ex) when (found.Targets.Values.All(t => t.IsRemoveSent))
             {
-                // One exception reports the failed documents of all pages, or else the first error of the handlers.
+                // One exception reports the failed documents of all pages, or else the error of the handlers.
                 if (found.Targets.Values.All(t => t.Result.Status is WriteStatus.Succeeded))
-                    result.HandlerError ??= ExceptionDispatchInfo.Capture(ex);
+                    result.AddHandlerError(ExceptionDispatchInfo.Capture(ex));
             }
+
+            result.AddHandlerError(found.HandlerError);
 
             // An overridden RemoveAsync can skip documents.
             var targets = found.Targets.Values.Where(t => t.IsRemoveSent).ToList();
