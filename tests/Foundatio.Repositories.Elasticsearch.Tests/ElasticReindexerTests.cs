@@ -244,6 +244,7 @@ public sealed class ElasticReindexerTests
 
     [Theory]
     [InlineData("GET /old/_alias", 500, "{}", "could not read aliases")]
+    [InlineData("GET /new/_alias", 500, "{}", "could not read aliases")]
     [InlineData("HEAD /new", 404, "", "the new index does not exist")]
     [InlineData("GET /old/_stats", 403, "{}", "could not read the sequence numbers")]
     [InlineData("GET /old/_stats", 200, """{ "_shards": { "total": 2, "successful": 1, "failed": 1 }, "_all": {}, "indices": {} }""", "could not read the sequence numbers")]
@@ -307,6 +308,19 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheOldIndexHasTheAlias_OnlyMovesItFromThere()
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch();
+
+        // Act
+        await elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert - Elasticsearch refuses the update if another reindex has just moved the alias
+        Assert.Equal("""{"actions":[{"remove":{"index":"old","alias":"alias","must_exist":true}},{"add":{"index":"new","alias":"alias"}}]}""", elasticsearch.AliasUpdate);
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheAliasUpdateIsRefused_DoesNotSayThatItMayHaveMoved()
     {
         // Arrange
@@ -325,13 +339,12 @@ public sealed class ElasticReindexerTests
     public async Task ReindexAsync_WhenItIsUnknownWhetherTheAliasMoved_SaysSo()
     {
         // Arrange
-        var elasticsearch = new StubElasticsearch();
+        var elasticsearch = new StubElasticsearch { ["POST /_aliases"] = (503, "{}") };
         elasticsearch.OnRequest = request =>
         {
-            if (request is not "POST /new/_count")
+            if (request is not "POST /_aliases")
                 return;
 
-            elasticsearch["POST /_aliases"] = (503, "{}");
             elasticsearch["GET /_alias/alias"] = (503, "{}");
             elasticsearch["GET /new/_alias"] = (503, "{}");
         };
@@ -375,6 +388,7 @@ public sealed class ElasticReindexerTests
     [InlineData("POST /old/_count")]
     [InlineData("POST /new/_count")]
     [InlineData("GET /old/_alias")]
+    [InlineData("GET /new/_alias")]
     [InlineData("POST /_aliases")]
     public async Task ReindexAsync_WhenARequestIsRejectedDuringTheSwitch_TriesAgain(string request)
     {
@@ -452,6 +466,52 @@ public sealed class ElasticReindexerTests
         // Assert
         Assert.Equal(expectedPasses, CountLastPasses(elasticsearch));
         Assert.Equal(expectedPasses is 1, ex is ReindexIncompleteException);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheCatchUpFails_DoesNotMoveTheAlias()
+    {
+        // Arrange - the old index changes during the first pass
+        var elasticsearch = new StubElasticsearch();
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is not "POST /_reindex")
+                return;
+
+            if (elasticsearch.Requests.Count(r => r == request) > 1)
+                elasticsearch["GET /_tasks/node:1"] = (200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 10, "created": 4, "failures": [] } }""");
+
+            elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("only 4 of 10", ex.Reason);
+        Assert.DoesNotContain("PUT /old/_block/write", elasticsearch.Requests);
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{ "took": 1, "timed_out": true, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [] } }""")]
+    [InlineData("""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 0, "failed": 1 }, "hits": { "hits": [] } }""")]
+    public async Task ReindexAsync_WhenTheChangesAreIncomplete_DoesNotMoveTheAlias(string changes)
+    {
+        // Arrange
+        var elasticsearch = new StubElasticsearch { ["POST /old/_search"] = (200, changes) };
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "PUT /old/_block/write")
+                elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
+        };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => elasticsearch.CreateReindexer().ReindexAsync(StubElasticsearch.WorkItem));
+
+        // Assert
+        Assert.Contains("could not read which documents of the old index changed", ex.Reason);
+        Assert.DoesNotContain("POST /_aliases", elasticsearch.Requests);
     }
 
     [Fact]
