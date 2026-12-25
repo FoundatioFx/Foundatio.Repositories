@@ -448,23 +448,29 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(1, 502)]
-    [InlineData(1, null)]
-    [InlineData(2, 502)]
-    [InlineData(2, null)]
-    public async Task PatchAsync_WhenAppliedButResponseIsLost_CountsOnce(int count, int? statusCode)
+    [InlineData(1, 502, false)]
+    [InlineData(1, null, false)]
+    [InlineData(2, 502, false)]
+    [InlineData(2, null, false)]
+    [InlineData(1, 502, true)]
+    [InlineData(1, null, true)]
+    [InlineData(2, 502, true)]
+    [InlineData(2, null, true)]
+    public async Task PatchAsync_WhenAppliedButResponseIsLost_CountsOnce(int count, int? statusCode, bool hasTwoNodes)
     {
         // Arrange
+        using var configuration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { HasTwoNodes = hasTwoNodes };
+        var repository = new EmployeeRepository(configuration);
         var employees = NewEmployees(count);
-        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
-        int writes = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
-        _invoker.LoseResponse(HttpMethod.POST, "/_bulk", statusCode);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency());
+        int writes = configuration.Invoker.CountRequests(HttpMethod.POST, "/_bulk");
+        configuration.Invoker.LoseResponse(HttpMethod.POST, "/_bulk", statusCode);
 
         // Act
-        await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(_employeeRepository, employees, new ActionPatch<Employee>(e => e.Age++)));
+        await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(repository, employees, new ActionPatch<Employee>(e => e.Age++)));
 
         // Assert
-        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
+        Assert.Equal(hasTwoNodes ? 2 : 1, configuration.Invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
         var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
         Assert.Equal(employees.Select(e => (e.Id, e.Age + 1)).Order(), stored.Select(e => (e.Id, e.Age)).Order());
     }

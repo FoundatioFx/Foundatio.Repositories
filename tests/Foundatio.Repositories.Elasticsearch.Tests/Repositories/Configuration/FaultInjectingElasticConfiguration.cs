@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +25,20 @@ public sealed class FaultInjectingElasticConfiguration(IQueue<WorkItemData> work
     : MyAppElasticConfiguration(workItemQueue, cacheClient, messageBus, loggerFactory)
 {
     public FaultInjectingRequestInvoker Invoker { get; } = new();
+
+    /// <summary>Gives the client a second address of the test cluster, so it sends a request that fails on one node to the other.</summary>
+    public bool HasTwoNodes { get; init; }
+
+    protected override NodePool CreateConnectionPool()
+    {
+        var pool = base.CreateConnectionPool();
+        if (!HasTwoNodes)
+            return pool;
+
+        var uri = pool.Nodes.First().Uri;
+        string host = uri.HostNameType is UriHostNameType.Dns ? Dns.GetHostAddresses(uri.Host, AddressFamily.InterNetwork)[0].ToString() : "localhost";
+        return new StaticNodePool([uri, new UriBuilder(uri) { Host = host }.Uri]);
+    }
 
     protected override ElasticsearchClient CreateElasticClient()
     {

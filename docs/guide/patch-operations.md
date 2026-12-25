@@ -597,7 +597,7 @@ These rules are the same for one ID and for several:
 - Patches that Elasticsearch rejects because of load (429 or 503) or because the index is blocked for writes are retried, and so are documents that couldn't be read.
 - After a timeout, a lost response or a 502, the repository doesn't send the patch again, because it may have been applied. It throws `DocumentException`. Read the document again to see whether a patch like `e => e.Count++` was applied.
 - An `ActionPatch` callback that throws runs once. The patch isn't retried.
-- When the Elasticsearch client is configured with several nodes, it sends a failed request to the next node itself. If the first node applied the write of a JsonPatch, ActionPatch or pipeline PartialPatch, the second one reports a version conflict, which is retried. For `IVersioned` entities, such a patch can still run twice.
+- When the Elasticsearch client is configured with several nodes, it sends a failed request to the next node itself. A JsonPatch, ActionPatch or pipeline PartialPatch of an `IVersioned` entity is still applied once: the second node reports a conflict, and the repository throws `DocumentException` because the conflict can be with its own write. A script like `ctx._source.count++` can run twice.
 
 ## Performance Considerations
 
