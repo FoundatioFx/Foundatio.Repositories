@@ -30,6 +30,9 @@ internal enum WriteStatus
 /// </summary>
 internal readonly record struct WriteResult(WriteStatus Status, string? Error = null, Exception? Exception = null, ElasticDocumentVersion Version = default)
 {
+    /// <summary>The stored document may not be the cached one: a failed write can still have been applied, and a conflict means that something else wrote it.</summary>
+    public bool IsStoredDocumentUnknown => Status is WriteStatus.Failed or WriteStatus.Conflict;
+
     /// <summary>A version-checked write found no document. Elasticsearch reports it as a conflict and only the reason tells them apart.</summary>
     public bool IsMissingDocument => Status is WriteStatus.Conflict && Error!.EndsWith("no document was found", StringComparison.Ordinal);
 

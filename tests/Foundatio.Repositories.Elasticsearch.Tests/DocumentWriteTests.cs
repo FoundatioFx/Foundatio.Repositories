@@ -118,6 +118,140 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task SaveAsync_WhenRequestsAreSlow_StopsRetryingAfterTimeLimit()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        int putsBefore = _invoker.CountRequests(HttpMethod.PUT, "/_doc/");
+        _repository.TimeProvider = new SlowRequestTimeProvider(() => _invoker.CountRequests(HttpMethod.PUT, "/_doc/"), TimeSpan.FromSeconds(20));
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 503, $$"""{"error":{{UnavailableError}},"status":503}""", count: 11);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employee));
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.PUT, "/_doc/") - putsBefore);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveAsync_WhenAppliedButResponseIsLost_InvalidatesCache(bool bulk)
+    {
+        // Arrange
+        var employee = NewEmployee("cached");
+        employee.EmailAddress = "one@example.com";
+        await _repository.AddAsync(employee, o => o.Cache());
+        var other = await _repository.AddAsync(NewEmployee("other"));
+        const string emailCacheKey = "Employee:email:one@example.com";
+        Assert.True(await _cache.ExistsAsync(emailCacheKey));
+        await ChangeInElasticsearchAsync(employee, "applied");
+        _invoker.Respond(bulk ? HttpMethod.POST : HttpMethod.PUT, bulk ? "/_bulk" : "/_doc/", 504, "{}");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => bulk
+            ? _repository.SaveAsync([employee, other])
+            : _repository.SaveAsync(employee));
+
+        // Assert
+        Assert.Equal("applied", (await _repository.GetByIdAsync(employee.Id, o => o.Cache()))?.Name);
+        Assert.False(await _cache.ExistsAsync(emailCacheKey));
+    }
+
+    [Fact]
+    public async Task SaveAsync_WhenStoredDocumentIsNewer_InvalidatesCache()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("cached"), o => o.Cache());
+        await ChangeInElasticsearchAsync(employee, "newer");
+
+        // Act
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee));
+
+        // Assert
+        Assert.Equal("newer", (await _repository.GetByIdAsync(employee.Id, o => o.Cache()))?.Name);
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Added)]
+    [InlineData(ChangeType.Saved)]
+    [InlineData(ChangeType.Removed)]
+    public async Task WriteAsync_WhenHandlerThrows_InvalidatesConflictedDocument(ChangeType changeType)
+    {
+        // Arrange
+        var other = NewEmployee("other");
+        if (changeType is not ChangeType.Added)
+            await _repository.AddAsync(other);
+        var conflicted = await _repository.AddAsync(NewEmployee("cached"), o => o.Cache());
+        await ChangeInElasticsearchAsync(conflicted, "newer");
+        _repository.DocumentsChanged.AddSyncHandler((_, _) => throw new InvalidOperationException());
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => changeType switch
+        {
+            ChangeType.Added => _repository.AddAsync([other, conflicted]),
+            ChangeType.Saved => _repository.SaveAsync([other, conflicted]),
+            _ => _repository.RemoveAsync([other, conflicted])
+        });
+
+        // Assert
+        Assert.Equal("newer", (await _repository.GetByIdAsync(conflicted.Id, o => o.Cache()))?.Name);
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenAppliedButResponseIsLost_InvalidatesCachedMiss()
+    {
+        // Arrange
+        var employee = NewEmployee("applied");
+        employee.EmailAddress = "one@example.com";
+        const string emailCacheKey = "Employee:email:one@example.com";
+        Assert.Null((await _repository.GetByEmailAddressAsync(employee.EmailAddress)).Document);
+        Assert.True(await _cache.ExistsAsync(emailCacheKey));
+        _invoker.Respond(HttpMethod.PUT, "/_doc/", 504, "{}");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.AddAsync(employee));
+
+        // Assert
+        Assert.False(await _cache.ExistsAsync(emailCacheKey));
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WhenAppliedButResponseIsLost_InvalidatesCache()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("cached"), o => o.Cache());
+        await _client.DeleteAsync<Employee>(employee.Id, d => d.Index(_configuration.Employees.Name), TestCancellationToken);
+        _invoker.Respond(HttpMethod.DELETE, "/_doc/", 504, "{}");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => _repository.RemoveAsync(employee));
+
+        // Assert
+        Assert.Null(await _repository.GetByIdAsync(employee.Id, o => o.Cache()));
+    }
+
+    [Theory]
+    [InlineData(400, """{"type":"document_parsing_exception","reason":"failed to parse"}""", "1 Conflict, 1 Failed")]
+    [InlineData(429, RejectedError, "1 Conflict, 1 Rejected")]
+    public async Task AddAsync_WithDuplicateAndOtherFailure_ReportsTheOtherFailure(int status, string error, string counts)
+    {
+        // Arrange
+        var duplicate = NewEmployee("duplicate");
+        var failed = NewEmployee("failed");
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"create":{"_index":"employees","_id":"{{duplicate.Id}}","status":409,"error":{"type":"version_conflict_engine_exception","reason":"document already exists"} } },
+              {"create":{"_index":"employees","_id":"{{failed.Id}}","status":{{status}},"error":{{error}} } }
+            ]}
+            """);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.AddAsync([duplicate, failed], o => o.Retry(0)));
+
+        // Assert
+        Assert.Contains($"2 of 2 documents (ids: {duplicate.Id}, {failed.Id}): {counts}. [{status}]", exception.Message);
+    }
+
+    [Fact]
     public async Task AddAsync_WhenBulkIsPartlyRejected_ResendsOnlyRejectedDocuments()
     {
         // Arrange
@@ -284,7 +418,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task SaveAsync_WhenIndexHasNoSequenceNumbers_Throws()
+    public async Task WriteAsync_WhenIndexHasNoSequenceNumbers_Throws()
     {
         // Arrange: what Elasticsearch returns for an index with index.disable_sequence_numbers
         var fromWrite = NewEmployee("one");
@@ -297,10 +431,31 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.SaveAsync(fromWrite));
         await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.SaveAsync([fromWrite, fromOtherIndex]));
         await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.SaveAsync(fromOtherIndex));
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.RemoveAsync(fromWrite));
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.RemoveAsync([fromWrite, fromOtherIndex]));
         Assert.Empty(_notified);
 
         await _repository.SaveAsync(fromWrite, o => o.SkipVersionCheck());
-        Assert.Equal(["one"], _notified);
+        fromWrite.Version = "0:-2";
+        await _repository.RemoveAsync(fromWrite, o => o.SkipVersionCheck());
+        Assert.Equal(["one", "one"], _notified);
+    }
+
+    [Fact]
+    public async Task PatchAsync_WhenVersionCannotBeChecked_DoesNotRetry()
+    {
+        // Arrange
+        var employee = await _repository.AddAsync(NewEmployee("one"));
+        int attempts = 0;
+        void Fail(Employee _)
+        {
+            attempts++;
+            throw new DocumentVersioningNotSupportedException();
+        }
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => _repository.PatchAsync(employee.Id, new ActionPatch<Employee>(Fail)));
+        Assert.Equal(1, attempts);
     }
 
     [Fact]
@@ -365,4 +520,19 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     private static Employee NewEmployee(string name) => EmployeeGenerator.Generate(ObjectId.GenerateNewId().ToString(), name);
+
+    /// <summary>Changes the stored document without the repository, like another process or a write whose response got lost.</summary>
+    private async Task ChangeInElasticsearchAsync(Employee employee, string name)
+    {
+        var changed = EmployeeGenerator.Generate(employee.Id, name);
+        var response = await _client.IndexAsync(changed, i => i.Index(_configuration.Employees.Name).Id(changed.Id), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+    }
+
+    /// <summary>A clock on which every request takes <paramref name="requestDuration"/>.</summary>
+    private sealed class SlowRequestTimeProvider(Func<int> countRequests, TimeSpan requestDuration) : TimeProvider
+    {
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => countRequests() * requestDuration.Ticks;
+    }
 }

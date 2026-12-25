@@ -507,7 +507,7 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 
 | Exception | When Thrown | Retryable? |
 |-----------|------------|------------|
-| `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists | No — remove the existing document or use `SaveAsync` |
+| `DuplicateDocumentException` | `AddAsync` when a document with the same ID already exists, and no document in the call failed for another reason | No — remove the existing document or use `SaveAsync` |
 | `VersionConflictDocumentException` | `SaveAsync` / `RemoveAsync(document)` / `PatchAsync` when the document version doesn't match (HTTP 409) | Yes — re-fetch the document and retry |
 | `DocumentNotFoundException` | `PatchAsync` when the target document doesn't exist (HTTP 404) | No — verify the document ID |
 | `DocumentValidationException` | Any write operation when document validation fails | No — fix the document data |
@@ -518,9 +518,9 @@ Foundatio.Repositories uses typed exceptions so callers can handle specific fail
 
 When `AddAsync`, `SaveAsync` or `RemoveAsync` is called with multiple documents, some may succeed and others may fail. The repository:
 
-1. **Processes all successes first** — fires events, populates cache, sends notifications.
-2. **Leaves failed documents' cache unchanged** — failed writes don't mutate Elasticsearch, so existing cache entries remain valid. The writer that caused a conflict handles its own cache update via message bus notifications.
-3. **Throws a typed exception** — `DuplicateDocumentException` for add, `VersionConflictDocumentException` for save and remove.
+1. **Removes conflicting and failed documents from the cache** — the stored document may differ from the cached one, because someone else wrote it or because a write that timed out was applied anyway. Documents rejected because of load were never written, so their entries stay.
+2. **Processes all successes** — fires events, populates cache, sends notifications.
+3. **Throws a typed exception** — `DuplicateDocumentException` for an add where every failure is a duplicate, `VersionConflictDocumentException` for a save or remove with a conflict, otherwise usually `DocumentException`. The message counts the failures of each kind.
 
 ```csharp
 try
@@ -529,8 +529,7 @@ try
 }
 catch (DuplicateDocumentException ex)
 {
-    // Successful documents were fully processed.
-    // Duplicate documents: existing cache entries preserved (nothing was mutated).
+    // Every document that isn't a duplicate was fully processed.
     _logger.LogWarning(ex, "Partial failure: some documents already existed");
 }
 catch (VersionConflictDocumentException ex)
@@ -548,7 +547,7 @@ catch (VersionConflictDocumentException ex)
 - **HTTP 409** (Version Conflict) — **not** retried; the caller must handle conflict resolution
 - `DuplicateDocumentException` — **not** retried
 
-Each retry logs a warning with the number of rejected documents, the attempt and Elasticsearch's reason. Patches go through the repository resilience policy, which also retries version conflicts on the fetch-and-index paths. See [Versioning: Retry options](/guide/versioning#retry-options).
+No retry starts more than 30 seconds after the first request, so a write can fail with retries left when the requests themselves are slow. Each retry logs a warning with the number of rejected documents, the attempt and Elasticsearch's reason. Patches go through the repository resilience policy, which also retries version conflicts on the fetch-and-index paths. See [Versioning: Retry options](/guide/versioning#retry-options).
 
 ::: info Reindex task-status polling uses its own backoff
 This resilience policy covers the initial reindex kickoff request. Once reindexing has started, progress is monitored by repeatedly polling the Elasticsearch task status API, which is a plain "did this succeed" response rather than a thrown exception — so it isn't covered by the policy above. That polling loop has its own dedicated exponential backoff (1 second, doubling up to a 30 second cap, with +/-25% jitter so concurrent reindex operations failing for the same reason don't retry in lockstep) on failure. See [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) for the scenario this protects against.
