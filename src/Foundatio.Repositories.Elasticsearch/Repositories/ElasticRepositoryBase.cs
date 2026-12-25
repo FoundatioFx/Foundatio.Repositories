@@ -200,9 +200,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public virtual async Task<bool> PatchAsync(Id id, IPatchOperation operation, ICommandOptions? options = null)
     {
-        if (String.IsNullOrEmpty(id.Value))
-            throw new ArgumentNullException(nameof(id));
-
+        ArgumentException.ThrowIfNullOrEmpty(id.Value, nameof(id));
         ArgumentNullException.ThrowIfNull(operation);
 
         if (operation is JsonPatch { Patch: null or { Operations: null or { Count: 0 } } })
@@ -680,8 +678,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public Task RemoveAsync(Id id, ICommandOptions? options = null)
     {
-        if (String.IsNullOrEmpty(id))
-            throw new ArgumentNullException(nameof(id));
+        ArgumentException.ThrowIfNullOrEmpty(id.Value, nameof(id));
 
         return RemoveAsync((Ids)id, options);
     }

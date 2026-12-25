@@ -542,6 +542,13 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task WriteAsync_WithEmptyId_ThrowsArgumentException()
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => _repository.PatchAsync("", new ActionPatch<Employee>(e => e.Name = "patched")));
+        await Assert.ThrowsAsync<ArgumentException>(() => _repository.RemoveAsync(""));
+    }
+
+    [Fact]
     public async Task SaveAsync_WithVersionCheckOption_ChecksOnlyWhenTrue()
     {
         // Arrange
