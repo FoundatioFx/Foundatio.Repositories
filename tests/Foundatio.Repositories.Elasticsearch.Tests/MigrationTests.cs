@@ -9,6 +9,7 @@ using Foundatio.Messaging;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
+using Foundatio.Resilience;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -577,6 +578,33 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.Null(cancelledState.ErrorMessage);
         Assert.Equal(MigrationResult.Success, result);
         Assert.Equal(2, migration.Runs);
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhenCancelledMigrationFailsWithAnotherException_ReturnsCancelled()
+    {
+        // Arrange
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var services = new ServiceCollection();
+        services.AddSingleton<IResiliencePolicyProvider>(new ResiliencePolicyProvider().WithPolicy<MigrationManager>(new ResiliencePolicy { MaxAttempts = 1 }));
+        await using var serviceProvider = services.BuildServiceProvider();
+        var migrationManager = new MigrationManager(serviceProvider, _migrationStateRepository, _lockProvider, Log);
+        migrationManager.Migrations.Add(new CallbackMigration(MigrationType.VersionedAndResumable, 2, async () =>
+        {
+            await cancellation.CancelAsync();
+            throw new InvalidOperationException("The client reported the cancelled request as a failure.");
+        }));
+
+        // Act
+        var result = await migrationManager.RunMigrationsAsync(cancellation.Token);
+
+        // Assert
+        Assert.Equal(MigrationResult.Cancelled, result);
+        var state = await _migrationStateRepository.GetByIdAsync("2");
+        Assert.NotNull(state);
+        Assert.Null(state.CompletedUtc);
+        Assert.Null(state.ErrorMessage);
     }
 
     [Theory]

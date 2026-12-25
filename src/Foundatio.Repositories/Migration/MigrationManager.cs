@@ -151,9 +151,10 @@ public class MigrationManager
         {
             await migrationsLock.RunWithRenewalAsync(() => ExecuteMigrationAsync(info.Migration, migrationsLock, cancellationToken)).AnyContext();
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && info.Migration.MigrationType != MigrationType.Versioned)
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && info.Migration.MigrationType != MigrationType.Versioned)
         {
-            // leave it marked as started so it runs again
+            // leave it marked as started so it runs again, whatever it threw: clients can report a cancelled request as their own error
+            _logger.LogInformation(ex, "Migration {Id} was cancelled: {Message}", info.Migration.GetId(), ex.Message);
             return MigrationResult.Cancelled;
         }
         catch (Exception ex)
