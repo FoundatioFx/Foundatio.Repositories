@@ -92,7 +92,7 @@ await repository.RemoveAsync(employee);
 | `FindAsync` | Filters deleted | Yes | Uses `SoftDeletesQueryBuilder` |
 | `FindOneAsync` | Filters deleted | Yes | Uses `SoftDeletesQueryBuilder` |
 | `CountAsync` | Filters deleted | Yes | Only counts active documents |
-| `ExistsAsync` | Filters deleted | Yes | Uses search for soft-delete models |
+| `ExistsAsync` | Filters deleted | Yes | By ID: real-time read. By query: search |
 
 ### Write Operations
 
@@ -325,39 +325,12 @@ await repository.SaveAsync(employee);
 ```
 
 ::: tip
-Set `OriginalsEnabled = true` in your repository to enable soft delete transition detection. Without this, soft deletes will send `ChangeType.Saved` instead of `ChangeType.Removed`.
+Set `OriginalsEnabled = true` in your repository to enable soft delete transition detection. Without it, soft deletes send `ChangeType.Saved`. Only `SaveAsync` detects the change: a patch that sets `IsDeleted` always sends `ChangeType.Saved`.
 :::
 
 ## Cache Behavior
 
-The repository maintains a special cache list to handle eventual consistency:
-
-### How It Works
-
-1. When a document is soft-deleted, its ID is added to a `"deleted"` list in cache
-2. The list has a 30-second TTL
-3. Queries automatically exclude IDs in the `"deleted"` list
-
-```csharp
-// When you soft-delete:
-employee.IsDeleted = true;
-await repository.SaveAsync(employee);
-
-// Internally:
-// 1. Document is indexed to Elasticsearch
-// 2. ID is added to "deleted" cache list (30s TTL)
-// 3. Subsequent queries exclude this ID from results
-```
-
-### Purpose
-
-This handles the eventual consistency window where:
-1. Document is soft-deleted
-2. Elasticsearch hasn't indexed the change yet
-3. Cache knows about the deletion
-4. Queries correctly exclude the document
-
-After 30 seconds, Elasticsearch should have indexed the change, and the cache entry expires.
+After `SaveAsync` soft-deletes a document, the repository keeps its ID in the cache for 30 seconds and excludes it from queries, so it disappears before Elasticsearch refreshes the index. See [Soft Delete Cache Behavior](/guide/caching#soft-delete-cache-behavior).
 
 ## Query Filtering Implementation
 
@@ -382,6 +355,8 @@ The `SoftDeletesQueryBuilder` automatically adds filters to queries:
 public class Employee : IIdentity, IHaveDates, ISupportSoftDeletes
 {
     public string Id { get; set; }
+    public DateTime CreatedUtc { get; set; }
+    public DateTime UpdatedUtc { get; set; }
     public bool IsDeleted { get; set; }
     public DateTime? DeletedUtc { get; set; }
     public string DeletedBy { get; set; }
