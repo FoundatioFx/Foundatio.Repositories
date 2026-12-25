@@ -85,6 +85,32 @@ public sealed class IndexCompatibilityTests : ElasticRepositoryTestBase
         Assert.Equal(physicalName, Assert.Single(results).Name);
     }
 
+    [Theory]
+    [InlineData("versioned", "-v1", "-v1-es8")]
+    [InlineData("versioned", "-v1", "-restored")]
+    [InlineData("versioned", "-v1", "")]
+    [InlineData("daily", "-v1-2024.01.15", "-restored")]
+    public async Task GetIndexCompatibilityAsync_WhenIndexInUseHasAnotherName_ReturnsItWithRetainedIndexes(string kind, string retainedSuffix, string inUseSuffix)
+    {
+        // Arrange
+        using VersionedIndex index = kind is "daily" ? new DailyIndex<object>(_configuration, _name, 2) : new VersionedIndex<object>(_configuration, _name, 2);
+        string retained = $"{_name}{retainedSuffix}";
+        string inUse = $"{_name}{inUseSuffix}";
+        string unrelated = $"{_name}-archive";
+        await using var _ = await CreateIndexesAsync(retained, inUse, unrelated);
+        if (inUse != index.Name)
+        {
+            var aliasResponse = await _client.Indices.PutAliasAsync(inUse, index.Name, TestCancellationToken);
+            Assert.True(aliasResponse.IsValidResponse, aliasResponse.GetErrorMessage());
+        }
+
+        // Act
+        var results = await index.GetIndexCompatibilityAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(new[] { retained, inUse }.Order(StringComparer.Ordinal), results.Select(r => r.Name).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public async Task GetIndexCompatibilityAsync_WithNoPhysicalIndexes_ReturnsEmpty()
     {
@@ -139,7 +165,7 @@ public sealed class IndexCompatibilityTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(100, results.Count);
-        Assert.Equal(["/", "/events-v*"], configuration.Requests);
+        Assert.Equal(["/", "/events,events-v*"], configuration.Requests);
     }
 
     [Theory]

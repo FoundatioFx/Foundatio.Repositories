@@ -14,10 +14,11 @@ public interface IIndexCompatibility : IIndex
     /// is never run by the library itself, and sends two requests regardless of the number of physical indexes.
     /// </summary>
     /// <remarks>
-    /// Includes retained schema versions, expired partitions, reindex error indexes, closed and hidden indexes, and
-    /// replacement indexes that use the original index name as an alias. Requires the <c>monitor</c> cluster privilege
-    /// and the <c>view_index_metadata</c> index privilege. Elasticsearch silently leaves indexes that the credentials
-    /// cannot see out of a wildcard match, so an empty result for an index that should exist means that it was not visible.
+    /// Includes every index that has <see cref="IIndex.Name"/> as an alias, whatever that index is called, as well as retained
+    /// schema versions, expired partitions, reindex error indexes, closed and hidden indexes, and replacement indexes that
+    /// use the original index name as an alias. Requires the <c>monitor</c> cluster privilege and the
+    /// <c>view_index_metadata</c> privilege on <see cref="IIndex.Name"/> and on the versioned index names. For versioned and
+    /// time-series indexes, Elasticsearch silently leaves out what the credentials cannot see, so the result can be incomplete.
     /// </remarks>
     /// <param name="cancellationToken">The token used to cancel the requests.</param>
     /// <returns>One result per visible physical index, or an empty collection when there are none.</returns>

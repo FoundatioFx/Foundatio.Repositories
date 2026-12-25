@@ -1181,9 +1181,11 @@ foreach (var index in configuration.Indexes.OfType<IIndexCompatibility>())
 }
 ```
 
-The check only reads, and runs only when you call it. It sends two requests per configured index, however many partitions exist. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant.
+The check only reads, and runs only when you call it. It sends two requests per configured index, however many partitions exist. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant. Every index that has the configured name as an alias is included too, whatever it is called, because the repository reads and writes it.
 
-The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on the index names. A denied request throws `RepositoryException` for that index; catch it inside the loop to continue with the others. For versioned and time-series indexes, Elasticsearch leaves out indexes that the credentials cannot see without reporting an error, so treat an empty result for an existing index as missing access.
+Raising the schema version does not recreate an index in use whose name the library did not choose, such as `employees-restored` behind the alias `employees`. Recreate it with the Upgrade Assistant, or reindex it into `employees-v{version}` yourself and move the alias.
+
+The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on both the configured name and the index names, such as `employees` and `employees-v*`. A denied request throws `RepositoryException` for that index; catch it inside the loop to continue with the others. For versioned and time-series indexes, Elasticsearch leaves out indexes that the credentials cannot see without reporting an error, so an empty or incomplete result can mean missing access.
 
 A schema version (`employees-v2`) is unrelated to the Elasticsearch version that created the index. Use the Upgrade Assistant to check indexes that Foundatio does not manage.
 

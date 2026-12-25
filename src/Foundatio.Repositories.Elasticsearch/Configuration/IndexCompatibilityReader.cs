@@ -18,11 +18,14 @@ internal static class IndexCompatibilityReader
     {
         int serverMajor = await GetServerMajorAsync(index, cancellationToken).AnyContext();
 
-        // IgnoreUnavailable would report a named index that the credentials cannot read as missing instead of forbidden.
-        string pattern = index.PhysicalIndexPattern;
+        // The name finds the index in use, whatever that index is called. IgnoreUnavailable keeps a missing alias from hiding the
+        // retained indexes. A single name doesn't need it, and there it would report a forbidden index as missing.
+        bool isWildcard = index.PhysicalIndexPattern != index.Name;
+        string pattern = isWildcard ? $"{index.Name},{index.PhysicalIndexPattern}" : index.Name;
         var response = await index.Configuration.Client.Indices.GetAsync(Indices.Parse(pattern), d => d
             .Features(Feature.Aliases, Feature.Settings)
-            .ExpandWildcards(ExpandWildcard.All), cancellationToken).AnyContext();
+            .ExpandWildcards(ExpandWildcard.All)
+            .IgnoreUnavailable(isWildcard), cancellationToken).AnyContext();
         cancellationToken.ThrowIfCancellationRequested();
 
         if (response.ElasticsearchServerError?.Status is 404)
@@ -42,8 +45,10 @@ internal static class IndexCompatibilityReader
         var results = new List<IndexCompatibilityInfo>(response.Indices.Count);
         foreach (var (name, state) in response.Indices)
         {
+            bool isInUse = name == index.Name || state.Aliases?.ContainsKey(index.Name) is true;
+
             // The Upgrade Assistant replaces an index with a renamed copy and turns the original name into an alias.
-            if (!index.IsPhysicalIndexName(name) && state.Aliases?.Keys.Any(alias => index.IsPhysicalIndexName(alias)) is not true)
+            if (!isInUse && !index.IsPhysicalIndexName(name) && state.Aliases?.Keys.Any(alias => index.IsPhysicalIndexName(alias)) is not true)
                 continue;
 
             if (!Int32.TryParse(state.Settings?.Index?.Version?.Created, out int createdVersion))
