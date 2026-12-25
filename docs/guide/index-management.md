@@ -1336,7 +1336,7 @@ Reindexing is protected by a distributed lock keyed on the index alias to preven
 - Only one reindex per logical index can run at a time — subsequent version transitions wait for the current one to complete
 
 ::: warning The lock only covers processes that share a cache
-The lock is kept in the `ICacheClient` that you pass to `ElasticConfiguration`. Without one, or with an `InMemoryCacheClient`, it only covers one process. If you run more than one, use a distributed cache such as Redis. Otherwise two processes can reindex the same index at the same time. The one that finishes first cancels the copies of the other, which then fails with a `ReindexIncompleteException`, but a copy that starts right after that can still replace newer documents.
+The lock is kept in the `ICacheClient` that you pass to `ElasticConfiguration`. Without one, or with an `InMemoryCacheClient`, it only covers one process. If you run more than one, use a distributed cache such as Redis. Otherwise two processes can reindex the same index at the same time. They cancel each other's copies, so at least one of them fails with a `ReindexIncompleteException`. This makes it unlikely that a write is lost or an update is reverted, but only a shared lock rules it out.
 :::
 
 ### Why Alias-Only Keys
