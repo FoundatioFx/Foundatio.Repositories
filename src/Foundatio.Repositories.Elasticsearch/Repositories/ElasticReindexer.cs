@@ -79,8 +79,8 @@ public class ElasticReindexer
     /// <remarks>
     /// The aliases only move after every document was copied, or every document changed since <see cref="ReindexWorkItem.StartUtc"/>
     /// if it is set. While the last changes are copied and the aliases move, Elasticsearch refuses writes to the old index with the
-    /// status 403. If the number of documents doesn't match or the script skipped some, the old index is kept and a warning is
-    /// logged. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex.
+    /// status 403. The old index is kept and a warning is logged if the number of documents doesn't match, the script skipped some,
+    /// or a start time is set. An exception thrown by <paramref name="progressCallbackAsync"/> stops the reindex.
     /// </remarks>
     /// <exception cref="ReindexIncompleteException">
     /// Documents may be missing from the new index. Unless the message says that the aliases have moved or may have moved, they still point to the
@@ -151,15 +151,15 @@ public class ElasticReindexer
         long skippedCount = firstPassResult.Skipped + await CopyChangesAsync(workItem, progressCallbackAsync, 85, 90, firstPassState, catchUpState).AnyContext();
 
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
-        await SwitchToNewIndexAsync(workItem, progressCallbackAsync, catchUpState, skippedCount, isNewIndexInUse, oldIndexHadAlias).AnyContext();
+        await SwitchToNewIndexAsync(workItem, progressCallbackAsync, catchUpState, skippedCount, oldIndexHadAlias).AnyContext();
         await progressCallbackAsync(100, "Reindex complete").AnyContext();
     }
 
     /// <summary>
     /// Copies the last changes and moves the aliases while the old index refuses writes, so that nothing can change in between.
-    /// Then deletes the old index, if requested, both indexes hold the same number of documents and the script didn't skip any.
+    /// Then deletes the old index, if requested and everything in it was copied.
     /// </summary>
-    private async Task SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState catchUpState, long skippedCount, bool isNewIndexInUse, bool oldIndexHadAlias)
+    private async Task SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, WriteState catchUpState, long skippedCount, bool oldIndexHadAlias)
     {
         long? oldCount, newCount;
         IReadOnlyCollection<string> aliases;
@@ -170,18 +170,18 @@ public class ElasticReindexer
         {
             skippedCount += await CopyChangesAsync(workItem, progressCallbackAsync, 92, 96, catchUpState, await GetWriteStateAsync(workItem).AnyContext()).AnyContext();
 
-            // Once the new index is in use it also holds other documents, so its count doesn't tell what was copied.
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.OldIndex).AnyContext()).AnyContext();
             await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
             oldCount = await CountAsync(workItem.OldIndex).AnyContext();
-            newCount = isNewIndexInUse ? null : await CountAsync(workItem.NewIndex).AnyContext();
+            newCount = await CountAsync(workItem.NewIndex).AnyContext();
 
             aliases = await MoveAliasesAsync(workItem, oldIndexHadAlias).AnyContext();
             await StopOtherReindexesAsync(workItem).AnyContext();
 
-            if (oldCount is null || oldCount != newCount || skippedCount > 0)
-                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}, Skipped by the script: {SkippedCount}",
-                    workItem.OldIndex, workItem.NewIndex, oldCount, newCount, skippedCount);
+            // With a start time not everything is copied, or the new index is already in use and also holds other documents.
+            if (oldCount is null || oldCount != newCount || skippedCount > 0 || workItem.StartUtc.HasValue)
+                _logger.LogWarning("Keeping old index {OldIndex} after reindexing to {NewIndex} because they may not hold the same documents. Old Docs: {OldCount}, New Docs: {NewCount}, Skipped by the script: {SkippedCount}, Only copied changes since: {StartUtc}",
+                    workItem.OldIndex, workItem.NewIndex, oldCount, newCount, skippedCount, workItem.StartUtc);
             else if (workItem.DeleteOld)
                 isDeleted = await DeleteOldIndexAsync(workItem).AnyContext();
         }

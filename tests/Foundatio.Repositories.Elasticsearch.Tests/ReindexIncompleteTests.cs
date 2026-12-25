@@ -480,6 +480,23 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WithAStartTimeAndMatchingCounts_KeepsTheOldIndex()
+    {
+        // Arrange - the older document was changed after an earlier reindex had copied it
+        await AddAsync(NewIndex, new Doc("1", "existing", LongAgo));
+        await AddAsync(OldIndex, new Doc("1", "changed", LongAgo));
+        await AddAsync(OldIndex, new Doc("2", "added", LongAgo.AddDays(2)));
+
+        // Act
+        await _reindexer.ReindexAsync(CreateWorkItem() with { StartUtc = LongAgo.AddDays(1) });
+
+        // Assert
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        Assert.Equal(2, await CountAsync(NewIndex));
+        Assert.True(await ExistsAsync(OldIndex));
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenAnEarlierReindexTaskStillRuns_CancelsIt()
     {
         // Arrange - throttled so that it would run for minutes

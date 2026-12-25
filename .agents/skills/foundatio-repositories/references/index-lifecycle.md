@@ -411,7 +411,7 @@ One pass copies what was added or updated during the first. Then `PUT /{old}/_bl
 - To drop docs in a reindex script, set `ctx.op = 'delete'`, not `noop`: a doc that is copied twice would stay in the new index. The old index is always kept if a script skipped docs.
 - With `index.disable_sequence_numbers: true` changes can't be found, so the reindex throws if the old index changes meanwhile.
 
-`ReindexWorkItem.StartUtc` copies every doc changed since then even if the alias has already moved. It replaces newer docs in the new index and never deletes the old one. `OldIndex` and `NewIndex` must each name one concrete index, not an alias.
+`ReindexWorkItem.StartUtc` copies every doc changed since then even if the alias has already moved. It then replaces newer docs in the new index. With `StartUtc` the old index is never deleted. `OldIndex` and `NewIndex` must each name one concrete index, not an alias.
 
 ### ConfigureIndexesAsync Concurrency
 

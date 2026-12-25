@@ -227,7 +227,7 @@ public class ReindexWorkItem
     public string NewIndex { get; set; }      // The name of one index. Has to exist, otherwise the work item fails
     public string Alias { get; set; }
     public string Script { get; set; }        // Painless script for data transformation
-    public bool DeleteOld { get; set; }       // Delete old index once everything it holds was copied
+    public bool DeleteOld { get; set; }       // Delete old index once everything it holds was copied, never with StartUtc
     public string TimestampField { get; set; } // Only used with StartUtc (default: the ObjectId in the id field)
     public DateTime? StartUtc { get; set; }   // Only copy documents changed since then, see the warning below (default: all)
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
@@ -249,7 +249,7 @@ For this to run, something has to actually dequeue `ReindexWorkItem`s and dispat
 :::
 
 ::: warning `StartUtc` overwrites documents in an index that is already in use
-Without `StartUtc`, nothing is copied once the alias has moved. With it, every document of the old index that changed since then is copied even if the alias has already moved, and replaces the one in the new index, including newer versions. Documents that were deleted from the new index come back. The old index is never deleted in this case, whatever `DeleteOld` says.
+Without `StartUtc`, nothing is copied once the alias has moved. With it, every document of the old index that changed since then is copied even if the alias has already moved, and replaces the one in the new index, including newer versions. Documents that were deleted from the new index come back. With `StartUtc` the old index is never deleted, whatever `DeleteOld` says, because older documents may be missing from the new one.
 :::
 
 **Usage:**
