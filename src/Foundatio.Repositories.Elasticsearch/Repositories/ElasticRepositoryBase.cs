@@ -1408,6 +1408,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var results = await FindAsAsync<TResult>(query, options).AnyContext();
         try
         {
+            ThrowIfAsyncQueryIsRunning(results);
+
             do
             {
                 if (results.Hits.Count == 0)
@@ -1425,7 +1427,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         finally
         {
             // Paging to the end closes the point in time or scroll, so only an aborted or failed batch leaves it open.
-            if (results.HasMore)
+            if (results.HasMore || results.IsAsyncQueryRunning())
             {
                 if (options.IsRepoOwnedPointInTime())
                     await CloseRepoOwnedPointInTimeAsync(results.GetPointInTimeId()).AnyContext();

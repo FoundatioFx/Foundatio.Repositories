@@ -989,6 +989,22 @@ if (results.Total == 0 && results.IsAsyncQueryRunning())
 }
 ```
 
+### Paging Async Queries
+
+`NextPageAsync()` and the `BatchProcessAsync()` methods run a new async query for each page. If a page is still running after the wait time, they throw a `DocumentException` with the query ID instead of ending early, so choose a wait time that is long enough for one page. You can call `NextPageAsync()` again to retry the page.
+
+An async query ID only returns the page it was created for. Calling `NextPageAsync()` on results that you read by ID throws an `InvalidOperationException` when there are more pages, and so does `BatchProcessAsync()` after the first page. Run the original query again with the search after token instead:
+
+```csharp
+var nextResults = await repository.FindAsync(
+    query,
+    o => o.AsyncQuery().SearchAfterToken(laterResults.GetSearchAfterToken(), serializer));
+```
+
+Elasticsearch can't scroll async queries, so `NextPageAsync()` also throws an `InvalidOperationException` when you combine them with `SnapshotPaging()`. Use `SearchAfterPaging()` instead.
+
+If an async query with `SearchAfterPagingMode.PointInTime` is still running when it returns, its point in time stays open. Pass the results to `ClosePointInTimeAsync()` when you're done with them, or let the point in time expire.
+
 ## Next Steps
 
 - [Configuration](/guide/configuration) - Query configuration options

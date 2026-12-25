@@ -485,6 +485,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                     var response = await _client.AsyncSearch.SubmitAsync<TResult>(asyncSearchRequest).AnyContext();
                     _logger.LogRequest(response, options.GetQueryLogLevel());
                     result = response.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
+
+                    // A running query doesn't report its point in time, and the caller needs the ID to close it.
+                    if (openedPointInTimeId is not null && result.IsAsyncQueryRunning())
+                        result.Data[ElasticDataKeys.PointInTimeId] = openedPointInTimeId;
                 }
                 else
                 {
@@ -508,7 +512,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (pagingStrategy is PagingStrategy.Snapshot && !result.HasMore)
             await ClearScrollAsync(result.GetScrollId()).AnyContext();
 
-        if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && options.IsRepoOwnedPointInTime())
+        if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && !result.IsAsyncQueryRunning() && options.IsRepoOwnedPointInTime())
             await CloseRepoOwnedPointInTimeAsync(result.GetPointInTimeId()).AnyContext();
 
         if (allowCaching && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
@@ -538,6 +542,12 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return results;
         }
 
+        if (options.HasAsyncQueryId())
+            throw new InvalidOperationException("An async query ID only returns the page it was created for. To read the next page, run the original query again with the search after token of these results.");
+
+        if (options.ShouldUseSnapshotPaging())
+            throw new InvalidOperationException("Async queries can't read the next page with snapshot paging, because Elasticsearch doesn't support scrolling them. Use search after paging instead.");
+
         // Leave the options as they are, because the caller may retry this page or use them for another search.
         options = options.Clone();
         if (options.HasSearchBefore())
@@ -552,7 +562,20 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         options.PageNumber(previousResults.Page + 1);
-        return await FindAsAsync<TResult>(query, options).AnyContext();
+        var nextResults = await FindAsAsync<TResult>(query, options).AnyContext();
+        ThrowIfAsyncQueryIsRunning(nextResults);
+
+        return nextResults;
+    }
+
+    /// <summary>
+    /// Fails when a page isn't ready after the wait time, because paging would take its missing documents for the end of the results.
+    /// </summary>
+    private protected static void ThrowIfAsyncQueryIsRunning(IHaveData results)
+    {
+        // The query isn't canceled, because that can also fail an identical search that waits for the same cached result.
+        if (results.IsAsyncQueryRunning())
+            throw new DocumentException($"The async query for this page is still running after the wait time. Use a longer async query wait time to page through the results. Query ID: {results.GetAsyncQueryId()}");
     }
 
     private async Task<FindResults<TResult>> GetNextScrollPageAsync<TResult>(string scrollId, ICommandOptions options) where TResult : class, new()
