@@ -182,9 +182,12 @@ public abstract class ElasticMigrationJobBase : JobBase
         await _configuration.ConfigureIndexesAsync(null, false);
 
         // Stop here if migrations failed or another process holds the migration lock:
-        var result = await _migrationManager.Value.RunMigrationsAsync();
-        if (result is not MigrationResult.Success)
+        var result = await _migrationManager.Value.RunMigrationsAsync(context.CancellationToken);
+        if (result is not (MigrationResult.Success or MigrationResult.Cancelled))
             return JobResult.FailedWithMessage($"Migrations did not succeed: {result}");
+
+        if (context.CancellationToken.IsCancellationRequested)
+            return JobResult.Cancelled;
 
         // Reindexes every outdated IVersionedIndex directly (index.ReindexAsync()),
         // one index at a time internally, but all outdated indexes IN PARALLEL
