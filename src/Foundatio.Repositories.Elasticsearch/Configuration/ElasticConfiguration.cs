@@ -284,6 +284,11 @@ public class ElasticConfiguration : IElasticConfiguration
         await TryRemoveCacheMarkerAsync().AnyContext();
     }
 
+    public Task RecreateIndexesForMajorUpgradeAsync(CancellationToken cancellationToken = default)
+    {
+        return new IndexRecreator(this, _logger).RecreateOldIndexesAsync(cancellationToken);
+    }
+
     private string GetConfigureIndexesCacheKey()
     {
         var hasher = new XxHash64();
