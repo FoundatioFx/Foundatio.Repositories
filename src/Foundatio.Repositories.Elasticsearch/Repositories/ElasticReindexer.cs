@@ -219,6 +219,7 @@ public class ElasticReindexer
     /// </summary>
     private async Task BlockWritesAsync(ReindexWorkItem workItem)
     {
+        bool mayHaveBlocked = false;
         await _resiliencePolicy.ExecuteAsync(async ct =>
         {
             AddBlockResponse response;
@@ -229,6 +230,7 @@ public class ElasticReindexer
             catch (Exception)
             {
                 // The block may have been applied, for example if the client can't read the response.
+                mayHaveBlocked = true;
                 await AllowWritesAsync(workItem).AnyContext();
                 throw;
             }
@@ -237,10 +239,12 @@ public class ElasticReindexer
             if (response is { IsValidResponse: true, ShardsAcknowledged: true })
                 return;
 
-            // Elasticsearch lists no index if another reindex has already blocked it. Allowing writes now could make that one lose them.
-            if (response is { IsValidResponse: true, Indices.Count: 0 })
+            // Elasticsearch lists no index if it is already blocked, and doesn't wait for writes in progress. Allowing writes now could make another reindex
+            // lose them, unless the block is from an earlier attempt that Elasticsearch only carried out after writes were allowed again.
+            if (!mayHaveBlocked && response is { IsValidResponse: true, Indices.Count: 0 })
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"writes to {workItem.OldIndex} are already blocked. If no other reindex is running, set index.blocks.write to false in its settings");
 
+            mayHaveBlocked = true;
             await AllowWritesAsync(workItem).AnyContext();
 
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, response.GetErrorMessage($"could not block writes to {workItem.OldIndex}"), response.OriginalException());

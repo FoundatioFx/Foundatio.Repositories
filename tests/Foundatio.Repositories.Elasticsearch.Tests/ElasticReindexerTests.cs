@@ -697,6 +697,27 @@ public sealed class ElasticReindexerTests
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheBlockIsAppliedAfterATimeout_RemovesItAndTriesAgain()
+    {
+        // Arrange - Elasticsearch applies the block of the first request only after writes were allowed again
+        var elasticsearch = new StubElasticsearch();
+        var confirmed = elasticsearch["PUT /old/_block/write"];
+        elasticsearch["PUT /old/_block/write"] = (504, "{}");
+        elasticsearch.OnRequest = request =>
+        {
+            if (request is "PUT /old/_settings")
+                elasticsearch["PUT /old/_block/write"] = elasticsearch.Requests.Count(r => r == request) is 1 ? (200, """{ "acknowledged": true, "shards_acknowledged": false, "indices": [] }""") : confirmed;
+        };
+
+        // Act
+        await elasticsearch.CreateReindexer(maxAttempts: 3).ReindexAsync(StubElasticsearch.WorkItem);
+
+        // Assert
+        Assert.Equal(["PUT /old/_block/write", "PUT /old/_settings", "PUT /old/_block/write", "PUT /old/_settings", "PUT /old/_block/write"], elasticsearch.Requests.Where(r => r.StartsWith("PUT ")));
+        Assert.Contains("DELETE /old", elasticsearch.Requests);
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheChangesDoNotFitInOnePage_CopiesEveryPage()
     {
         // Arrange

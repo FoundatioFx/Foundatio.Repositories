@@ -72,12 +72,12 @@ internal sealed class StubElasticsearch : IRequestInvoker
     public static string CreateChange(long sequenceNumber) =>
         $$"""{ "took": 1, "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [{ "_index": "old", "_id": "{{sequenceNumber}}", "_seq_no": {{sequenceNumber}}, "_primary_term": 1 }] } }""";
 
-    public ElasticReindexer CreateReindexer()
+    public ElasticReindexer CreateReindexer(int maxAttempts = 2)
     {
         // Two nodes, because the client only repeats requests on another node.
         var nodes = new StaticNodePool([new Uri("http://localhost:9200"), new Uri("http://localhost:9201")]);
         var client = new ElasticsearchClient(new ElasticsearchClientSettings(nodes, this).DisablePing());
-        var resiliencePolicyProvider = new ResiliencePolicyProvider().WithPolicy<ElasticReindexer>(p => p.WithMaxAttempts(2).WithDelay(TimeSpan.Zero));
+        var resiliencePolicyProvider = new ResiliencePolicyProvider().WithPolicy<ElasticReindexer>(p => p.WithMaxAttempts(maxAttempts).WithDelay(TimeSpan.Zero));
         return new ElasticReindexer(client, new Foundatio.Serializer.SystemTextJsonSerializer(), new ImmediateTimeProvider(), resiliencePolicyProvider);
     }
 
