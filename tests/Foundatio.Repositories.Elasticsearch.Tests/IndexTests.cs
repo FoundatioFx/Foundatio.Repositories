@@ -28,6 +28,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     private const int AddAnalyzerWarningVersion = 5;
     private const int UpgradeInPlaceVersion = 6;
     private const int NewAnalyzerUsableVersion = 7;
+    private const int FirstAnalyzerVersion = 8;
 
     public IndexTests(ITestOutputHelper output) : base(output)
     {
@@ -599,10 +600,14 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var index2 = new VersionedEmployeeIndex(_configuration, 1, null, m => m.Properties(p => p.Keyword(e => e.EmailAddress).IntegerNumber(e => e.Age)));
 
         await index2.ConfigureAsync();
-        fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("age"), d => d.Indices(index2.VersionedName), cancellationToken: TestCancellationToken);
-        Assert.True(fieldMapping.IsValidResponse);
-        Assert.True(fieldMapping.FieldMappings.TryGetValue(index2.VersionedName, out indexMapping));
-        Assert.True(indexMapping.Mappings.ContainsKey("age"));
+
+        // The field mapping API is answered by a shard, which can still be restarting after the in-place upgrade; the mapping API reads the cluster state.
+        var mappingResponse = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(index2.VersionedName), cancellationToken: TestCancellationToken);
+        _logger.LogRequest(mappingResponse);
+        Assert.True(mappingResponse.IsValidResponse);
+        Assert.True(mappingResponse.Mappings.TryGetValue(index2.VersionedName, out var upgradedMapping));
+        Assert.NotNull(upgradedMapping.Mappings.Properties);
+        Assert.True(upgradedMapping.Mappings.Properties.TryGetProperty("age", out var _));
     }
 
     [Fact]
@@ -665,10 +670,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.Contains("custom1", analyzers.Select(a => a.Key));
         Assert.Contains("custom2", analyzers.Select(a => a.Key));
 
-        var fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("upgradedField"), d => d.Indices(index.VersionedName), cancellationToken: TestCancellationToken);
-        Assert.True(fieldMapping.IsValidResponse);
-        Assert.True(fieldMapping.FieldMappings.TryGetValue(index.VersionedName, out var indexMapping));
-        Assert.True(indexMapping.Mappings.ContainsKey("upgradedField"));
+        // The field mapping API is answered by a shard, which can still be restarting after the in-place upgrade; the mapping API reads the cluster state.
+        var mappingResponse = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(index.VersionedName), cancellationToken: TestCancellationToken);
+        _logger.LogRequest(mappingResponse);
+        Assert.True(mappingResponse.IsValidResponse);
+        Assert.True(mappingResponse.Mappings.TryGetValue(index.VersionedName, out var indexMapping));
+        Assert.NotNull(indexMapping.Mappings.Properties);
+        Assert.True(indexMapping.Mappings.Properties.TryGetProperty("upgradedField", out var _));
     }
 
     [Fact]
@@ -709,6 +717,40 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.NotNull(response.Tokens);
         var tokens = response.Tokens.Select(t => t.Token).ToList();
         Assert.Equal(new[] { "foo", "bar", "baz" }, tokens);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfigureAsync_WhenNoDeclaredAnalyzerExistsYet_AddsTheAnalyzerAndItsField(bool hasOtherAnalyzer)
+    {
+        // Arrange
+        var index = new VersionedEmployeeIndex(_configuration, FirstAnalyzerVersion, d => d.Settings(s =>
+        {
+            s.NumberOfReplicas(0);
+            if (hasOtherAnalyzer)
+                s.Analysis(a => a.Analyzers(an => an.Custom("existing", c => c.Tokenizer("whitespace"))));
+        }));
+        await index.DeleteAsync();
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        await index.ConfigureAsync();
+
+        // Act
+        var upgradedIndex = new VersionedEmployeeIndex(_configuration, FirstAnalyzerVersion,
+            d => d.Settings(s => s.NumberOfReplicas(0).Analysis(a => a.Analyzers(an => an.Custom("added", c => c.Filter("lowercase").Tokenizer("whitespace"))))),
+            m => m.Properties(p => p.Text("addedField", t => t.Analyzer("added"))));
+        await upgradedIndex.ConfigureAsync();
+
+        // Assert
+        var settings = await _client.Indices.GetSettingsAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
+        var analyzers = settings.Settings[index.VersionedName].Settings?.Index?.Analysis?.Analyzers;
+        Assert.NotNull(analyzers);
+        Assert.Equal(hasOtherAnalyzer ? ["added", "existing"] : ["added"], analyzers.Select(a => a.Key).Order());
+
+        // The field mapping API finds nothing until the shards have started again.
+        var mapping = await _client.Indices.GetMappingAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
+        Assert.Contains("addedField", mapping.Mappings[index.VersionedName].Mappings.Properties!.Select(p => p.Key.Name));
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel is LogLevel.Error);
     }
 
     [Fact]

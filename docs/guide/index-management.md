@@ -915,7 +915,8 @@ Before applying, the library diffs the desired analysis components against the l
 Elasticsearch exposes index analysis settings in two different shapes depending on direction:
 
 - **Reading** via the Get Settings API returns analysis nested under the `index` key — `Settings.Index.Analysis`. This is the canonical location for the **current** live state of an index. The root `Settings.Analysis` is **not** populated on reads.
-- **Writing** via a create/update request uses the root `Settings.Analysis` shape — the same shape your `ConfigureIndex(...).Analysis(...)` builder produces for the **desired** state.
+- **Writing** via a create request uses the root `Settings.Analysis` shape — the same shape your `ConfigureIndex(...).Analysis(...)` builder produces for the **desired** state.
+- **Updating** an existing index needs `Settings.Index.Analysis` again. If the index has none of the sent components yet, Elasticsearch confirms an update with the root shape but ignores it. The library moves the settings there for you. Do the same if you send your own update.
 
 The in-place upgrade therefore compares the desired root `Settings.Analysis` (from `ConfigureIndex`) against the current `Settings.Index.Analysis` (from the Get Settings response). Reading the current set from the root `Settings.Analysis` would always return nothing, making every existing component look new and falsely warning on every upgrade.
 :::
