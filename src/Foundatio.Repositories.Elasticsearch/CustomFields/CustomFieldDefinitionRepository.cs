@@ -71,6 +71,7 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
 
         AddRequiredField(d => d.EntityType, d => d.TenantKey, d => d.IndexType, d => d.IndexSlot, d => d.Name);
 
+        DocumentsSaving.AddHandler(OnDocumentsSaving);
         DocumentsChanged.AddHandler(OnDocumentsChanged);
     }
 
@@ -108,7 +109,7 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
     }
 
     /// <summary>
-    /// Hard-deletes all custom field definitions for the specified entity type and tenant,
+    /// Hard-deletes all custom field definitions for the specified entity type and tenant, including soft-deleted ones,
     /// freeing both names and slots for reuse. This is not on the <see cref="ICustomFieldDefinitionRepository"/> interface.
     /// </summary>
     /// <param name="entityType">The entity type name (e.g., <c>nameof(Employee)</c>).</param>
@@ -116,7 +117,7 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
     /// <returns>The number of definitions removed.</returns>
     public Task<long> RemoveByTenantAsync(string entityType, string tenantKey)
     {
-        return RemoveAllAsync(q => q.FieldEquals(cf => cf.EntityType, entityType).FieldEquals(cf => cf.TenantKey, tenantKey));
+        return RemoveAllAsync(q => q.FieldEquals(cf => cf.EntityType, entityType).FieldEquals(cf => cf.TenantKey, tenantKey), o => o.IncludeSoftDeletes());
     }
 
     public Task<CustomFieldDefinition> AddFieldAsync(string entityType, string tenantKey, string name, string indexType, string? description = null, int displayOrder = 0, IDictionary<string, object?>? data = null)
@@ -248,22 +249,30 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
         return Task.CompletedTask;
     }
 
+    private Task OnDocumentsSaving(object? source, ModifiedDocumentsEventArgs<CustomFieldDefinition> args)
+    {
+        foreach (var doc in args.Documents)
+        {
+            if (doc.Original is null)
+                continue;
+
+            if (doc.Original.EntityType != doc.Value.EntityType)
+                throw new DocumentValidationException("EntityType can't be changed.");
+            if (doc.Original.TenantKey != doc.Value.TenantKey)
+                throw new DocumentValidationException("TenantKey can't be changed.");
+            if (doc.Original.IndexSlot != doc.Value.IndexSlot)
+                throw new DocumentValidationException("IndexSlot can't be changed.");
+        }
+
+        return Task.CompletedTask;
+    }
+
     private async Task OnDocumentsChanged(object? source, DocumentsChangeEventArgs<CustomFieldDefinition> args)
     {
         if (args.ChangeType == ChangeType.Saved)
         {
             foreach (var doc in args.Documents)
             {
-                if (doc.Original is not null)
-                {
-                    if (doc.Original.EntityType != doc.Value.EntityType)
-                        throw new DocumentValidationException("EntityType can't be changed.");
-                    if (doc.Original.TenantKey != doc.Value.TenantKey)
-                        throw new DocumentValidationException("TenantKey can't be changed.");
-                    if (doc.Original.IndexSlot != doc.Value.IndexSlot)
-                        throw new DocumentValidationException("IndexSlot can't be changed.");
-                }
-
                 if (doc.Value.IsDeleted)
                 {
                     string namesFieldScopeKey = GetNamesFieldScopeCacheKey(doc.Value.EntityType, doc.Value.TenantKey);

@@ -279,7 +279,7 @@ public record CustomFieldDefinition : IIdentity, IHaveDates, ISupportSoftDeletes
 ```
 
 ::: warning Immutable After Creation
-`EntityType`, `TenantKey`, and `IndexSlot` cannot be changed after a definition is created. Attempting to modify these via `SaveAsync` throws a `DocumentValidationException`.
+`EntityType`, `TenantKey`, and `IndexSlot` cannot be changed after a definition is created. `SaveAsync` throws a `DocumentValidationException` if you change one of them, and stores nothing. Patches, saves with `Originals(false)` and saves of a soft-deleted definition aren't checked, so don't change these properties that way.
 :::
 
 ### ProcessMode
@@ -320,7 +320,7 @@ public interface ICustomFieldDefinitionRepository : ISearchableRepository<Custom
 | `FindByTenantAsync` | Returns paginated results of all definitions for an entity type + tenant (up to 1000 per page). |
 | `AddFieldAsync` | Convenience method to create a `CustomFieldDefinition` with auto-assigned slot. |
 
-The concrete `CustomFieldDefinitionRepository` class also exposes `RemoveByTenantAsync(entityType, tenantKey)` for bulk tenant removal (not on the interface).
+The concrete `CustomFieldDefinitionRepository` class also exposes `RemoveByTenantAsync(entityType, tenantKey)` for bulk tenant removal (not on the interface). It also removes soft-deleted definitions.
 
 Since the interface extends `ISearchableRepository<CustomFieldDefinition>`, all standard repository methods are available: `AddAsync`, `SaveAsync`, `RemoveAsync`, `RemoveAllAsync`, `GetByIdAsync`, `GetByIdsAsync`, `FindAsync`, etc.
 
