@@ -62,6 +62,8 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _requests = new();
 
     public ResponseFactory ResponseFactory => _inner.ResponseFactory;
+    public Func<Task>? AfterLost { get; set; }
+    public string? CutBody { get; set; }
 
     /// <summary>Answers the next requests with this method whose path contains <paramref name="path"/>, instead of sending them.</summary>
     public void Respond(HttpMethod method, string path, int statusCode, string body, int count = 1)
@@ -89,6 +91,9 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
         if (!_lostResponses.TryPeek(out var lost) || endpoint.Method != lost.Method || !endpoint.Uri.AbsolutePath.Contains(lost.Path, StringComparison.Ordinal) || !_lostResponses.TryDequeue(out lost))
             return response;
 
+        if (AfterLost is not null) await AfterLost();
+        if (CutBody is not null)
+            return await ResponseFactory.CreateAsync<TResponse>(endpoint, boundConfiguration, postData, null, 200, _headers, new MemoryStream(Encoding.UTF8.GetBytes(CutBody)), "application/json", CutBody.Length, null, null, cancellationToken);
         var exception = lost.StatusCode is null ? new IOException("The connection was closed") : null;
         return await ResponseFactory.CreateAsync<TResponse>(endpoint, boundConfiguration, postData, exception, lost.StatusCode, _headers, Stream.Null, "application/json", 0, null, null, cancellationToken);
     }

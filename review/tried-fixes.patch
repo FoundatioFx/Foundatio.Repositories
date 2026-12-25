@@ -1,0 +1,27 @@
+diff --git a/src/Foundatio.Repositories.Elasticsearch/Repositories/ElasticRepositoryBase.cs b/src/Foundatio.Repositories.Elasticsearch/Repositories/ElasticRepositoryBase.cs
+index 68a0569..c484853 100644
+--- a/src/Foundatio.Repositories.Elasticsearch/Repositories/ElasticRepositoryBase.cs
++++ b/src/Foundatio.Repositories.Elasticsearch/Repositories/ElasticRepositoryBase.cs
+@@ -415,7 +415,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
+ 
+                 // The same document can also be requested with its routing, and that request already patched it.
+                 if (isMissing || (isMissingWithoutRouting && !requestedIds.Contains(storedId)))
+-                    targets.Add(new PatchTarget(storedId, hit.GetIndex()!));
++                    targets.Add(new PatchTarget(storedId, ElasticIndex.HasMultipleIndexes ? hit.GetIndex()! : ElasticIndex.Name));
+             }
+         } while (await response.NextPageAsync().AnyContext());
+ 
+@@ -667,11 +667,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
+ 
+         // The client sends a write again, to the next node, when one doesn't answer. A conflict can then be with that same write,
+         // so the document can't be patched again.
+-        bool wasResent = response.ApiCallDetails.AuditTrail?.Any(a => a.Event is AuditEvent.BadResponse or AuditEvent.BadRequest) is true;
++        bool wasResent = response.ApiCallDetails.AuditTrail?.Count(a => a.Event is AuditEvent.BadResponse or AuditEvent.BadRequest or AuditEvent.HealthyResponse) > 1;
+         var writeResults = WriteResult.From(response, operations.Count);
+         for (int i = 0; i < writeResults.Length; i++)
+         {
+-            bool isUnknown = wasResent && writeResults[i].Status is WriteStatus.Conflict;
++            bool isUnknown = wasResent && writeResults[i].Status is WriteStatus.Conflict or WriteStatus.Rejected;
+             results[positions[i]] = isUnknown ? writeResults[i] with { Status = WriteStatus.Failed } : writeResults[i];
+             SetVersionIfWritten(targets[positions[i]].Document!, writeResults[i]);
+         }
