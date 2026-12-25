@@ -286,6 +286,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         /// <summary>The patched document. Null when Elasticsearch applies the patch.</summary>
         public T? Document { get; set; }
 
+        /// <summary>The index is an alias. When it is missing, Elasticsearch creates an index with its name unless the write asks for an alias.</summary>
+        public bool IsAlias { get; init; }
+
         /// <summary>A search selected this document. It can lag behind, so check that the document isn't soft-deleted by now.</summary>
         public bool IsSearchResult { get; set; }
 
@@ -401,8 +404,16 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
     }
 
-    /// <summary>A reindex can replace the index that a search found a document in, so patch it through the alias that moves to the new one.</summary>
-    private string GetPatchIndex(string foundIndex) => ElasticIndex is VersionedIndex index ? index.GetIndexAlias(foundIndex) : foundIndex;
+    /// <summary>
+    /// A reindex can replace the index that a search found a document in, so patch it through the alias that moves to the new one.
+    /// When the query names indexes, that alias can point to another one with the same document, so patch the one that was found.
+    /// </summary>
+    private PatchTarget CreateTarget(FindHit<T> hit, IRepositoryQuery query)
+    {
+        string foundIndex = hit.GetIndex()!;
+        string index = ElasticIndex is VersionedIndex versionedIndex && query.GetElasticIndexes().Count is 0 ? versionedIndex.GetIndexAlias(foundIndex) : foundIndex;
+        return new PatchTarget(new Id(hit.Id!, hit.Routing), index) { IsAlias = index != foundIndex };
+    }
 
     /// <summary>Searches for the documents and removes the IDs it finds from <paramref name="missingIds"/>.</summary>
     private async Task<List<PatchTarget>> LocateDocumentsAsync(HashSet<Id> missingIds, HashSet<Id> requestedIds, ICommandOptions options)
@@ -415,13 +426,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             foreach (var hit in response.Hits)
             {
-                var storedId = new Id(hit.Id!, hit.Routing);
-                bool isMissing = missingIds.Remove(storedId);
+                var target = CreateTarget(hit, query);
+                bool isMissing = missingIds.Remove(target.Id);
                 bool isMissingWithoutRouting = missingIds.Remove(new Id(hit.Id!));
 
                 // The same document can also be requested with its routing, and that request already patched it.
-                if (isMissing || (isMissingWithoutRouting && !requestedIds.Contains(storedId)))
-                    targets.Add(new PatchTarget(storedId, GetPatchIndex(hit.GetIndex()!)));
+                if (isMissing || (isMissingWithoutRouting && !requestedIds.Contains(target.Id)))
+                    targets.Add(target);
             }
         } while (await response.NextPageAsync().AnyContext());
 
@@ -438,19 +449,35 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         };
 
         PatchTarget? rejected = null;
-        foreach (var batch in targets.Chunk(batchSize))
+        try
         {
-            // Elasticsearch is still overloaded or the index is still blocked, and each of the other batches would wait just as long.
-            if (rejected is not null)
+            foreach (var batch in targets.Chunk(batchSize))
             {
-                Array.ForEach(batch, t => t.Result = rejected.Result);
-                continue;
-            }
+                // Elasticsearch is still overloaded or the index is still blocked, and each of the other batches would wait just as long.
+                if (rejected is not null)
+                {
+                    Array.ForEach(batch, t => t.Result = rejected.Result);
+                    continue;
+                }
 
-            // Report each attempt, so an exception in a later one doesn't hide what is already written.
-            await PatchWithRetriesAsync(batch, operation, options, onPatchedAsync).AnyContext();
-            rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
+                // Report each attempt, so an exception in a later one doesn't hide what is already written.
+                await PatchWithRetriesAsync(batch, operation, options, onPatchedAsync).AnyContext();
+                rejected = Array.Find(batch, t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
+            }
         }
+        catch (Exception ex)
+        {
+            LogFailuresBefore(ex, targets.Where(t => t.Result.Status is not (WriteStatus.Succeeded or WriteStatus.NotFound)).Select(t => (t.Id.Value, t.Result.Error)), targets.Count);
+            throw;
+        }
+    }
+
+    /// <summary>The caller only gets the exception that stopped the patch, for example one of an action, so log the documents that had already failed.</summary>
+    private void LogFailuresBefore(Exception exception, IEnumerable<(string Id, string? Error)> failures, long total)
+    {
+        var failed = failures.ToList();
+        if (failed.Count > 0)
+            _logger.LogError(exception, "Patching stopped after {Failed} of {Total} documents had failed: {Failures}", failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")));
     }
 
     /// <summary>Patches the documents in one request, and repeats it for the ones that are safe to send again.</summary>
@@ -559,6 +586,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     {
                         u.Id(target.Id.Value)
                           .Index(target.Index)
+                          .RequireAlias(target.IsAlias)
                           .Script(s => s.Source(scriptOperation.Script).Params(scriptOperation.Params))
                           .RetriesOnConflict(options.GetRetryCount());
 
@@ -573,6 +601,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     {
                         u.Id(target.Id.Value)
                             .Index(target.Index)
+                            .RequireAlias(target.IsAlias)
                             .Doc(partialOperation.Document)
                             .RetriesOnConflict(options.GetRetryCount());
 
@@ -730,7 +759,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (target.Document is null)
             return new WriteResult(WriteStatus.Succeeded) { IsNoop = true };
 
-        indexOperation = new BulkIndexOperation<T>(target.Document) { Id = target.Id.Value, Index = target.Index, Pipeline = DefaultPipeline };
+        indexOperation = new BulkIndexOperation<T>(target.Document) { Id = target.Id.Value, Index = target.Index, RequireAlias = target.IsAlias, Pipeline = DefaultPipeline };
         if ((stored.Routing ?? target.Id.Routing) is { } routing)
             indexOperation.Routing = routing;
 
@@ -1019,11 +1048,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             handlerError ??= error;
         }
 
+        // The search adds the conditions of the repository to this query, which can also name indexes.
+        var pageQuery = query.Clone<RepositoryQuery<T>>().OnlyIds();
         try
         {
-            await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
+            await BatchProcessAsync(pageQuery, async page =>
             {
-                var targets = page.Hits.Select(h => new PatchTarget(new Id(h.Id!, h.Routing), GetPatchIndex(h.GetIndex()!))).ToList();
+                var targets = page.Hits.Select(h => CreateTarget(h, pageQuery)).ToList();
 
                 // The patch can change a field that the query sorts by, and then a later page finds the same document again.
                 if (page.Hits.First().GetSorts() is { Length: > 1 })
@@ -1035,11 +1066,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 await PatchBatchesAsync(targets, operation, patchOptions, OnPagePatchedAsync).AnyContext();
 
                 total += targets.Count;
-                foreach (var target in targets.Where(t => t.Result.Status is not (WriteStatus.Succeeded or WriteStatus.NotFound)))
+                foreach (var target in targets.Where(t => t.Result is { IsMissingIndex: true } or { Status: not (WriteStatus.Succeeded or WriteStatus.NotFound) }))
                 {
                     failedDocuments.Add(Describe(target));
                     failures.Add(target.Result);
                 }
+
+                // The update callback of the caller cancelled the patch.
+                if (handlerError?.SourceException is OperationCanceledException)
+                    return false;
 
                 // Elasticsearch is still overloaded or the index is still blocked, and each of the other pages would wait just as long.
                 return !targets.Exists(t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
@@ -1047,12 +1082,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
         catch (Exception ex)
         {
-            if (failures.Count > 0)
-            {
-                _logger.LogError(ex, "Patching stopped after {Failed} of {Total} documents had failed (ids: {Ids}): {Error}", failures.Count, total,
-                    String.Join(", ", failedDocuments.Take(MaxReportedIds).Select(d => d.Id)), failures[0].Error);
-            }
-
+            LogFailuresBefore(ex, failedDocuments.Zip(failures, (d, f) => (d.Id, f.Error)), total);
             exception = ExceptionDispatchInfo.Capture(ex);
         }
 
@@ -1170,14 +1200,18 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 affectedRecords = (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
                 long unpatched = (total ?? 0) - affectedRecords - (noops ?? 0);
 
+                var result = JsonNode.Parse(_client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(taskStatus.Response));
+                string? cancelReason = result?["canceled"]?.ToString();
+
                 if (taskStatus.Error is not null)
                     failure = new DocumentException($"Script operation task ({taskId}) failed: {taskStatus.Error.Type} - {taskStatus.Error.Reason}", taskStatus.OriginalException());
-                else if (unpatched > 0)
+                // A task that is cancelled before its first search ends doesn't know how many documents there are.
+                else if (unpatched > 0 || (total is 0 && cancelReason is not null))
                 {
-                    var result = JsonNode.Parse(_client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(taskStatus.Response));
                     var firstFailure = (result?["failures"] as JsonArray)?.FirstOrDefault();
                     string hint = versionConflicts > 0 ? " A document that was saved just before also conflicts, unless ImmediateConsistency() refreshes the index first." : "";
-                    string message = $"Error patching {unpatched} of {total} documents by query: {versionConflicts} version conflicts.{hint} {firstFailure?.ToJsonString()}";
+                    string cancelled = cancelReason is not null ? $" The task was cancelled {cancelReason}." : "";
+                    string message = $"Error patching {unpatched} of {total} documents by query: {versionConflicts} version conflicts.{hint}{cancelled} {firstFailure?.ToJsonString()}";
                     failure = versionConflicts > 0 ? new VersionConflictDocumentException(message) : new DocumentException(message);
                 }
 
@@ -1234,7 +1268,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             return Task.FromResult(true);
         }, options.Clone().Cache(false).ReadCache(false).Consistency(Consistency.Eventual)).AnyContext();
 
-        return NewQuery().Id(ids);
+        return new RepositoryQuery<T>().Id(ids).MergeFrom(query, overrideExisting: false);
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -1281,6 +1315,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var notificationQuery = await GetNotificationQueryAsync(query, options).AnyContext();
         string pointInTimeId = await OpenPointInTimeAsync(query, options).AnyContext();
         long totalDeleted = 0;
+        ExceptionDispatchInfo? exception = null, handlerError = null;
 
         async Task<long> DeleteAsync(Query matchingQuery)
         {
@@ -1349,21 +1384,35 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (conflicts > 0)
                 _logger.LogWarning("RemoveAll: {Deleted} records removed ({Conflicts} unresolved version conflicts)", totalDeleted, conflicts);
         }
-        finally
+        catch (Exception ex)
+        {
+            exception = ExceptionDispatchInfo.Capture(ex);
+        }
+
+        try
         {
             await ClosePointInTimeAsync(pointInTimeId).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to close the point in time after removing documents; it will expire after its keep-alive window");
+        }
 
-            // Also when a request failed, because the documents before it are gone.
-            if (totalDeleted > 0)
+        // Also when a request failed, because the documents before it are gone.
+        if (totalDeleted > 0)
+        {
+            handlerError = await RunHandlersAsync(async () =>
             {
                 if (IsCacheEnabled)
                     await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
 
                 await OnDocumentsRemovedAsync(EmptyList, options).AnyContext();
                 await SendQueryNotificationsAsync(ChangeType.Removed, notificationQuery, options).AnyContext();
-            }
+            }).AnyContext();
         }
 
+        exception?.Throw();
+        handlerError?.Throw();
         return totalDeleted;
     }
 

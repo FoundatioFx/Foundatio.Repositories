@@ -899,7 +899,11 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var response = await _client.Indices.PutSettingsAsync(index, r => r.Settings(s => s.Blocks(b => b.Write(true))), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
         var changeTypes = new List<ChangeType>();
-        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) => changeTypes.Add(args.Message.ChangeType));
+        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) =>
+        {
+            changeTypes.Add(args.Message.ChangeType);
+            throw new NotSupportedException();
+        });
 
         // Act
         var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(o => o.ImmediateConsistency()));
@@ -992,18 +996,24 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains("1 unresolved version conflicts"));
     }
 
-    [Fact]
-    public async Task RemoveAllAsync_WithDeleteByQuery_RemovesDocumentsFromCache()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAllAsync_WithDeleteByQuery_RemovesDocumentsFromCacheAndNotifies(bool canClosePointInTime)
     {
         // Arrange
         using var repository = new DailyLogEventRepository(_faultConfiguration);
         var log = await repository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency().Cache());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        if (!canClosePointInTime)
+            _invoker.DropResponse(HttpMethod.DELETE, "/_pit");
 
         // Act
         long removed = await repository.RemoveAllAsync(q => q.Id(log.Id), o => o.Cache(false));
 
         // Assert
         Assert.Equal(1, removed);
+        Assert.Contains(log.Id, _notified);
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
         Assert.Null(await repository.GetByIdAsync(log.Id, o => o.Cache()));
     }

@@ -44,6 +44,9 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
     /// <summary>The stored document may not be the cached one: a failed write can still have been applied, and a conflict means that something else wrote it.</summary>
     public bool IsStoredDocumentUnknown => Status is WriteStatus.Failed or WriteStatus.Conflict;
 
+    /// <summary>No index or alias has the name that was used, so the document can still be in an index with another name.</summary>
+    public bool IsMissingIndex => Status is WriteStatus.NotFound && Error?.Contains("index_not_found_exception", StringComparison.Ordinal) is true;
+
     /// <summary>A version-checked write found no document. Elasticsearch reports it as a conflict and only the reason tells them apart.</summary>
     public bool IsMissingDocument => Status is WriteStatus.Conflict && Error!.EndsWith("no document was found", StringComparison.Ordinal);
 
