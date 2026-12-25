@@ -395,6 +395,8 @@ else
 
 The name of a snapshot is the repository and the current minute. If two `SnapshotJob` classes with different indexes use the same repository, start them in different minutes. Otherwise the second one waits for the snapshot of the first and reports its result, and its own indexes aren't backed up.
 
+`CleanupSnapshotJob` always keeps the newest snapshot that ended as `SUCCESS` in each repository. If that snapshot is older than the maximum age, the job logs a warning, because no newer backup has succeeded.
+
 ### Scheduled Execution
 
 Using Foundatio's job runner:

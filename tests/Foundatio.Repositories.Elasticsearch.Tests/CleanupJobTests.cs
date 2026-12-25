@@ -17,6 +17,7 @@ using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Resilience;
 using Foundatio.Xunit;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using HttpMethod = System.Net.Http.HttpMethod;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -30,8 +31,9 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         {"snapshots":[
             {"snapshot":"snapshot-1","uuid":"1","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-01T00:00:00.000Z"},
             {"snapshot":"snapshot-2","uuid":"2","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-02T00:00:00.000Z"},
-            {"snapshot":"snapshot-3","uuid":"3","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-03T00:00:00.000Z"}
-        ],"total":3,"remaining":0}
+            {"snapshot":"snapshot-3","uuid":"3","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2020-01-03T00:00:00.000Z"},
+            {"snapshot":"recent","uuid":"4","state":"SUCCESS","indices":[],"data_streams":[],"end_time":"2100-01-01T00:00:00.000Z"}
+        ],"total":4,"remaining":0}
         """;
 
     public CleanupJobTests(ITestOutputHelper output) : base(output)
@@ -255,6 +257,55 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         Assert.Equal(1, handler.DeleteCount);
     }
 
+    [Theory]
+    [InlineData("01:SUCCESS 02:SUCCESS 03:PARTIAL 04:FAILED 05:IN_PROGRESS", "01 03 04", "02")]
+    [InlineData("01:SUCCESS 30:FAILED 31:PARTIAL", "", "01")]
+    [InlineData("01:SUCCESS 02:FAILED 30:SUCCESS", "01 02", null)]
+    [InlineData("01:PARTIAL 02:FAILED", "01 02", null)]
+    public async Task RunAsync_WithOldSnapshots_KeepsNewestSuccessfulSnapshot(string snapshots, string expectedDeleted, string? expectedKept)
+    {
+        // Arrange
+        var handler = new CleanupHandler(_ => Task.CompletedTask) { SnapshotsByRepository = { ["data"] = snapshots } };
+        var job = CreateSnapshotJob(handler, "data");
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Equal(expectedDeleted.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(day => $"/_snapshot/data/{day}"), handler.DeletedPaths);
+        Assert.Equal(expectedKept is not null, Log.LogEntries.Any(e => e.LogLevel is LogLevel.Warning && e.Message.StartsWith($"Keeping snapshot {expectedKept} ", StringComparison.Ordinal)));
+        Assert.DoesNotContain(Log.LogEntries, e => e.LogLevel is LogLevel.Error && expectedKept is not null && e.Message.Contains(expectedKept, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RunAsync_WithTwoRepositories_KeepsNewestSuccessfulSnapshotInEach()
+    {
+        // Arrange
+        var handler = new CleanupHandler(_ => Task.CompletedTask)
+        {
+            SnapshotsByRepository = { ["first"] = "01:SUCCESS 02:FAILED", ["second"] = "03:SUCCESS 04:SUCCESS" }
+        };
+        var job = CreateSnapshotJob(handler, "first", "second");
+
+        // Act
+        var result = await job.TryRunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Equal(["/_snapshot/first/02", "/_snapshot/second/03"], handler.DeletedPaths);
+    }
+
+    private CleanupSnapshotJob CreateSnapshotJob(HttpMessageHandler handler, params string[] repositories)
+    {
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2026, 1, 31, 12, 0, 0, TimeSpan.Zero));
+        var job = new CleanupSnapshotJob(CreateClient(handler, throwExceptions: false), timeProvider, Log);
+        foreach (string repository in repositories)
+            job.AddRepository(repository, TimeSpan.FromDays(3));
+
+        return job;
+    }
+
     private IJob CreateJob(bool cleanupSnapshots, HttpMessageHandler handler, bool throwExceptions, params string[] repositories)
     {
         var client = CreateClient(handler, throwExceptions);
@@ -357,6 +408,11 @@ public sealed class CleanupJobTests : TestWithLoggingBase
     private sealed class CleanupHandler(Func<CancellationToken, Task> onDelete, Func<CancellationToken, Task>? onList = null) : HttpMessageHandler
     {
         public int DeleteCount { get; private set; }
+        public List<string> DeletedPaths { get; } = [];
+
+        /// <summary>The snapshots of a repository in January 2026, as a list of day:state. The day is also the name.</summary>
+        public Dictionary<string, string> SnapshotsByRepository { get; } = [];
+
         public bool IndexesAreMissing { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -364,6 +420,7 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             if (request.Method == HttpMethod.Delete)
             {
                 DeleteCount++;
+                DeletedPaths.Add(request.RequestUri!.AbsolutePath);
                 await onDelete(cancellationToken);
             }
             else if (onList is not null)
@@ -372,6 +429,9 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             }
 
             string content = request.RequestUri!.AbsolutePath.StartsWith("/_snapshot", StringComparison.Ordinal) ? Snapshots : Indexes;
+            if (SnapshotsByRepository.TryGetValue(request.RequestUri.Segments[^2].Trim('/'), out string? snapshots))
+                content = CreateSnapshots(snapshots);
+
             bool isMissing = request.Method == HttpMethod.Delete && IndexesAreMissing;
             if (isMissing)
                 content = """{"error":{"type":"index_not_found_exception","reason":"no such index"},"status":404}""";
@@ -383,6 +443,12 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             };
             response.Headers.Add("X-Elastic-Product", "Elasticsearch");
             return response;
+        }
+
+        private static string CreateSnapshots(string snapshots)
+        {
+            var items = snapshots.Split(' ').Select(s => s.Split(':')).Select(s => $$"""{"snapshot":"{{s[0]}}","uuid":"{{s[0]}}","state":"{{s[1]}}","indices":[],"data_streams":[],"end_time":"2026-01-{{s[0]}}T00:00:00.000Z"}""").ToList();
+            return $$"""{"snapshots":[{{String.Join(',', items)}}],"total":{{items.Count}},"remaining":0}""";
         }
     }
 }
