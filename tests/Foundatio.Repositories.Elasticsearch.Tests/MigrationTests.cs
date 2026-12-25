@@ -880,6 +880,93 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.Equal(1, await index.GetCurrentVersionAsync());
     }
 
+    [Fact]
+    public async Task Migrations_WhenAppOnlyReadsTheStatus_LaterVersionsAreRecordedWithoutRunning()
+    {
+        // Arrange
+        var repeatable = new RepeatableMigration();
+        var firstRelease = await CreateAppManager(repeatable, new Version2Migration()).GetMigrationStatus();
+        var third = new CallbackMigration(MigrationType.Versioned, 3, () => Task.CompletedTask);
+        var secondRelease = CreateAppManager(repeatable, new Version2Migration(), third);
+
+        // Act
+        var statusBeforeRun = await secondRelease.GetMigrationStatus();
+        long statesBeforeRun = await _migrationStateRepository.CountAsync(o => o.ImmediateConsistency());
+        var result = await secondRelease.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal((2, 3), (firstRelease.CurrentVersion, statusBeforeRun.CurrentVersion));
+        Assert.True(firstRelease.NeedsMigration && statusBeforeRun.NeedsMigration);
+        Assert.Same(repeatable, Assert.Single(statusBeforeRun.PendingMigrations).Migration);
+        Assert.Equal(0, statesBeforeRun);
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal((0, 1), (third.Runs, repeatable.Runs));
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("2"));
+        Assert.False((await secondRelease.GetMigrationStatus()).NeedsMigration);
+    }
+
+    [Fact]
+    public async Task Migrations_WhenTwoRunnersStartTogetherOnNewStore_OnlyOneRuns()
+    {
+        // Arrange
+        var otherRunnerStopped = new TaskCompletionSource();
+        var repeatable = new CallbackMigration(MigrationType.Repeatable, 1, () => otherRunnerStopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken));
+        var version = new CallbackMigration(MigrationType.Versioned, 1, () => Task.CompletedTask);
+
+        // Act
+        var runners = Enumerable.Range(0, 2)
+            .Select(_ => Task.Run(() => CreateAppManager(version, repeatable).RunMigrationsAsync(TestCancellationToken)))
+            .ToArray();
+        var stopped = await Task.WhenAny(runners);
+        otherRunnerStopped.SetResult();
+        var results = await Task.WhenAll(runners);
+
+        // Assert
+        Assert.Equal(MigrationResult.UnableToAcquireLock, await stopped);
+        Assert.Equal([MigrationResult.Success, MigrationResult.UnableToAcquireLock], results.Order());
+        Assert.Equal((0, 1), (version.Runs, repeatable.Runs));
+        Assert.Equal(2, await _migrationStateRepository.CountAsync(o => o.ImmediateConsistency()));
+        Assert.Equal(MigrationResult.Success, await CreateAppManager(version, repeatable).RunMigrationsAsync(TestCancellationToken));
+        Assert.Equal(1, repeatable.Runs);
+    }
+
+    [Fact]
+    public async Task Migrations_FromNewStoreThroughCancelledAndLongRuns_EachCompleteOnce()
+    {
+        // Arrange
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var baseline = new CallbackMigration(MigrationType.Versioned, 1, () => Task.CompletedTask);
+        var repeatable = new CallbackMigration(MigrationType.Repeatable, 1, () => shutdown.IsCancellationRequested ? Task.CompletedTask : shutdown.CancelAsync());
+        MigrationResult? otherRunner = null;
+        var longRunning = new CallbackMigration(MigrationType.VersionedAndResumable, 2, async context =>
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int renewals = context.Lock.RenewalCount;
+                await AdvanceTimeAsync(TimeSpan.FromMinutes(10), () => context.Lock.RenewalCount > renewals);
+            }
+
+            otherRunner = await CreateAppManager(baseline, repeatable).RunMigrationsAsync(TestCancellationToken);
+        });
+
+        // Act
+        var cancelledResult = await CreateAppManager(baseline, repeatable).RunMigrationsAsync(shutdown.Token);
+        var statusAfterCancel = await CreateAppManager(baseline, repeatable).GetMigrationStatus();
+        var result = await CreateAppManager(baseline, repeatable, longRunning).RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Cancelled, cancelledResult);
+        Assert.Equal(1, statusAfterCancel.CurrentVersion);
+        Assert.Same(repeatable, Assert.Single(statusAfterCancel.PendingMigrations).Migration);
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(MigrationResult.UnableToAcquireLock, otherRunner);
+        Assert.Equal((0, 2, 1), (baseline.Runs, repeatable.Runs, longRunning.Runs));
+        var finalStatus = await CreateAppManager(baseline, repeatable, longRunning).GetMigrationStatus();
+        Assert.Equal(2, finalStatus.CurrentVersion);
+        Assert.False(finalStatus.NeedsMigration);
+        Assert.False(await _lockProvider.IsLockedAsync(MigrationLockName));
+    }
+
     private const string MigrationLockName = "migration-manager";
 
     private MigrationManager CreateManager(Action<IServiceCollection> configure)
@@ -887,6 +974,19 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         var services = new ServiceCollection();
         configure(services);
         return new MigrationManager(services.BuildServiceProvider(), _migrationStateRepository, _lockProvider, Log);
+    }
+
+    /// <summary>
+    /// Creates a manager like a newly started app would, with every migration registered as <see cref="IMigration"/>.
+    /// </summary>
+    private MigrationManager CreateAppManager(params IMigration[] migrations)
+    {
+        return CreateManager(services =>
+        {
+            services.AddSingleton<TimeProvider>(_timeProvider);
+            foreach (var migration in migrations)
+                services.AddSingleton(migration);
+        });
     }
 
     private Task AddCompletedStateAsync(string id, MigrationType type)
