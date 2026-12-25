@@ -126,7 +126,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        var setOption = new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.Add(value);
         options.Values.Set(name, setOption);
 
@@ -138,7 +138,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        var setOption = new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.AddRange(values);
         options.Values.Set(name, setOption);
 
@@ -158,7 +158,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
         setOption.Add(value);
         options.Values.Set(name, setOption);
 
@@ -170,7 +170,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
         setOption.AddRange(values);
         options.Values.Set(name, setOption);
 
@@ -181,6 +181,7 @@ public static class OptionsExtensions
     {
         var clone = new T();
 
+        // The clone shares the collections. That is safe because adding a value to one copies it first.
         if (source != null)
             foreach (var kvp in source.Values)
                 clone.Values.Set(kvp.Key, kvp.Value);

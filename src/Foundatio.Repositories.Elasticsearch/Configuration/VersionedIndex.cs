@@ -433,6 +433,13 @@ public class VersionedIndex : Index, IVersionedIndex
         return Name;
     }
 
+    /// <summary>Returns the alias that a reindex moves to the new version of the index, or the index itself when its name has no date that tells its alias.</summary>
+    internal string GetIndexAlias(string index)
+    {
+        var date = GetIndexDate(index);
+        return HasMultipleIndexes && date == DateTime.MaxValue ? index : GetIndexByDate(date);
+    }
+
     [DebuggerDisplay("{Index} (Date: {DateUtc} Version: {Version} CurrentVersion: {CurrentVersion})")]
     protected record IndexInfo
     {

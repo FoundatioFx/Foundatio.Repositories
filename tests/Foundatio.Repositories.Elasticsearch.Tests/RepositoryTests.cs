@@ -906,6 +906,35 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.True(employee.UpdatedUtc > originalUpdatedUtc, $"UpdatedUtc should have advanced: original={originalUpdatedUtc} current={employee.UpdatedUtc}");
     }
 
+    [Theory]
+    [InlineData("ctx._source.name = 'Patched'")]
+    [InlineData("ctx._source.name = 'Patched';")]
+    [InlineData("ctx._source.name = 'Patched'; \r\n")]
+    [InlineData("ctx._source.name = 'Patched' // rename;")]
+    [InlineData("ctx._source.name = 'Patched'; // rename")]
+    [InlineData("ctx._source.name = 'Patched' /* rename; */")]
+    [InlineData("ctx._source.name = 'Patched'; /* rename */")]
+    [InlineData("if (ctx._source.name != null) { ctx._source.name = 'Patched'; }")]
+    [InlineData("ctx._source.name = 'Patched'; ctx._source.companyName = 'https://example.com';")]
+    [InlineData("ctx._source.name = 'Patched'; ctx._source.companyName = \"it's \\\" /*\"")]
+    [InlineData("String rename() { return 'Patched'; } ctx._source.name = rename()")]
+    public async Task ScriptPatchAsync_WithAnyValidEnding_SetsUpdatedUtc(string script)
+    {
+        // Arrange
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        _configuration.TimeProvider = timeProvider;
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        timeProvider.Advance(TimeSpan.FromSeconds(5));
+
+        // Act
+        await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch(script));
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.Equal("Patched", employee?.Name);
+        Assert.Equal(timeProvider.GetUtcNow().UtcDateTime, employee?.UpdatedUtc);
+    }
+
     [Fact]
     public async Task ScriptPatchAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
     {
@@ -3234,27 +3263,18 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Log.Reset();
         Log.SetLogLevel<IdentityWithNoCachingRepository>(LogLevel.Trace);
 
-        // Arrange
-        const int COUNT = 1000;
-        var identities = IdentityGenerator.GenerateIdentities(COUNT);
+        // Arrange — without a refresh, delete-by-query finds the versions from before the patch, so these three documents conflict.
+        var response = await _client.Indices.PutSettingsAsync(_configuration.Identities.Name, r => r.Settings(s => s.RefreshInterval(Elastic.Clients.Elasticsearch.Duration.MinusOne)), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        var identities = IdentityGenerator.GenerateIdentities(10);
         await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
+        await _identityRepositoryWithNoCaching.PatchAsync(identities.Take(3).Select(i => i.Id).ToArray(), new ScriptPatch("ctx._source.name = ctx._id;"), o => o.Consistency(Consistency.Eventual));
 
-        // A writer that never stops keeps bumping versions so conflicts persist across passes.
-        using var writerCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var subset = identities.Take(100).Select(i => i.Id).ToArray();
-        var writer = StartConflictWriterAsync(subset, writerCancellation.Token);
+        // Act — Retry(0) means exactly one delete-by-query pass.
+        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.Retry(0));
 
-        // Give the writer a head start so it is actively patching documents before the delete begins,
-        // guaranteeing at least one version conflict on the single pass.
-        await Task.Delay(100, TestCancellationToken);
-
-        // Act — Retry(0) means exactly one delete-by-query pass.  Any conflict that occurs triggers the warning.
-        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency().Retry(0));
-
-        await StopWriterAsync(writerCancellation, writer);
-
-        // Assert — a partial (or full) count is returned without throwing, and the unresolved-conflicts warning was emitted.
-        Assert.True(deleted >= 0 && deleted <= COUNT);
+        // Assert — a partial count is returned without throwing, and the unresolved-conflicts warning was emitted.
+        Assert.Equal(7, deleted);
         Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains("unresolved version conflicts"));
     }
 

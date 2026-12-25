@@ -103,6 +103,24 @@ public class DailyLogEventWithNoCachingRepository : DailyLogEventRepository
     }
 }
 
+/// <summary>Only finds the documents of one company, with a filter that isn't part of the caller's query.</summary>
+public class FilteredLogEventRepository : DailyLogEventWithNoCachingRepository
+{
+    private readonly bool _useConfigureQuery;
+
+    public FilteredLogEventRepository(MyAppElasticConfiguration configuration, bool useConfigureQuery) : base(configuration)
+    {
+        _useConfigureQuery = useConfigureQuery;
+        if (!useConfigureQuery)
+            BeforeQuery.AddSyncHandler((_, args) => args.Query.Company("tenant"));
+    }
+
+    protected override IRepositoryQuery ConfigureQuery(IRepositoryQuery<LogEvent> query)
+    {
+        return base.ConfigureQuery(_useConfigureQuery ? query.Company("tenant") : query);
+    }
+}
+
 public class DailyLogEventWithRequiredCompanyRepository : DailyLogEventRepository
 {
     public DailyLogEventWithRequiredCompanyRepository(MyAppElasticConfiguration configuration) : base(configuration)
