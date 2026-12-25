@@ -499,7 +499,7 @@ public class ElasticReindexer
     private async Task CancelRunningReindexTasksAsync(ReindexWorkItem workItem)
     {
         var taskIds = await GetRunningReindexTasksAsync(workItem).AnyContext();
-        if (taskIds.Count == 0)
+        if (taskIds.Count is 0)
             return;
 
         foreach (var taskId in taskIds)
@@ -565,7 +565,7 @@ public class ElasticReindexer
             else
                 _logger.LogErrorRequest(response, "Error getting document {Index}/{Id}", workItem.OldIndex, group.Key);
 
-            if (!response.IsValidResponse || response.Hits.Count == 0)
+            if (!response.IsValidResponse || response.Hits.Count is 0)
             {
                 await RecordFailureAsync(workItem, group.First(), null).AnyContext();
                 continue;
@@ -666,7 +666,7 @@ public class ElasticReindexer
             aliases.Add(workItem.Alias);
         }
 
-        if (aliases.Count == 0)
+        if (aliases.Count is 0)
             return aliases;
 
         // Build list of actions - each action is either an Add or Remove
@@ -850,7 +850,7 @@ public class ElasticReindexer
             _logger.LogRequest(response);
 
             // A shard that isn't available or is moving to another node can be missing from the response, without an error.
-            if (response.IsValidResponse && response.Shards.Failed == 0 && response.Indices is { Count: 1 } indices
+            if (response.IsValidResponse && response.Shards.Failed is 0 && response.Indices is { Count: 1 } indices
                 && indices.Values.First().Shards is { } shards && shards.Count == shardCount)
             {
                 var sequenceNumbers = shards.OrderBy(s => Int32.Parse(s.Key)).Select(s => s.Value.FirstOrDefault(c => c.Routing is { Primary: true })?.SeqNo).ToList();
