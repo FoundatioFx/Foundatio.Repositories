@@ -877,6 +877,19 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAllAsync_WhenConnectionDropsDuringDeleteByQuery_ThrowsAndDoesNotDeleteAgain()
+    {
+        // Arrange
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.DropResponse(HttpMethod.POST, "/_delete_by_query");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(q => q));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Fact]
     public async Task RemoveAllAsync_WhenDeleteByQueryFailsForOneIndex_NotifiesAndThrows()
     {
         // Arrange

@@ -1041,8 +1041,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     failures.Add(target.Result);
                 }
 
-                // Elasticsearch is still overloaded, and each of the other pages would wait just as long.
-                return !targets.Exists(t => t.Result.Status is WriteStatus.Rejected);
+                // Elasticsearch is still overloaded or the index is still blocked, and each of the other pages would wait just as long.
+                return !targets.Exists(t => t.Result.Status is WriteStatus.Rejected or WriteStatus.Blocked);
             }, options.Clone().Cache(false).ReadCache(false)).AnyContext();
         }
         catch (Exception ex)
@@ -1090,7 +1090,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             WaitForCompletion = false
         };
 
-        var response = await _client.UpdateByQueryAsync(request).AnyContext();
+        var response = await SendByQueryAsync(() => _client.UpdateByQueryAsync(request)).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
         if (!response.IsValidResponse)
         {
@@ -1112,15 +1112,24 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             attempts++;
             var taskRequest = new Tasks.GetTasksRequest(taskId) { WaitForCompletion = false };
-            var taskStatus = await _client.Tasks.GetAsync(taskRequest).AnyContext();
-            _logger.LogRequest(taskStatus, options.GetQueryLogLevel());
-
-            if (!taskStatus.IsValidResponse)
+            Tasks.GetTasksResponse? taskStatus = null;
+            UnexpectedTransportException? connectionError = null;
+            try
             {
-                if (taskStatus.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+                taskStatus = await _client.Tasks.GetAsync(taskRequest).AnyContext();
+                _logger.LogRequest(taskStatus, options.GetQueryLogLevel());
+            }
+            catch (UnexpectedTransportException ex)
+            {
+                connectionError = ex;
+            }
+
+            if (taskStatus is not { IsValidResponse: true })
+            {
+                if (taskStatus?.ApiCallDetails.HttpStatusCode is 404)
                     throw new DocumentException($"Script operation task ({taskId}) no longer exists, so it is unknown which documents it patched");
 
-                _logger.LogError("Error getting task status for {TaskId}: {Error}", taskId, taskStatus.ElasticsearchServerError);
+                _logger.LogError(connectionError, "Error getting task status for {TaskId}: {Error}", taskId, taskStatus?.ElasticsearchServerError);
                 failedAttempts++;
                 if (failedAttempts >= 20)
                     throw new DocumentException($"Failed to get task status for {taskId} after {failedAttempts} attempts");
@@ -1275,13 +1284,13 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         async Task<long> DeleteAsync(Query matchingQuery)
         {
-            var response = await _client.DeleteByQueryAsync(new DeleteByQueryRequest(indices)
+            var response = await SendByQueryAsync(() => _client.DeleteByQueryAsync(new DeleteByQueryRequest(indices)
             {
                 Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
                 Conflicts = Conflicts.Proceed,
                 IgnoreUnavailable = true,
                 Query = matchingQuery
-            }, DisposedCancellationToken).AnyContext();
+            }, DisposedCancellationToken)).AnyContext();
             _logger.LogRequest(response, options.GetQueryLogLevel());
 
             totalDeleted += response.Deleted ?? 0;
@@ -2059,6 +2068,19 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         catch (UnexpectedTransportException ex)
         {
             return Enumerable.Repeat(new WriteResult(WriteStatus.Failed, ex.Message, ex), documentCount).ToArray();
+        }
+    }
+
+    /// <summary>The same for an update or delete by query, which has no result per document.</summary>
+    private static async Task<TResponse> SendByQueryAsync<TResponse>(Func<Task<TResponse>> sendAsync)
+    {
+        try
+        {
+            return await sendAsync().AnyContext();
+        }
+        catch (UnexpectedTransportException ex)
+        {
+            throw new DocumentException($"The connection was lost, but Elasticsearch may still write by query: {ex.Message}", ex);
         }
     }
 

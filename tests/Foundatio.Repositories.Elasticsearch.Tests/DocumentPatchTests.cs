@@ -1730,6 +1730,30 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAllAsync_WhenConnectionDropsDuringUpdateByQueryCheck_ChecksAgain()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        await repository.AddAsync(NewEmployees(2), o => o.ImmediateConsistency());
+        _invoker.DropResponse(HttpMethod.GET, "/_tasks/");
+
+        // Act & Assert
+        Assert.Equal(2, await repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WhenConnectionDropsAsUpdateByQueryStarts_ThrowsAndDoesNotPatchAgain()
+    {
+        // Arrange
+        using var repository = new OverridingEmployeeRepository(_faultConfiguration, useCache: false);
+        _invoker.DropResponse(HttpMethod.POST, "/_update_by_query");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAllAsync(q => q, Set(PatchType.Script, "name", "patched")));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_update_by_query"));
+    }
+
+    [Fact]
     public async Task PatchAllAsync_WhenUpdateByQueryChecksKeepFailing_Throws()
     {
         // Arrange
@@ -1816,13 +1840,15 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.All(stored, c => Assert.Equal("patched", c.ChildProperty));
     }
 
-    [Fact]
-    public async Task PatchAllAsync_WhenPageIsAlwaysRejected_DoesNotSendTheOthers()
+    [Theory]
+    [InlineData(429, "es_rejected_execution_exception", "queue full")]
+    [InlineData(403, "cluster_block_exception", "blocked by: [FORBIDDEN/8/index write (api)];")]
+    public async Task PatchAllAsync_WhenPageIsAlwaysRejected_DoesNotSendTheOthers(int status, string type, string reason)
     {
         // Arrange
         await _employeeRepository.AddAsync(NewEmployees(3), o => o.ImmediateConsistency());
         int bulksBefore = _invoker.CountRequests(HttpMethod.POST, "/_bulk");
-        _invoker.Respond(HttpMethod.POST, "/_bulk", 429, """{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":429}""", count: 3);
+        _invoker.Respond(HttpMethod.POST, "/_bulk", status, $$"""{"error":{"type":"{{type}}","reason":"{{reason}}"},"status":{{status}}}""", count: 3);
 
         // Act
         await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.PatchAllAsync(q => q, Set(PatchType.Partial, "name", "patched"), o => o.PageLimit(1).Retry(1)));
