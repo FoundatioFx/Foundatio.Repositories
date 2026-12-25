@@ -11,6 +11,7 @@ using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
 using Elastic.Clients.Elasticsearch.Core.MGet;
 using Elastic.Transport;
+using Elastic.Transport.Diagnostics.Auditing;
 using Elastic.Transport.Extensions;
 using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -665,10 +666,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var response = await _client.BulkAsync(new BulkRequest { Operations = operations, Refresh = options.GetRefreshMode(DefaultConsistency) }).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
 
+        // The client sends a write again, to the next node, when one doesn't answer. A conflict can then be with that same write,
+        // so the document can't be patched again.
+        bool wasResent = response.ApiCallDetails.AuditTrail?.Any(a => a.Event is AuditEvent.BadResponse or AuditEvent.BadRequest) is true;
         var writeResults = WriteResult.From(response, operations.Count);
         for (int i = 0; i < writeResults.Length; i++)
         {
-            results[positions[i]] = writeResults[i];
+            bool isUnknown = wasResent && writeResults[i].Status is WriteStatus.Conflict;
+            results[positions[i]] = isUnknown ? writeResults[i] with { Status = WriteStatus.Failed } : writeResults[i];
             SetVersionIfWritten(targets[positions[i]].Document!, writeResults[i]);
         }
 
