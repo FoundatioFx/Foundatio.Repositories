@@ -1,12 +1,16 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Parsers;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Options;
+using Foundatio.Repositories.Queries;
 using Xunit;
 using FieldQueryValidationException = Foundatio.Repositories.Exceptions.QueryValidationException;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -1964,6 +1968,99 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.All(results.Documents, e => Assert.Equal(19, e.Age));
     }
 
+    [Theory]
+    [InlineData("SystemFilter")]
+    [InlineData("BeforeQuery")]
+    [InlineData("ConfigureQuery")]
+    public async Task RemoveAllAsync_WithoutCacheOrListeners_AppliesTenantFilter(string filterSource)
+    {
+        // Arrange
+        var (both, onlyFilter, onlySystemFilter) = await AddSystemFilterEmployeesAsync();
+        var repository = new UncachedEmployeeRepository(_configuration);
+        IRepositoryQuery<Employee> query = new RepositoryQuery<Employee>().FieldEquals(e => e.Age, both.Age, onlyFilter.Age);
+        AddTenantFilter(repository, query, filterSource, onlyFilter.Id);
+
+        // Act
+        long removed = await repository.RemoveAllAsync(query, new CommandOptions<Employee>().ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, removed);
+        var remaining = await _employeeRepository.GetAllAsync();
+        Assert.Equal(new[] { onlyFilter.Id, onlySystemFilter.Id }.Order(), remaining.Documents.Select(e => e.Id).Order());
+    }
+
+    [Theory]
+    [InlineData("SystemFilter")]
+    [InlineData("BeforeQuery")]
+    [InlineData("ConfigureQuery")]
+    public async Task PatchAllAsync_WithScriptAndNoCache_AppliesTenantFilter(string filterSource)
+    {
+        // Arrange
+        var (both, onlyFilter, _) = await AddSystemFilterEmployeesAsync();
+        var repository = new UncachedEmployeeRepository(_configuration);
+        IRepositoryQuery<Employee> query = new RepositoryQuery<Employee>().FieldEquals(e => e.Age, both.Age, onlyFilter.Age);
+        AddTenantFilter(repository, query, filterSource, onlyFilter.Id);
+
+        // Act
+        long patched = await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), new CommandOptions<Employee>().ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        var results = await _employeeRepository.FindAsync(q => q.FieldEquals(e => e.Name, "patched"));
+        Assert.Equal(both.Id, Assert.Single(results.Documents).Id);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithSystemFilterAndCache_InvalidatesCacheWithSystemFilterConditions()
+    {
+        // Arrange
+        var (both, _, _) = await AddSystemFilterEmployeesAsync();
+        var repository = new QueryInvalidationEmployeeRepository(_configuration);
+
+        // Act
+        long patched = await repository.PatchAllAsync(q => q.Id(both.Id).SystemFilter(new CompanySystemFilter(both.CompanyId)),
+            new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        Assert.Equal(both.CompanyId, Assert.Single(repository.InvalidatedConditions).Value);
+    }
+
+    [Fact]
+    public async Task FindAsync_WithBeforeQueryHandler_DoesNotChangeSharedSystemFilter()
+    {
+        // Arrange
+        var (both, onlyFilter, _) = await AddSystemFilterEmployeesAsync();
+        var systemFilter = (ISystemFilter)new RepositoryQuery<Employee>().Id(both.Id).FieldEquals(e => e.Age, both.Age, onlyFilter.Age);
+        using var handler = _employeeRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Id(onlyFilter.Id).FieldEquals("age", onlyFilter.Age));
+
+        // Act
+        await Parallel.ForAsync(0, 50, TestCancellationToken, async (_, _) => await _employeeRepository.FindAsync(q => q.SystemFilter(systemFilter)));
+
+        // Assert
+        var query = systemFilter.GetQuery();
+        Assert.Equal(both.Id, Assert.Single(query.GetIds()));
+        Assert.Single(query.GetFieldConditions());
+    }
+
+    [Theory]
+    [InlineData("age:(19 OR 20 OR 21)")]
+    [InlineData(null)]
+    public async Task FindAsync_WithSystemFilterAndChangedQuery_UsesNewCondition(string? systemExpression)
+    {
+        // Arrange
+        var (both, onlyFilter, _) = await AddSystemFilterEmployeesAsync();
+        var systemFilter = (ISystemFilter)new RepositoryQuery<Employee>().SortDescending(e => e.Age).FilterExpression(systemExpression);
+        var query = new RepositoryQuery<Employee>().SortAscending(e => e.Age).FilterExpression($"age:{both.Age}").SystemFilter(systemFilter);
+        Assert.Equal(both.Id, Assert.Single((await _employeeRepository.FindAsync(query)).Documents).Id);
+
+        // Act
+        var results = await _employeeRepository.FindAsync(query.FilterExpression($"age:{onlyFilter.Age}"));
+
+        // Assert
+        Assert.Equal(onlyFilter.Id, Assert.Single(results.Documents).Id);
+    }
+
     private async Task<(Employee Both, Employee OnlyFilter, Employee OnlySystemFilter)> AddSystemFilterEmployeesAsync()
     {
         var utcNow = DateTime.UtcNow;
@@ -1972,6 +2069,24 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         var onlySystemFilter = EmployeeGenerator.Generate(age: 21, name: "system", createdUtc: utcNow.AddDays(-10));
         await _employeeRepository.AddAsync([both, onlyFilter, onlySystemFilter], o => o.ImmediateConsistency());
         return (both, onlyFilter, onlySystemFilter);
+    }
+
+    private static void AddTenantFilter(UncachedEmployeeRepository repository, IRepositoryQuery<Employee> query, string source, string hiddenId)
+    {
+        switch (source)
+        {
+            case "SystemFilter":
+                query.SystemFilter((ISystemFilter)new RepositoryQuery<Employee>().ExcludedId(hiddenId));
+                break;
+            case "BeforeQuery":
+                repository.BeforeQuery.AddSyncHandler((_, args) => args.Query.ExcludedId(hiddenId));
+                break;
+            case "ConfigureQuery":
+                repository.HiddenId = hiddenId;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(source), source, null);
+        }
     }
 
     private static IRepositoryQuery<Employee> AddCondition(IRepositoryQuery<Employee> query, string condition, Employee[] matches, Employee excluded)
@@ -1987,6 +2102,33 @@ public sealed class QueryTests : ElasticRepositoryTestBase
             "elastic" => query.ElasticFilter(new TermsQuery { Field = "age", Terms = new TermsQueryField(matches.Select(e => (FieldValue)e.Age).ToArray()) }),
             _ => throw new ArgumentOutOfRangeException(nameof(condition), condition, null)
         };
+    }
+
+    private sealed class UncachedEmployeeRepository : ElasticRepositoryBase<Employee>
+    {
+        public UncachedEmployeeRepository(MyAppElasticConfiguration configuration) : base(configuration.Employees)
+        {
+            DisableCache();
+        }
+
+        public string? HiddenId { get; set; }
+
+        protected override IRepositoryQuery ConfigureQuery(IRepositoryQuery<Employee> query)
+        {
+            var configuredQuery = base.ConfigureQuery(query);
+            return HiddenId is null ? configuredQuery : configuredQuery.ExcludedId(HiddenId);
+        }
+    }
+
+    private sealed class QueryInvalidationEmployeeRepository(MyAppElasticConfiguration configuration) : ElasticRepositoryBase<Employee>(configuration.Employees)
+    {
+        public ICollection<FieldCondition> InvalidatedConditions { get; private set; } = [];
+
+        protected override Task InvalidateCacheByQueryAsync(IRepositoryQuery<Employee> query)
+        {
+            InvalidatedConditions = query.GetFieldConditions();
+            return base.InvalidateCacheByQueryAsync(query);
+        }
     }
 
     private sealed class CompanySystemFilter(string companyId) : ISystemFilter

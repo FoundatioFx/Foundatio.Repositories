@@ -126,7 +126,8 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        // Copies of a query share its collections, so add to a new one.
+        var setOption = new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.Add(value);
         options.Values.Set(name, setOption);
 
@@ -138,7 +139,8 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        // Copies of a query share its collections, so add to a new one.
+        var setOption = new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.AddRange(values);
         options.Values.Set(name, setOption);
 
@@ -158,7 +160,8 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var existing = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = new HashSet<string>(existing, existing.Comparer);
         setOption.Add(value);
         options.Values.Set(name, setOption);
 
@@ -170,7 +173,8 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var existing = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = new HashSet<string>(existing, existing.Comparer);
         setOption.AddRange(values);
         options.Values.Set(name, setOption);
 
