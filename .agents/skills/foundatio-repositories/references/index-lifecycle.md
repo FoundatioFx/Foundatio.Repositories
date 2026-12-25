@@ -148,8 +148,8 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 1. New index created (`employees-v2`) with new mapping
 2. Elasticsearch reindex API copies data from v1 to v2
 3. Reindex scripts transform data during migration
-4. All aliases atomically switched from v1 to v2, only after every document was copied; otherwise `ReindexIncompleteException` and all aliases stay on v1. Their definitions (filter, routing, `is_write_index`, `is_hidden`) are copied unchanged, except that an alias the new index already has, for example from `ConfigureIndexAliases`, keeps the new definition. Elasticsearch accepts a filter on a field that no longer exists, so declare the alias on v2 if you rename or remove a field that its filter uses. If Elasticsearch rejects a copied filter because it doesn't fit the new mapping, the reindex throws the same exception
-5. Old index deleted (if `DiscardIndexesOnReindex = true`, it stopped changing, and copied count == old count; otherwise kept with a warning)
+4. Writes to v1 blocked (**they fail with a 403 for a moment**), last changes copied, all aliases atomically switched to v2; if anything wasn't copied, `ReindexIncompleteException`, writes allowed again and all aliases stay on v1. Alias definitions (filter, routing, `is_write_index`, `is_hidden`) are copied unchanged, except that an alias the new index already has, for example from `ConfigureIndexAliases`, keeps the new definition. Elasticsearch accepts a filter on a field that no longer exists, so declare the alias on v2 if you rename or remove a field that its filter uses. If Elasticsearch rejects a copied filter because it doesn't fit the new mapping, the reindex throws the same exception
+5. Old index deleted (if `DiscardIndexesOnReindex = true` and both hold the same number of documents; otherwise kept with a warning)
 
 **Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.
 
@@ -164,9 +164,9 @@ Per partition (`ReindexAsync`, under a distributed lock keyed on the alias):
 1. Create `audit-v2-2024.01` with the new mapping.
 2. Reindex v1 → v2 (first pass).
 3. Catch up on docs written during the first pass.
-4. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` with the same alias settings (reads now hit v2).
-5. Catch up again on docs written before the swap, until v1 stops changing (up to five passes).
-6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true), it stopped changing, and copied count == old count. Otherwise it is kept with a warning; later reindexes and maintenance leave it alone.
+4. Block writes to `audit-v1-2024.01` (they fail with a 403) and catch up on the last changes.
+5. Swap aliases: remove `audit-v1-2024.01`, add `audit-v2-2024.01` with the same alias settings.
+6. Delete `audit-v1-2024.01` — only if `DiscardIndexesOnReindex` (default true) and both hold the same number of documents. Otherwise it is kept with a warning; later reindexes and maintenance leave it alone.
 
 A partition that fails keeps its aliases and doesn't stop the others. `ReindexAsync` throws an `AggregateException` at the end.
 
@@ -178,9 +178,9 @@ Partitions past `MaxIndexAge` are skipped (left for maintenance). The umbrella a
 
 **Recovering from a rolling restart mid-upgrade:** the lock (`reindex:audit`, 20 min TTL, renewed on progress) expires on its own if the holder dies — no explicit release needed, a new instance's `AcquireAsync` just waits then proceeds. The ES-side `_reindex` task runs server-side (`wait_for_completion=false`) and keeps going when the client dies; the next run cancels it before it copies the whole partition again. A partition whose alias was already swapped is not copied again, because that could overwrite newer docs; its old index is kept for you to compare and delete. Two instances racing for the same index never double-migrate it: the lock serializes them, and the loser's post-lock version check finds the version already advanced and returns.
 
-**Write flip / no gap:** writes target the unversioned dated alias (`audit-2024.01`). After the first pass and the first catch-up, all aliases on the old partition (dated + umbrella + windowed) are repointed to v2 in a **single atomic `UpdateAliasesAsync`** → no aliasing gap. A last catch-up copies what was added or updated in v1 before the swap and checks again until nothing new arrives. A doc that changed in v1 just before the swap, and is updated or deleted in v2 before that change was copied, is overwritten or comes back; append-only data isn't affected. See [Catch-Up](#catch-up).
+**Write flip / no gap:** writes target the unversioned dated alias (`audit-2024.01`). After the first pass and the first catch-up, v1 refuses writes (403), the last changes are copied, and all aliases on the old partition (dated + umbrella + windowed) are repointed to v2 in a **single atomic `UpdateAliasesAsync`** → no accepted write is lost, but the app has to repeat refused ones. See [Catch-Up](#catch-up).
 
-**Why oldest → newest:** time-series writes land in the current period, so old partitions are effectively immutable — migrating them first means near-empty catch-up and no write contention, while the one volatile (current) partition is done last with the smallest catch-up window. Also frees disk progressively from oldest data, and is deterministic/resumable (each run lists only still-old-version partitions via the min-version `GetCurrentVersionAsync`, so an interrupted run resumes with the remainder in the same order). Introduced as an index-management stability fix (2017).
+**Why oldest → newest:** time-series writes land in the current period, so old partitions are effectively immutable — migrating them first means near-empty catch-up and no write contention, while the one volatile (current) partition is done last with the smallest window of refused writes. Also frees disk progressively from oldest data, and is deterministic/resumable (each run lists only still-old-version partitions via the min-version `GetCurrentVersionAsync`, so an interrupted run resumes with the remainder in the same order). Introduced as an index-management stability fix (2017).
 
 ### Reindex Scripts
 
@@ -395,19 +395,18 @@ A reindex reporting no progress for too long is treated as stalled and abandoned
 
 ### Crash Recovery
 
-If an instance crashes mid-reindex, the lock is never explicitly released — it expires 20 minutes after the last renewal, and another instance's `AcquireAsync` then proceeds. The Elasticsearch-side `_reindex` task runs server-side (`wait_for_completion=false`) and keeps going when the client dies. The next run cancels it and copies everything again, because documents are not copied in order. If the alias had already moved, nothing is copied and the old index is kept. See "Recovering from a rolling restart mid-upgrade" above for the time-series specifics.
+If an instance crashes mid-reindex, the lock is never explicitly released — it expires 20 minutes after the last renewal, and another instance's `AcquireAsync` then proceeds. The Elasticsearch-side `_reindex` task runs server-side (`wait_for_completion=false`) and keeps going when the client dies. The next run cancels it and copies everything again, because documents are not copied in order. If it crashed while writes were blocked, the next run allows them again before it copies. If the alias had already moved, nothing is copied and the old index is kept. See "Recovering from a rolling restart mid-upgrade" above for the time-series specifics.
 
 ### Failures
 
-`ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again (`ReindexAsync` creates a deleted new index with its mappings, a queued work item fails without it), unless the message says that the aliases have moved or may have moved. In that case the old index is kept, running it again copies nothing, and the documents changed since the time in the message have to be copied by hand (`_reindex` with `op_type: create`, then compare the ones in both). Rejected documents are recorded in `{newIndex}-error`.
+`ReindexIncompleteException` (from `IIndex.ReindexAsync`; wrapped in `AggregateException` by time-series indexes and `configuration.ReindexAsync()`) means that a complete copy wasn't confirmed. The aliases still point to the old index and the reindex can be run again (`ReindexAsync` creates a deleted new index with its mappings, a queued work item fails without it), unless the message says that the aliases may have moved. Then check where they point: if it is the new index, everything was copied before they moved. Rejected documents are recorded in `{newIndex}-error`.
 
 ### Catch-Up
 
-More passes copy documents that were added or updated during the first: one before the alias moves, and up to five after it, a second apart, until the old index stops changing. If it changed again right before it would be deleted, it is kept with a warning. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
+One pass copies what was added or updated during the first. Then `PUT /{old}/_block/write` makes the old index **refuse writes with a 403** (`cluster_block_exception`) and waits for those in progress, one more pass copies the rest, and the alias moves. Usually less than a second. Changes are found by the sequence numbers of each shard (`_seq_no`), so no timestamp or ObjectId ids are needed.
 
+- If anything fails before the alias moved, or the old index is kept, it accepts writes again. If the process died, the next run allows them first. By hand: `PUT {old}/_settings { "index.blocks.write": false }`. A block you set yourself is removed as well.
 - Deletes aren't copied: the counts differ and the old index is kept.
-- The passes after the move overwrite. A doc that changed in the old index just before the move, and is updated or deleted in the new one before that change was copied, is reverted or comes back. Pause writes if docs change that often.
-- A pass that failed after the move is not repeated, because the new index is already in use; its request is only sent again if it never reached Elasticsearch or was refused (429/503).
 - With `index.disable_sequence_numbers: true` changes can't be found, so the reindex throws if the old index changes meanwhile.
 
 `ReindexWorkItem.StartUtc` copies every doc changed since then even if the alias has already moved. It replaces newer docs in the new index and never deletes the old one. `OldIndex` and `NewIndex` must each name one concrete index, not an alias.
