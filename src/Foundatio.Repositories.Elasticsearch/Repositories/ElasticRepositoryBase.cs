@@ -259,10 +259,6 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             throw new ArgumentException("IDs can't be null or empty.", nameof(ids));
 
         options = ConfigureOptions(options?.As<T>());
-
-        if (ids.Count is 1)
-            return await PatchAsync(ids[0], operation, options).AnyContext() ? 1 : 0;
-
         operation = PreparePatch(operation);
 
         Task<WriteResult[]> PatchTargetsAsync(IReadOnlyList<PatchTarget> pending) => PatchBatchesAsync(pending, operation, options);

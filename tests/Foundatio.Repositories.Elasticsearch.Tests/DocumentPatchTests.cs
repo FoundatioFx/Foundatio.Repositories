@@ -177,7 +177,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         });
 
         // Act
-        long modified = await _employeeRepository.PatchAsync(GetIds(employees), patch, o => skipVersionCheck ? o.SkipVersionCheck() : o);
+        long modified = await PatchAsync(_employeeRepository, employees, patch, o => skipVersionCheck ? o.SkipVersionCheck() : o);
 
         // Assert
         var stored = await _employeeRepository.GetByIdAsync(employees[0].Id, o => o.Cache(false));
@@ -295,7 +295,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await _employeeRepository.AddAsync(employees);
 
         // Act
-        var exception = await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.PatchAsync(GetIds(employees), new ScriptPatch("if (ctx._source.age > 0) { throw new IllegalArgumentException('Bad amount'); }")));
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(_employeeRepository, employees, new ScriptPatch("if (ctx._source.age > 0) { throw new IllegalArgumentException('Bad amount'); }")));
 
         // Assert
         Assert.Contains(employees[0].Id, exception.Message);
@@ -354,7 +354,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Act
         var exception = await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched")));
-        await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(new Ids(hidden.Id, hidden.Id), Set(patchType, "name", "patched")));
+        await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(new Ids(hidden.Id), Set(patchType, "name", "patched")));
 
         // Assert
         Assert.Equal(hidden.Id, exception.Id);
@@ -440,7 +440,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _invoker.Respond(HttpMethod.POST, usePipeline ? "/_update_by_query" : "/_bulk", 504, "{}");
 
         // Act
-        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.Retry(0)));
+        await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(repository, employees, Set(patchType, "name", "patched"), o => o.Retry(0)));
 
         // Assert
         Assert.Equal("applied", (await repository.GetByIdAsync(employees[0].Id, o => o.Cache()))?.CompanyName);
@@ -460,7 +460,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _invoker.LoseResponse(HttpMethod.POST, "/_bulk", statusCode);
 
         // Act
-        await Assert.ThrowsAsync<DocumentException>(() => _employeeRepository.PatchAsync(GetIds(employees), new ActionPatch<Employee>(e => e.Age++)));
+        await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(_employeeRepository, employees, new ActionPatch<Employee>(e => e.Age++)));
 
         // Assert
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_bulk") - writes);
@@ -501,7 +501,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _invoker.Respond(HttpMethod.POST, "/_mget", statusCode, statusCode is 200 ? $$"""{"docs":[{{String.Join(",", errors)}}]}""" : "{}");
 
         // Act
-        await _employeeRepository.PatchAsync(GetIds(employees), new ActionPatch<Employee>(e => e.Age++));
+        await PatchAsync(_employeeRepository, employees, new ActionPatch<Employee>(e => e.Age++));
 
         // Assert
         var stored = await _employeeRepository.GetByIdsAsync(GetIds(employees), o => o.Cache(false));
@@ -536,7 +536,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         };
 
         // Act & Assert
-        await Assert.ThrowsAsync<InvalidOperationException>(() => _employeeRepository.PatchAsync(GetIds(employees), new ActionPatch<Employee>(action)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => PatchAsync(_employeeRepository, employees, new ActionPatch<Employee>(action)));
         Assert.Equal(1, calls);
     }
 
@@ -559,7 +559,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         });
 
         // Act & Assert
-        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _employeeRepository.PatchAsync(GetIds(employees), patch));
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => PatchAsync(_employeeRepository, employees, patch));
         Assert.Equal(11, calls);
     }
 
@@ -577,7 +577,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _invoker.Respond(HttpMethod.POST, "/_bulk", 504, "{}");
 
         // Act & Assert
-        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.Retry(0)));
+        await Assert.ThrowsAsync<DocumentException>(() => PatchAsync(repository, employees, Set(patchType, "name", "patched"), o => o.Retry(0)));
         Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Error && l.Message.Contains("Cache is down"));
     }
 
@@ -602,15 +602,19 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData(PatchType.Action)]
-    [InlineData(PatchType.Json)]
-    [InlineData(PatchType.Partial)]
-    [InlineData(PatchType.Script)]
-    public async Task PatchAsync_WithIds_RaisesDocumentsChangedAndDelaysNotifications(PatchType patchType)
+    [InlineData(PatchType.Action, 1)]
+    [InlineData(PatchType.Json, 1)]
+    [InlineData(PatchType.Partial, 1)]
+    [InlineData(PatchType.Script, 1)]
+    [InlineData(PatchType.Action, 2)]
+    [InlineData(PatchType.Json, 2)]
+    [InlineData(PatchType.Partial, 2)]
+    [InlineData(PatchType.Script, 2)]
+    public async Task PatchAsync_WithIds_RaisesDocumentsChangedAndDelaysNotifications(PatchType patchType, int idCount)
     {
         // Arrange
         using var repository = new DelayedNotificationRepository(_faultConfiguration);
-        var employees = NewEmployees(2);
+        var employees = NewEmployees(idCount);
         await repository.AddAsync(employees, o => o.ImmediateConsistency().Notifications(false));
         List<ChangeType> changes = [];
         repository.DocumentsChanged.AddSyncHandler((_, args) => changes.Add(args.ChangeType));
@@ -673,9 +677,11 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Act
         long modified = await _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.IncludeSoftDeletes(includeSoftDeletes));
+        long modifiedAlone = await _employeeRepository.PatchAsync(new Ids(employees[0].Id), Set(patchType, "name", "patched again"), o => o.IncludeSoftDeletes(includeSoftDeletes));
 
         // Assert
         Assert.Equal(includeSoftDeletes ? 2 : 1, modified);
+        Assert.Equal(includeSoftDeletes ? 1 : 0, modifiedAlone);
     }
 
     [Fact]
@@ -737,7 +743,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         _invoker.Respond(HttpMethod.POST, "/_bulk", statusCode, rejected);
 
         // Act
-        long modified = await _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"));
+        long modified = await PatchAsync(_employeeRepository, employees, Set(patchType, "name", "patched"));
 
         // Assert
         Assert.Equal(count, modified);
@@ -789,12 +795,12 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
             : Set(patchType, "name", "patched");
 
         // Act
-        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => repository.PatchAsync(GetIds(employees), patch));
+        await Assert.ThrowsAsync<DocumentVersioningNotSupportedException>(() => PatchAsync(repository, employees, patch));
 
         // Assert
         Assert.Equal(0, calls);
         Assert.DoesNotContain(await repository.GetByIdsAsync(GetIds(employees), o => o.Cache(false)), e => e.Name is "patched");
-        Assert.Equal(count, await repository.PatchAsync(GetIds(employees), patch, o => o.SkipVersionCheck()));
+        Assert.Equal(count, await PatchAsync(repository, employees, patch, o => o.SkipVersionCheck()));
     }
 
     [Fact]
@@ -846,7 +852,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await _logRepository.AddAsync(logs, o => o.ImmediateConsistency());
 
         // Act
-        await _logRepository.PatchAsync(GetIds(logs), new ActionPatch<LogEvent>(l => l.Date = l.Date.AddDays(-3)), o => o.ImmediateConsistency());
+        await PatchAsync(_logRepository, logs, new ActionPatch<LogEvent>(l => l.Date = l.Date.AddDays(-3)), o => o.ImmediateConsistency());
 
         // Assert
         Assert.Equal(count, await _logRepository.CountAsync());
@@ -868,7 +874,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await _logRepository.AddAsync(logs, o => o.ImmediateConsistency());
 
         // Act
-        long modified = await _logRepository.PatchAsync(GetIds(logs), Set(patchType, "message", "patched"), o => o.ImmediateConsistency());
+        long modified = await PatchAsync(_logRepository, logs, Set(patchType, "message", "patched"), o => o.ImmediateConsistency());
 
         // Assert
         var stored = (await _logRepository.GetAllAsync()).Documents;
@@ -908,7 +914,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var children = await AddChildrenAsync(count);
 
         // Act
-        long modified = await _childRepository.PatchAsync(GetIds(children), Set(patchType, "childProperty", "patched"), o => o.ImmediateConsistency());
+        long modified = await PatchAsync(_childRepository, children, Set(patchType, "childProperty", "patched"), o => o.ImmediateConsistency());
 
         // Assert
         var stored = (await _childRepository.GetAllAsync()).Documents;
@@ -932,7 +938,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var children = await AddChildrenAsync(count, isSearchable: false);
 
         // Act
-        long modified = await _childRepository.PatchAsync(GetIds(children), Set(patchType, "childProperty", "patched"));
+        long modified = await PatchAsync(_childRepository, children, Set(patchType, "childProperty", "patched"));
 
         // Assert
         Assert.Equal(count, modified);
@@ -1079,6 +1085,15 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     private static Ids GetIds(IEnumerable<IIdentity> documents) => new(documents.Select(d => d.Id));
+
+    /// <summary>Patches a single document by its ID and several with a list.</summary>
+    private static async Task<long> PatchAsync<T>(IRepository<T> repository, IReadOnlyList<T> documents, IPatchOperation patch, CommandOptionsDescriptor<T>? options = null) where T : class, IIdentity, new()
+    {
+        if (documents.Count is 1)
+            return await repository.PatchAsync(documents[0].Id, patch, options) ? 1 : 0;
+
+        return await repository.PatchAsync(GetIds(documents), patch, options);
+    }
 
     private void SaveConcurrently(string id, string companyName)
     {

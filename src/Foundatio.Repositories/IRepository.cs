@@ -105,6 +105,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <param name="operation">The patch operation to apply.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
     /// <returns>The number of documents actually modified (excludes no-ops).</returns>
+    /// <exception cref="System.ArgumentException">Thrown when an ID is empty.</exception>
     /// <exception cref="Exceptions.DocumentNotFoundException">Thrown when the only failures are documents that do not exist.</exception>
     /// <exception cref="Exceptions.VersionConflictDocumentException">Thrown when a document still conflicts after the retries.</exception>
     /// <exception cref="Exceptions.DocumentException">Thrown when patching a document fails for another reason.</exception>
@@ -112,10 +113,10 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <para>A document that fails does not stop the others. The exception is thrown after they are patched, invalidated in the
     /// cache and notified. An ID that is listed twice is patched once. If the patch itself throws, nothing in its batch is written
     /// and the call stops. It also stops when Elasticsearch still rejects documents after the retries.</para>
-    /// <para>With several IDs, <see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> only patch documents that the repository's
+    /// <para><see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> only patch documents that the repository's
     /// query filters, such as <c>BeforeQuery</c> handlers, let through, and report the others as not found. Other patches by ID only
     /// apply the filters when they have to search for the document, for example for a child ID without its routing.</para>
-    /// <para>With several IDs, <see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> skip soft-deleted documents unless the options
+    /// <para><see cref="JsonPatch"/> and <see cref="ActionPatch{T}"/> skip soft-deleted documents unless the options
     /// include them.</para>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and bulk <see cref="JsonPatch"/> use
     /// document-based cache invalidation. <see cref="ScriptPatch"/> and <see cref="PartialPatch"/> use
