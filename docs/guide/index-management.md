@@ -1200,6 +1200,41 @@ The credentials need the `monitor` cluster privilege and the `view_index_metadat
 
 A schema version (`employees-v2`) is unrelated to the Elasticsearch version that created the index. Use the Upgrade Assistant to check indexes that Foundatio does not manage.
 
+### Recreate Indexes Before an Elasticsearch Major Upgrade
+
+`RecreateIndexesForMajorUpgradeAsync` recreates every index that the check above reports, under its own name. Documents, routing, mappings, settings and aliases stay the same, so schema upgrades, retention and deletes keep working. It needs Elasticsearch 8.18 or later.
+
+1. Take a snapshot and make sure that you can restore it.
+2. Stop every application and job that uses the indexes, and pause snapshot policies.
+3. Call the method from one process:
+
+   ```csharp
+   await configuration.RecreateIndexesForMajorUpgradeAsync(cancellationToken);
+   ```
+
+4. Clear the repository cache. Cached documents hold a version (`_seq_no` and `_primary_term`) that is no longer valid.
+5. Start the application, or upgrade Elasticsearch first.
+
+Indexes are recreated one after another. Each one is copied to `foundatio-upgrade-{name}`, the copy takes over the aliases while the original is removed, and the copy is cloned back to the original name. Keep at least four times the size of the largest index free, including its replicas: the copy needs room for its transaction log and for merging. The clone shares the files of the copy, except for its replicas. `ReindexBatchSize` and `ReindexRequestsPerSecond` of the index apply to the copy.
+
+**When it fails or stops**, call it again before you start an application, because an index may exist only as its copy. The original or a complete copy exists at every step, and an alias on the copy tells the next call where to continue. A failure or cancellation while an index is copied removes the copy, and the original can be written to again. Once the original is removed, a cancellation takes effect after the index has its name back. When the process was killed or the cluster could not remove the copy, such as with a full disk, the next call throws a `RepositoryException` that says what to check and remove first. A message that a task "isn't running and hasn't stored its results" means that a node stopped or that its disk is full. If an application started in between and created an index under the original name, the message asks you to remove it. Never delete a `foundatio-upgrade-*` index unless the message says so: it can be the only copy.
+
+**What it refuses**, before it changes anything:
+
+- closed indexes, indexes with a block (which includes searchable snapshots), indexes that Elasticsearch 7 froze, and indexes with unavailable shards
+- indexes with a `final_pipeline` or a lifecycle policy, backing indexes of a data stream, and cross-cluster replication followers
+- indexes with a `_source` mapping, synthetic `_source`, or another index mode than `standard`
+- indexes with a vector or `semantic_text` field, because Elasticsearch 9.2 and later leave vectors out of the `_source` of newer indexes
+- credentials without the `monitor` and `cancel_task` cluster privileges, or without `manage`, `read` and `write` on the name and the pattern of each configured index (such as `employees` and `employees-v*`), on the aliases of the old indexes, and on `foundatio-upgrade-*`
+
+These are only found when an index gets its turn. The index stays as it was, but indexes before it are already recreated:
+
+- an index template that matches every index and would change the copy; add an empty template for `foundatio-upgrade-*` with a higher priority
+- credentials that can only see some of the documents or fields; this leaves an empty copy, and the next call with other credentials says how to remove it
+- documents that no longer fit the mapping, or that have fields that Elasticsearch would only map now; add such fields to the mapping first
+- a document, mapping or setting that something else changes during the copy
+- a copy that Elasticsearch does not allocate for 15 minutes
+
 ## Index Properties
 
 ### IIndex Interface

@@ -16,6 +16,7 @@ using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Queues;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Elasticsearch.Queries.Builders;
+using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Serialization;
 using Foundatio.Resilience;
@@ -282,6 +283,28 @@ public class ElasticConfiguration : IElasticConfiguration
         }
 
         await TryRemoveCacheMarkerAsync().AnyContext();
+    }
+
+    /// <summary>
+    /// Recreates every index that an earlier Elasticsearch major version created, so that Elasticsearch can be upgraded to the
+    /// next major version. Every index keeps its name, documents, routing, mappings, settings and aliases.
+    /// </summary>
+    /// <remarks>
+    /// Stop the application first, because the indexes cannot be written to, and for a moment do not exist under their own name.
+    /// Clear the repository cache afterwards, because cached documents hold a version that is no longer valid. Indexes that
+    /// cannot be copied exactly are refused. The original or a complete copy exists at every step. After a failure or a stopped
+    /// process, call this again before the application starts: it finishes the work or tells what to do first. Requires
+    /// Elasticsearch 8.18 or later. The credentials need the <c>monitor</c> and <c>cancel_task</c> cluster privileges, and the
+    /// <c>manage</c>, <c>read</c> and <c>write</c> privileges on the indexes, their aliases and <c>foundatio-upgrade-*</c>.
+    /// </remarks>
+    /// <param name="cancellationToken">
+    /// Stops the work. An index that is being copied gets its original state back. An index whose original is already removed is
+    /// finished first.
+    /// </param>
+    /// <exception cref="RepositoryException">An index cannot be recreated. The message tells why and where its documents are.</exception>
+    public Task RecreateIndexesForMajorUpgradeAsync(CancellationToken cancellationToken = default)
+    {
+        return new IndexRecreator(this, _logger).RecreateOldIndexesAsync(cancellationToken);
     }
 
     private string GetConfigureIndexesCacheKey()

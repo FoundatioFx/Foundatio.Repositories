@@ -137,6 +137,8 @@ Single-doc read/write routing targets the **unversioned dated alias**, so the ph
 
 Schema versions are unrelated to the Elasticsearch version that created an index. To find indexes that must be reindexed before an Elasticsearch major upgrade, call `IIndexCompatibility.GetIndexCompatibilityAsync`. It includes every index behind the alias with the configured name, but raising the schema version does not recreate one with a name the library did not choose, such as `employees-restored`; see `docs/guide/index-management.md` → "Check Indexes Before an Elasticsearch Major Upgrade".
 
+To recreate those indexes under their own names while the application is stopped, call `ElasticConfiguration.RecreateIndexesForMajorUpgradeAsync`; see the section after it for the steps. Never delete a `foundatio-upgrade-*` index unless its error message says so: it can be the only copy.
+
 ### How Versioned Indexes Work
 
 1. Each version creates a separate index (`employees-v1`, `employees-v2`)
