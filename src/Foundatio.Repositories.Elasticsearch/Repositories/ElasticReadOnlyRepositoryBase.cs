@@ -98,7 +98,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (String.IsNullOrEmpty(id.Value))
             return null;
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         await OnBeforeGetAsync(new Ids(id), options, typeof(T)).AnyContext();
 
@@ -127,6 +127,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (id.Routing != null)
             request.Routing = id.Routing;
 
+        await LoadSourceFieldMappingsAsync(options).AnyContext();
         ConfigureGetRequest(request, options);
         var response = await _client.GetAsync<T>(request).AnyContext();
         _logger.LogRequest(response, options.GetQueryLogLevel());
@@ -157,7 +158,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (!HasIdentity)
             throw new NotSupportedException("Model type must implement IIdentity.");
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         await OnBeforeGetAsync(new Ids(idList), options, typeof(T)).AnyContext();
 
@@ -185,6 +186,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             var multiGet = new MultiGetRequestDescriptor().Docs(docOperations);
 
+            await LoadSourceFieldMappingsAsync(options).AnyContext();
             ConfigureMultiGetRequest(multiGet, options);
             var multiGetResults = await _client.MultiGetAsync<T>(multiGet).AnyContext();
             _logger.LogRequest(multiGetResults, options.GetQueryLogLevel());
@@ -250,7 +252,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (String.IsNullOrEmpty(id.Value))
             return false;
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         if (!HasParent || id.Routing != null)
         {
@@ -405,7 +407,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public virtual async Task<FindResults<TResult>> FindAsAsync<TResult>(IRepositoryQuery query, ICommandOptions? options = null) where TResult : class, new()
     {
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         var pagingStrategy = GetPagingStrategy(options);
         // don't use caching with paged modes.
         bool allowCaching = IsCacheEnabled && pagingStrategy is PagingStrategy.Normal;
@@ -456,6 +458,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
         else
         {
+            // Building the request pauses while a mapping loads, so use a copy that the caller cannot change meanwhile.
+            query = query.Clone();
             var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
             switch (pagingStrategy)
             {
@@ -565,7 +569,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public virtual async Task<FindHit<T>> FindOneAsync(IRepositoryQuery query, ICommandOptions? options = null)
     {
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         if (IsCacheEnabled && (options.ShouldUseCache() || options.ShouldReadCache()) && !options.HasCacheKey())
             throw new ArgumentException("Cache key is required when enabling cache.", nameof(options));
 
@@ -577,6 +581,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await RefreshForConsistency(query, options).AnyContext();
 
+        query = query.Clone();
         var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
         searchDescriptor.Size(1);
         var response = await _client.SearchAsync<T>(searchDescriptor).AnyContext();
@@ -605,7 +610,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     public virtual async Task<CountResult> CountAsync(IRepositoryQuery query, ICommandOptions? options = null)
     {
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
 
         CountResult? result;
         if (IsCacheEnabled && options.ShouldReadCache())
@@ -619,6 +624,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await RefreshForConsistency(query, options).AnyContext();
 
+        query = query.Clone();
         var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
         searchDescriptor.Size(0);
 
@@ -677,11 +683,12 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (!HasIdentity)
             throw new NotSupportedException("ExistsAsync requires the model type to implement IIdentity.");
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 
+        query = query.Clone();
         var searchDescriptor = (await CreateSearchDescriptorAsync(query, options).AnyContext()).Size(0);
         searchDescriptor.DocvalueFields(new FieldAndFormat[] { new() { Field = _idField!.Value } });
         var response = await _client.SearchAsync<T>(searchDescriptor).AnyContext();
@@ -968,6 +975,39 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
     protected (Field[] Includes, Field[] Excludes) GetResolvedIncludesAndExcludes(IRepositoryQuery? query, ICommandOptions options)
     {
+        var (includes, excludes, requiredFields) = GetSourceFields(query, options);
+
+        var resolvedIncludes = ElasticIndex.MappingResolver.GetResolvedFields(includes).ToArray();
+        var resolvedExcludes = ElasticIndex.MappingResolver.GetResolvedFields(excludes)
+            .Where(f => !resolvedIncludes.Contains(f))
+            .ToArray();
+
+        if (requiredFields.Count > 0 && resolvedIncludes.Length is 0)
+        {
+            var resolvedRequiredFields = ElasticIndex.MappingResolver.GetResolvedFields(requiredFields);
+            resolvedExcludes = resolvedExcludes.Where(f => !resolvedRequiredFields.Contains(f)).ToArray();
+        }
+
+        return (resolvedIncludes, resolvedExcludes);
+    }
+
+    /// <summary>
+    /// Loads the mapping that a get request needs, so that the synchronous lookups in
+    /// <see cref="GetResolvedIncludesAndExcludes(ICommandOptions)"/> do not block the caller while it loads.
+    /// </summary>
+    private async Task LoadSourceFieldMappingsAsync(ICommandOptions options)
+    {
+        var (includes, excludes, requiredFields) = GetSourceFields(null, options);
+        Field[] fields = [.. includes, .. excludes, .. requiredFields];
+        if (fields.Length is 0)
+            return;
+
+        // An unmapped field reloads the mapping only if it was already loaded, so look the first field up twice.
+        await ElasticIndex.MappingResolver.GetResolvedFieldsAsync([fields[0], .. fields]).AnyContext();
+    }
+
+    private (HashSet<Field> Includes, HashSet<Field> Excludes, ICollection<Field> RequiredFields) GetSourceFields(IRepositoryQuery? query, ICommandOptions options)
+    {
         var includes = new HashSet<Field>();
         if (query is not null)
             includes.AddRange(query.GetIncludes());
@@ -995,18 +1035,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (requiredFields.Count > 0 && includes.Count > 0)
             includes.AddRange(requiredFields);
 
-        var resolvedIncludes = ElasticIndex.MappingResolver.GetResolvedFields(includes).ToArray();
-        var resolvedExcludes = ElasticIndex.MappingResolver.GetResolvedFields(excludes)
-            .Where(f => !resolvedIncludes.Contains(f))
-            .ToArray();
-
-        if (requiredFields.Count > 0 && resolvedIncludes.Length is 0)
-        {
-            var resolvedRequiredFields = ElasticIndex.MappingResolver.GetResolvedFields(requiredFields);
-            resolvedExcludes = resolvedExcludes.Where(f => !resolvedRequiredFields.Contains(f)).ToArray();
-        }
-
-        return (resolvedIncludes, resolvedExcludes);
+        return (includes, excludes, requiredFields);
     }
 
     protected bool ShouldReturnDocument([NotNullWhen(true)] T? document, ICommandOptions options)

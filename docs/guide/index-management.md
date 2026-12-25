@@ -887,6 +887,12 @@ index.MappingResolver.RefreshMapping();
 
 This clears the cached server mapping and forces the next `GetMapping()` call to re-fetch from the cluster.
 
+#### Mapping loads in asynchronous queries
+
+The built-in query builders, `GetByIdAsync` and `GetByIdsAsync` await field resolution, so they do not block a request thread while a mapping loads. Concurrent lookups share one load.
+
+In custom query builders, await `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, `ResolveFieldSortAsync`, or the resolver's own `*Async` methods. The synchronous versions still work, but block the calling thread while a mapping loads. This includes fields that you add in an override of `ConfigureGetRequest` or `ConfigureMultiGetRequest`.
+
 #### Cache lifetime summary
 
 | Cache layer | Lifetime | How to invalidate |

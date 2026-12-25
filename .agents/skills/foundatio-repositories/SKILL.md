@@ -137,6 +137,7 @@ IReadOnlyRepository<T>
 - **Don't trust `_source.version`**: The `version` field stored in the document body is the version the last write started from, not the current one. Repository reads (including `FindAsAsync<TResult>` when `TResult` implements `IVersioned` on a versioned repository) overwrite it from metadata; raw Elasticsearch queries and `top_hits` aggregations don't. Versions captured before a reindex aren't valid against the new index; re-read instead of reusing them.
 - **`PatchAllAsync` ScriptPatch without cache can skip documents**: It uses update-by-query with `conflicts=proceed`; documents modified concurrently are skipped and only a warning is logged.
 - **Register repositories as singletons**: Repository instances maintain internal state (index configuration, cache references).
+- **Await field resolution in custom query builders**: Use `GetResolvedFieldsAsync`, `ResolveFieldNameAsync`, `ResolveFieldSortAsync`, or the mapping resolver's `*Async` methods. The synchronous versions block while a mapping loads.
 - **`FieldEquals` with multiple values is OR**: `.FieldEquals(e => e.Field, "A", "B")` produces an OR filter, not AND.
 - **`FieldContains` is token matching, NOT wildcard**: `FieldContains(f => f.Name, "Er")` will NOT match "Eric". Use `FilterExpression("field:pattern*")` for prefix/wildcard matching.
 - **`FieldNot` is AND-NOT**: Multiple conditions inside `FieldNot` mean NOT A AND NOT B. For NOT (A AND B), nest `FieldAnd` inside `FieldNot`.

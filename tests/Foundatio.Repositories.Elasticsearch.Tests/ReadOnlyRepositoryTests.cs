@@ -990,6 +990,29 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithSearchAfterPagingAndDateSortFormat_ReturnsEachDocumentOnce()
+    {
+        // Arrange: the format would round every sort value to the same day.
+        var day = new DateTime(2026, 9, 7, 0, 0, 0, DateTimeKind.Utc);
+        for (int hour = 1; hour <= 3; hour++)
+            await _employeeRepository.AddAsync(EmployeeGenerator.Generate(createdUtc: day.AddHours(hour)), o => o.ImmediateConsistency());
+        var sort = new FieldSort { Field = Infer.Field<Employee>(e => e.CreatedUtc), Format = "yyyy-MM-dd", Order = SortOrder.Asc };
+
+        // Act
+        var results = await _employeeRepository.FindAsync(
+            q => q.AddCollectionOptionValue<IRepositoryQuery<Employee>, SortOptions>(SortQueryExtensions.SortsKey, sort),
+            o => o.PageLimit(1).SearchAfterPaging());
+        var hours = new List<int>();
+        do
+        {
+            hours.AddRange(results.Documents.Select(e => e.CreatedUtc.Hour));
+        } while (hours.Count < 10 && await results.NextPageAsync());
+
+        // Assert
+        Assert.Equal([1, 2, 3], hours);
+    }
+
+    [Fact]
     public async Task FindAsync_WithSearchAfterPagingLiveModeAndUnstableSortAcrossMultiplePages_LogsWarningOnce()
     {
         // Arrange

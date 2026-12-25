@@ -848,6 +848,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// </remarks>
     public virtual async Task<long> PatchAllAsync(IRepositoryQuery query, IPatchOperation operation, ICommandOptions? options = null)
     {
+        ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(operation);
 
         if (operation is JsonPatch { Patch: null or { Operations: null or { Count: 0 } } })
@@ -856,10 +857,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (operation is ActionPatch<T> { Actions: null or { Count: 0 } })
             return 0;
 
+        query = query.Clone();
+        options = ConfigureOptions(options?.As<T>().Clone());
+
         if (!ElasticIndex.HasMultipleIndexes)
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
-
-        options = ConfigureOptions(options?.As<T>());
 
         if (operation is ScriptPatch scriptPatchOp)
             operation = ApplyDateTracking(scriptPatchOp);
@@ -1304,7 +1306,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public virtual async Task<long> RemoveAllAsync(IRepositoryQuery query, ICommandOptions? options = null)
     {
-        options = ConfigureOptions(options?.As<T>());
+        ArgumentNullException.ThrowIfNull(query);
+
+        query = query.Clone();
+        options = ConfigureOptions(options?.As<T>().Clone());
         bool hasRemoveListeners = DocumentsChanging.HasHandlers || DocumentsChanged.HasHandlers || DocumentsRemoving.HasHandlers || DocumentsRemoved.HasHandlers;
         if (hasRemoveListeners || (IsCacheEnabled && options.ShouldUseCache(true)))
         {
@@ -1398,7 +1403,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (!ElasticIndex.HasMultipleIndexes)
             await ElasticIndex.EnsureIndexAsync(null).AnyContext();
 
-        options = ConfigureOptions(options?.As<T>());
+        options = ConfigureOptions(options?.As<T>().Clone());
         if (!options.ShouldUseSnapshotPaging())
             options.SearchAfterPaging();
         if (!options.HasPageLimit())
