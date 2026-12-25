@@ -85,8 +85,7 @@ Patch operations always use `ChangeType.Saved`. The `Id` field in the `EntityCha
 | Method | Id Field | Notes |
 |--------|----------|-------|
 | `PatchAsync(id, ...)` | Document ID | One message per patched document |
-| `PatchAsync(Ids, ScriptPatch/PartialPatch)` | Document ID | One message **per modified ID** (noop IDs excluded) |
-| `PatchAsync(Ids, JsonPatch/ActionPatch)` | Document ID | Delegates to `PatchAllAsync` with explicit IDs — one message **per ID** in the query |
+| `PatchAsync(Ids, ...)` | Document ID | One message **per modified ID** (noop and failed IDs excluded) |
 | `PatchAllAsync` with explicit IDs | Document ID | One message **per ID** in the query (uncached) or **per modified ID** (cached/batch) |
 | `PatchAllAsync` with filter-only query (cached) | Document ID | One message **per modified ID** (sent per-batch) |
 | `PatchAllAsync` with filter-only query (uncached) | `null` | Single type-level notification |
@@ -99,7 +98,7 @@ Patch operations always use `ChangeType.Saved`. The `Id` field in the `EntityCha
 When `PatchAllAsync` uses an uncached `ScriptPatch` or `PartialPatch` with a filter-only query (no explicit IDs), the `EntityChanged` message has `Id = null`. Cached/batch `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, or cached `ScriptPatch`/`PartialPatch`) send per-ID notifications for each modified document. Subscribers that depend on `msg.Id` to look up specific documents should handle the `null` case for uncached update-by-query, for example by re-querying the affected documents.
 :::
 
-**In-process events:** The `DocumentsChanged` event fires for all patch types, but `args.Documents` is empty for `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch` because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) populates the documents list. Bulk operations — including `PatchAllAsync` and `PatchAsync(Ids)` for `ActionPatch`/`JsonPatch` (which delegates to `PatchAllAsync`) — fire `DocumentsChanged` with an **empty** documents list even though the documents may have been loaded during processing. The `DocumentsSaving` and `DocumentsSaved` events do **not** fire for patch operations.
+**In-process events:** The `DocumentsChanged` event fires for all patch types, but `args.Documents` is empty for `ScriptPatch`, `PartialPatch`, and single-doc `JsonPatch` because the modified document is not available client-side. Only single-document `ActionPatch` (`PatchAsync(id, ActionPatch)`) populates the documents list. Bulk operations (`PatchAllAsync` and `PatchAsync(Ids)`) fire `DocumentsChanged` with an **empty** documents list even though the documents may have been loaded during processing. `PatchAsync(Ids)` fires it once for each batch and retry that changed documents. The `DocumentsSaving` and `DocumentsSaved` events do **not** fire for patch operations.
 
 **Soft-delete detection:** Patch operations do not detect `IsDeleted` transitions. The `ChangeType` is always `Saved`, even if a patch sets `IsDeleted = true`. Use `SaveAsync` with `OriginalsEnabled = true` for soft-delete transition detection.
 
@@ -217,7 +216,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 
 ### NotificationDeliveryDelay
 
-Delay notification delivery to allow Elasticsearch indexing to complete:
+Delay notification delivery to allow Elasticsearch indexing to complete. The delay applies to adds, saves, removes and to `PatchAsync(ids)`. `PatchAsync(id)` still notifies right away:
 
 ```csharp
 public class EmployeeRepository : ElasticRepositoryBase<Employee>

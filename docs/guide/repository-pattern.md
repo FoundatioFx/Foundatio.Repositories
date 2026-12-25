@@ -333,7 +333,7 @@ sequenceDiagram
 6. `BeforePublishEntityChanged`
 7. *EntityChanged published*
 
-After an add, save or remove, the cache is cleared before the first handler runs. A handler that reads the document gets the new version, and a handler that throws can't leave the old one in the cache.
+After an add, save, remove or patch by ID, the cache is cleared before the first handler runs. A handler that reads the document gets the new version, and a handler that throws can't leave the old one in the cache.
 
 **Save Operation:**
 1. `DocumentsSaving`
@@ -466,6 +466,10 @@ BeforeQuery.AddHandler((sender, args) =>
     return Task.CompletedTask;
 });
 ```
+
+::: warning
+This is not an access check for operations by ID. `GetByIdAsync`, `SaveAsync`, `RemoveAsync` and most patches by ID go straight to the document and don't run `BeforeQuery` handlers. Check the tenant yourself before you use an ID that came from a user. See [Patch by IDs](/guide/patch-operations#patch-by-ids) for the few patches that do run them.
+:::
 
 ## Next Steps
 

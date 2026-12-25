@@ -102,7 +102,7 @@ await repository.RemoveAsync(employee);
 | `SaveAsync` | Use for soft delete | Set `IsDeleted = true` and save |
 | `RemoveAsync` | **HARD DELETE** | Permanently removes document |
 | `RemoveAllAsync` | **HARD DELETE** | Permanently removes matching documents |
-| `PatchAsync` | No filtering | Operates directly by ID |
+| `PatchAsync` | No filtering, except a list of IDs with `JsonPatch` / `ActionPatch` | Operates directly by ID |
 | `PatchAllAsync` | Filters deleted | Query respects `SoftDeleteMode` |
 
 ## Detailed API Behavior
@@ -202,7 +202,7 @@ long deleted = await repository.RemoveAllAsync(
 
 ### PatchAsync
 
-Patch operations work on documents regardless of soft delete status:
+Patch operations work on documents regardless of soft delete status. The exception is `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`, which skips soft-deleted documents unless you pass `IncludeSoftDeletes()`:
 
 ```csharp
 // This will patch even if document is soft-deleted
@@ -443,7 +443,7 @@ foreach (var id in selectedIds)
 | `SaveAsync` | Use to soft delete | Set `IsDeleted = true` |
 | `RemoveAsync` | **Hard deletes** | Permanently removes |
 | `RemoveAllAsync` | **Hard deletes** | Query respects mode |
-| `PatchAsync` | No filtering | Works on any document |
+| `PatchAsync` | No filtering | A list of IDs with `JsonPatch` / `ActionPatch` respects the mode |
 | `PatchAllAsync` | Query filtered | Use `IncludeSoftDeletes()` |
 
 ## Next Steps
