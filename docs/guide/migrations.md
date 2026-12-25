@@ -19,7 +19,7 @@ public enum MigrationType
 {
     Versioned,           // Run once, sequential, fails permanently on error
     VersionedAndResumable,  // Run once, sequential, auto-retry on failure
-    Repeatable           // Run after versioned migrations, can run multiple times
+    Repeatable           // Run after versioned migrations, again each time you raise Version
 }
 ```
 
@@ -27,7 +27,7 @@ public enum MigrationType
 |------|------|------------|----------|
 | `Versioned` | Once | Fails permanently | Schema changes |
 | `VersionedAndResumable` | Once | Auto-retry | Long-running migrations |
-| `Repeatable` | Multiple times | Retry | Maintenance tasks |
+| `Repeatable` | Once per `Version` | Retry | Rebuild or reseed data on demand |
 
 ## Creating Migrations
 
@@ -137,7 +137,7 @@ public class BackfillDataMigration : MigrationBase
 
 ### Repeatable Migration
 
-For tasks that should run periodically:
+For work you may want to run again. It runs once, and again each time you raise its `Version`. For periodic work, use a [job](/guide/jobs):
 
 ```csharp
 public class CleanupExpiredDataMigration : MigrationBase
@@ -150,7 +150,7 @@ public class CleanupExpiredDataMigration : MigrationBase
         MigrationType = MigrationType.Repeatable;
     }
 
-    public override int? Version => null;  // No version for repeatable
+    public override int? Version => null;  // Set a number, and raise it later, to run this again
 
     public override async Task RunAsync(MigrationContext context)
     {
@@ -240,7 +240,7 @@ public class MigrationStartupAction : IStartupAction
     {
         _logger.LogInformation("Running migrations...");
         
-        var result = await _migrationManager.RunMigrationsAsync();
+        var result = await _migrationManager.RunMigrationsAsync(cancellationToken);
         
         if (result != MigrationResult.Success)
         {
@@ -291,7 +291,7 @@ public class LongRunningMigration : MigrationBase
         long processed = 0;
         
         await _repository.BatchProcessAsync(
-            q => q.All(),
+            q => q,
             async batch =>
             {
                 // Process batch
@@ -469,12 +469,20 @@ public class RemoveOrphanedRecordsMigration : MigrationBase
     public override async Task RunAsync(MigrationContext context)
     {
         // Find all company IDs
-        var companies = await _companyRepo.GetAllAsync();
-        var validCompanyIds = companies.Documents.Select(c => c.Id).ToHashSet();
-        
+        var validCompanyIds = new HashSet<string>();
+        await _companyRepo.BatchProcessAsync(q => q, batch =>
+        {
+            context.CancellationToken.ThrowIfCancellationRequested();
+            validCompanyIds.UnionWith(batch.Documents.Select(c => c.Id));
+            return Task.FromResult(true);
+        }, o => o.IncludeSoftDeletes().PageLimit(1000));
+
+        if (validCompanyIds.Count is 0)
+            throw new InvalidOperationException("No companies found.");
+
         // Remove employees with invalid company IDs
         await _employeeRepo.BatchProcessAsync(
-            q => q.All(),
+            q => q,
             async batch =>
             {
                 var orphaned = batch.Documents
@@ -505,7 +513,7 @@ await repository.PatchAllAsync(
 
 // Bad: Always update
 await repository.PatchAllAsync(
-    q => q.All(),
+    q => q,
     new PartialPatch(new { NewField = "default" }));
 ```
 
@@ -547,7 +555,7 @@ await repository.BatchProcessAsync(query, async batch =>
 public async Task Migration_Should_Update_Department()
 {
     // Arrange
-    var employee = await _repository.AddAsync(new Employee { Name = "Test" });
+    var employee = await _repository.AddAsync(new Employee { Name = "Test" }, o => o.ImmediateConsistency());
     var lock_ = await _lockProvider.AcquireAsync("test");
     
     // Act
@@ -564,4 +572,4 @@ public async Task Migration_Should_Update_Department()
 
 - [Index Management](/guide/index-management) - Schema versioning
 - [Jobs](/guide/jobs) - Scheduled maintenance
-- [Configuration](/guide/configuration) - Migration configuration
+- [Configuration](/guide/configuration) - Repository options
