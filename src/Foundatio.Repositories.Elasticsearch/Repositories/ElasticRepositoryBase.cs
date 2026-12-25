@@ -401,6 +401,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
     }
 
+    /// <summary>A reindex can replace the index that a search found a document in, so patch it through the alias that moves to the new one.</summary>
+    private string GetPatchIndex(string foundIndex) => ElasticIndex is VersionedIndex index ? index.GetIndexAlias(foundIndex) : foundIndex;
+
     /// <summary>Searches for the documents and removes the IDs it finds from <paramref name="missingIds"/>.</summary>
     private async Task<List<PatchTarget>> LocateDocumentsAsync(HashSet<Id> missingIds, HashSet<Id> requestedIds, ICommandOptions options)
     {
@@ -418,7 +421,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                 // The same document can also be requested with its routing, and that request already patched it.
                 if (isMissing || (isMissingWithoutRouting && !requestedIds.Contains(storedId)))
-                    targets.Add(new PatchTarget(storedId, hit.GetIndex()!));
+                    targets.Add(new PatchTarget(storedId, GetPatchIndex(hit.GetIndex()!)));
             }
         } while (await response.NextPageAsync().AnyContext());
 
@@ -1004,7 +1007,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         {
             await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
             {
-                var targets = page.Hits.Select(h => new PatchTarget(new Id(h.Id!, h.Routing), h.GetIndex()!)).ToList();
+                var targets = page.Hits.Select(h => new PatchTarget(new Id(h.Id!, h.Routing), GetPatchIndex(h.GetIndex()!))).ToList();
 
                 // The patch can change a field that the query sorts by, and then a later page finds the same document again.
                 if (page.Hits.First().GetSorts() is { Length: > 1 })
