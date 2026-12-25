@@ -6,6 +6,7 @@ using System.Linq.Expressions;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
@@ -1225,15 +1226,47 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (response.Task is null)
             throw new DocumentException("Update by query did not return a task identifier.", response.OriginalException());
 
-        var taskId = response.Task.ToString();
-        long affectedRecords = 0;
+        var result = await WaitForByQueryTaskAsync(response.Task, options).AnyContext();
         DocumentException? failure = null;
+        if (result.Error is not null || result.Skipped > 0)
+        {
+            string hint = result.Conflicts > 0 ? " A document that was saved just before also conflicts, unless ImmediateConsistency() refreshes the index first." : "";
+            string message = $"Error patching {result.Skipped} of {result.Total} documents by query: {result.Conflicts} version conflicts.{hint} {result.Error}";
+            failure = result.Conflicts > 0 ? new VersionConflictDocumentException(message) : new DocumentException(message);
+        }
+
+        ExceptionDispatchInfo? handlerError = null;
+        if (result.Changed > 0)
+        {
+            handlerError = await RunHandlersAsync(async () =>
+            {
+                await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
+                await SendQueryNotificationsAsync(ChangeType.Saved, notificationQuery, options).AnyContext();
+            }).AnyContext();
+        }
+
+        if (failure is not null)
+            throw failure;
+
+        handlerError?.Throw();
+        return result.Changed;
+    }
+
+    private sealed record ByQueryResult(long Total, long Changed, long Skipped, long Conflicts, string? Error);
+
+    /// <summary>Waits for an update or delete by query. It runs as a task, because one request would reach the client's timeout while Elasticsearch goes on.</summary>
+    private async Task<ByQueryResult> WaitForByQueryTaskAsync(TaskId task, ICommandOptions options)
+    {
+        string taskId = task.ToString();
         int attempts = 0;
         int failedAttempts = 0;
         while (true)
         {
             if (DisposedCancellationToken.IsCancellationRequested)
-                throw new OperationCanceledException($"Stopped waiting for script operation task ({taskId}) because the repository was disposed. Elasticsearch may still be patching documents.", DisposedCancellationToken);
+            {
+                await TryCancelTaskAsync(task).AnyContext();
+                throw new OperationCanceledException($"Canceled by query task ({taskId}) because the repository was disposed. It may have changed some documents.", DisposedCancellationToken);
+            }
 
             attempts++;
             var taskRequest = new Tasks.GetTasksRequest(taskId) { WaitForCompletion = false };
@@ -1251,8 +1284,12 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             if (taskStatus is not { IsValidResponse: true })
             {
-                if (taskStatus?.ApiCallDetails.HttpStatusCode is 404)
-                    throw new DocumentException($"Script operation task ({taskId}) no longer exists, so it is unknown which documents it patched");
+                int? statusCode = taskStatus?.ApiCallDetails.HttpStatusCode;
+                if (statusCode is 404)
+                    throw new DocumentException($"By query task ({taskId}) no longer exists, so it is unknown which documents it changed");
+
+                if (statusCode is 403)
+                    throw new DocumentException($"By query task ({taskId}) was started, but checking it needs the 'monitor' cluster privilege", taskStatus!.OriginalException());
 
                 _logger.LogError(connectionError, "Error getting task status for {TaskId}: {Error}", taskId, taskStatus?.ElasticsearchServerError);
                 failedAttempts++;
@@ -1290,49 +1327,46 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             if (taskStatus.Completed)
             {
-                _logger.LogInformation("Script operation task ({TaskId}) completed: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
+                _logger.LogInformation("By query task ({TaskId}) completed: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
 
-                affectedRecords = (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
-                long unpatched = (total ?? 0) - affectedRecords - (noops ?? 0);
-
-                var result = JsonNode.Parse(_client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(taskStatus.Response));
-                string? cancelReason = result?["canceled"]?.ToString();
-
+                long changed = (created ?? 0) + (updated ?? 0) + (deleted ?? 0);
+                long skipped = (total ?? 0) - changed - (noops ?? 0);
+                string? error = null;
                 if (taskStatus.Error is not null)
-                    failure = new DocumentException($"Script operation task ({taskId}) failed: {taskStatus.Error.Type} - {taskStatus.Error.Reason}", taskStatus.OriginalException());
+                    error = $"{taskStatus.Error.Type} - {taskStatus.Error.Reason}";
                 // A task that is cancelled before its first search ends doesn't know how many documents there are.
-                else if (unpatched > 0 || (total is 0 && cancelReason is not null))
+                else if (skipped > 0 || total is 0)
                 {
-                    var firstFailure = (result?["failures"] as JsonArray)?.FirstOrDefault();
-                    string hint = versionConflicts > 0 ? " A document that was saved just before also conflicts, unless ImmediateConsistency() refreshes the index first." : "";
-                    string cancelled = cancelReason is not null ? $" The task was cancelled {cancelReason}." : "";
-                    string message = $"Error patching {unpatched} of {total} documents by query: {versionConflicts} version conflicts.{hint}{cancelled} {firstFailure?.ToJsonString()}";
-                    failure = versionConflicts > 0 ? new VersionConflictDocumentException(message) : new DocumentException(message);
+                    var result = JsonNode.Parse(_client.ElasticsearchClientSettings.SourceSerializer.SerializeToString(taskStatus.Response));
+                    error = (result?["failures"] as JsonArray)?.FirstOrDefault()?.ToJsonString();
+                    if (result?["canceled"] is { } reason)
+                        error = $"The task was cancelled {reason}. {error}";
                 }
 
-                break;
+                return new ByQueryResult(total ?? 0, changed, skipped, versionConflicts ?? 0, error);
             }
 
-            _logger.LogDebug("Checking script operation task ({TaskId}) status: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
+            _logger.LogDebug("Checking by query task ({TaskId}) status: Created: {Created} Updated: {Updated} Deleted: {Deleted} Conflicts: {Conflicts} Total: {Total}", taskId, created, updated, deleted, versionConflicts, total);
             var delay = TimeSpan.FromMilliseconds(Math.Min(1000, 10 * Math.Pow(2, attempts - 1)));
             await ElasticIndex.Configuration.TimeProvider.SafeDelay(delay, DisposedCancellationToken).AnyContext();
         }
+    }
 
-        ExceptionDispatchInfo? handlerError = null;
-        if (affectedRecords > 0)
+    private async Task TryCancelTaskAsync(TaskId task)
+    {
+        try
         {
-            handlerError = await RunHandlersAsync(async () =>
-            {
-                await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
-                await SendQueryNotificationsAsync(ChangeType.Saved, notificationQuery, options).AnyContext();
-            }).AnyContext();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var response = await _client.Tasks.CancelAsync(c => c.TaskId(task), timeout.Token).AnyContext();
+            if (response.IsValidResponse)
+                _logger.LogRequest(response);
+            else
+                _logger.LogErrorRequest(response, "Failed to cancel by query task {TaskId}", task);
         }
-
-        if (failure is not null)
-            throw failure;
-
-        handlerError?.Throw();
-        return affectedRecords;
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error canceling by query task {TaskId}: {Message}", task, ex.Message);
+        }
     }
 
     /// <summary>
@@ -1410,15 +1444,20 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
                 Conflicts = Conflicts.Proceed,
                 IgnoreUnavailable = true,
+                WaitForCompletion = false,
                 Query = matchingQuery
             }, DisposedCancellationToken)).AnyContext();
             _logger.LogRequest(response, options.GetQueryLogLevel());
 
-            totalDeleted += response.Deleted ?? 0;
-            if (!response.IsValidResponse)
+            if (!response.IsValidResponse || response.Task is null)
                 throw new DocumentException(response.GetErrorMessage("Error removing documents"), response.OriginalException());
 
-            return response.VersionConflicts ?? 0;
+            var result = await WaitForByQueryTaskAsync(response.Task, options).AnyContext();
+            totalDeleted += result.Changed;
+            if (result.Error is not null || result.Skipped > result.Conflicts)
+                throw new DocumentException($"Error removing documents: {result.Skipped} of {result.Total} are left. {result.Error}");
+
+            return result.Conflicts;
         }
 
         // Several indexes can have a document with the same ID, and so can several parents.
