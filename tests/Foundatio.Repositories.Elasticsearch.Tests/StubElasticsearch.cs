@@ -86,6 +86,9 @@ internal sealed class StubElasticsearch : IRequestInvoker
         string request = $"{endpoint.Method} {Uri.UnescapeDataString(endpoint.Uri.AbsolutePath)}";
         Requests.Add(request);
         var (statusCode, body) = _responses[request];
+        if (request is "PUT /old/_block/write" && statusCode is 200)
+            _responses["GET /old/_settings"] = (200, """{ "old": { "settings": { "index": { "number_of_shards": "1", "blocks": { "write": "true" } } } } }""");
+
         OnRequest?.Invoke(request);
 
         if (request is "POST /_aliases")
