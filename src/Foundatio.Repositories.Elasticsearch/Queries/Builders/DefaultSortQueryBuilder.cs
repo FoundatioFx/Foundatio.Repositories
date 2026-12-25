@@ -1,12 +1,17 @@
+using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.Mapping;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Options;
 
 namespace Foundatio.Repositories.Elasticsearch.Queries.Builders;
 
+/// <summary>
+/// Adds the id field as the default sort, or as a tiebreaker after the existing sorts.
+/// </summary>
 public class DefaultSortQueryBuilder : IElasticQueryBuilder
 {
     private const string Id = nameof(IIdentity.Id);
@@ -21,26 +26,34 @@ public class DefaultSortQueryBuilder : IElasticQueryBuilder
         }
 
         sortFields ??= new List<SortOptions>();
-
-        var resolver = ctx.GetMappingResolver();
-        string idField = resolver.GetResolvedField(Id) ?? "_id";
-
-        // ensure id field is always present as a sort (default or tiebreaker)
-        bool hasIdField = sortFields.Any(s =>
-        {
-            if (s?.Field?.Field == null)
-                return false;
-            string fieldName = resolver.GetSortFieldName(s.Field.Field);
-            return fieldName?.Equals(idField) == true;
-        });
-
-        if (!hasIdField)
-        {
-            sortFields.Add(new FieldSort { Field = idField });
-        }
-
+        EnsureIdSort(ctx, sortFields);
         ctx.Data[SortQueryBuilder.SortFieldsKey] = sortFields;
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Appends an id sort unless <paramref name="sortFields"/> already contains one, and makes it reject an unmapped id if a cursor needs it.
+    /// </summary>
+    internal static void EnsureIdSort<T>(QueryBuilderContext<T> ctx, List<SortOptions> sortFields) where T : class, new()
+    {
+        var resolver = ctx.GetMappingResolver();
+        string idField = resolver.GetNonAnalyzedFieldName(resolver.GetResolvedField(Id), ElasticMapping.KeywordFieldName) ?? "_id";
+
+        // Elasticsearch rejects a sort on text, but a missing keyword sub-field is handled like an unmapped id below.
+        if (resolver.GetMappingProperty(idField, followAlias: true) is TextProperty { Fielddata: not true })
+            idField += ".keyword";
+
+        // Indexes created outside this library (e.g. by Logstash) may not map id. The code mapping can't reveal that, so
+        // let Elasticsearch treat id as missing on those shards instead of failing them. Live and backward cursors skip or
+        // repeat documents unless id is a unique tiebreaker, so those searches must still be rejected.
+        bool requiresUniqueId = ctx.Options.ShouldUseSearchAfterPaging()
+            && (ctx.Options.GetSearchAfterPagingMode() is SearchAfterPagingMode.Live || ctx.Options.HasSearchBefore());
+
+        var idSort = sortFields.Find(s => s?.Field?.Field is { } field && String.Equals(resolver.GetSortFieldName(field), idField, StringComparison.Ordinal))?.Field;
+        if (idSort is null)
+            sortFields.Add(new FieldSort { Field = idField, UnmappedType = requiresUniqueId ? null : FieldType.Keyword });
+        else if (requiresUniqueId)
+            idSort.UnmappedType = null;
     }
 }
