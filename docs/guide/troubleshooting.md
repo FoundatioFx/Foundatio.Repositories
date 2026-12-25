@@ -392,6 +392,8 @@ ReindexRequestsPerSecond = 500; // default: unlimited
 
 3. **Check node heap and `indexing_pressure.memory.limit`** via the [node stats API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-stats) if rejections continue after lowering the batch size — the node may simply be undersized for the document volume/size involved.
 
+If Elasticsearch rejected documents because of load, the message of the `ReindexIncompleteException` names both settings. Running the reindex again without changing them rarely helps, because Elasticsearch already repeats rejected documents for about a minute. A full disk (flood-stage watermark) is also reported as `429`. In that case, free up disk space instead.
+
 See [Throttling Reindex Load](./index-management.md#throttling-reindex-load) for more on both properties. Reindex task-status polling also backs off automatically (starting at 1 second, doubling up to a 30 second cap, with +/-25% jitter) after this library's fix for this exact scenario, so transient rejections while polling no longer retry in a tight loop or in lockstep with other reindex operations hitting the same cluster-wide condition.
 
 If you configure a low `ReindexRequestsPerSecond` to work around this, note that the reindex's stall-detection timeout (10 minutes by default) automatically extends to accommodate the resulting longer pause between batches, so throttling to avoid indexing pressure rejections won't itself cause the reindex to be cancelled as falsely "stalled."
