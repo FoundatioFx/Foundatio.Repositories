@@ -141,6 +141,7 @@ IReadOnlyRepository<T>
 - **`FieldContains` is token matching, NOT wildcard**: `FieldContains(f => f.Name, "Er")` will NOT match "Eric". Use `FilterExpression("field:pattern*")` for prefix/wildcard matching.
 - **`FieldNot` is AND-NOT**: Multiple conditions inside `FieldNot` mean NOT A AND NOT B. For NOT (A AND B), nest `FieldAnd` inside `FieldNot`.
 - **Range operators + time-series indexes**: `FieldLessThanOrEqual(f => f.CreatedUtc, now)` does NOT narrow which daily/monthly indexes are queried. Always pair with `.Index(start, end)`.
+- **Daily/monthly index names are always Gregorian**: Earlier versions used the process culture, so `th-TH`, `ar-SA`, or `fa-IR` deployments can have indexes like `logs-v1-2567.01.15`. Upgrading does not rename them: `GetByIdAsync` and date ranges miss them, removes leave the document, and maintenance deletes Hijri- and Persian-dated ones when `MaxIndexAge` is set. Copy them with Elasticsearch's `_reindex` before maintenance runs; raising the version keeps the old date in the name. Steps in `docs/guide/index-management.md`.
 - **`FieldEquals` on analyzed text fields throws**: If the field has no `.keyword` sub-field, `FieldEquals` throws `QueryValidationException`. Use `FieldContains` for full-text search.
 - **`PatchAsync(Ids, ...)` requires `Ids` type**: Use `new Ids(id1, id2)` -- `string[]` does not implicitly convert to `Ids`.
 - **`PatchAllAsync` with filter-only queries sends type-level notifications**: `EntityChanged` message has `Id = null`. Subscribers that need specific document IDs should re-query.

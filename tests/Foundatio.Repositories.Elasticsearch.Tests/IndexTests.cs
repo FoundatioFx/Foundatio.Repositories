@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -333,6 +334,52 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         foreach (string alias in aliases)
         {
             await _client.Indices.DeleteAliasAsync(new Elastic.Clients.Elasticsearch.IndexManagement.DeleteAliasRequest(index, alias), cancellationToken: TestCancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData("th-TH", false, "2026.07.05", "2026.10.05")]
+    [InlineData("ar-SA", true, "2026.07", "2026.10")]
+    public async Task MaintainAsync_WithNonGregorianCulture_DeletesOnlyExpiredIndexesAsync(string culture, bool monthly, string expiredDate, string currentDate)
+    {
+        // Arrange
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2026, 7, 5, 12, 0, 0, TimeSpan.Zero));
+        _configuration.TimeProvider = timeProvider;
+        using DailyIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
+        index.MaxIndexAge = TimeSpan.FromDays(40);
+        await index.DeleteAsync();
+
+        await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
+        await index.ConfigureAsync();
+        IEmployeeRepository repository = new EmployeeRepository(index);
+
+        // Act
+        var originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+
+            await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: timeProvider.GetUtcNow().UtcDateTime));
+            Assert.True(await IndexOrAliasExistsAsync($"{index.Name}-v1-{expiredDate}"));
+
+            timeProvider.Advance(TimeSpan.FromDays(92));
+            await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: timeProvider.GetUtcNow().UtcDateTime));
+            await index.MaintainAsync();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+
+        // Assert
+        Assert.False(await IndexOrAliasExistsAsync($"{index.Name}-v1-{expiredDate}"));
+        Assert.True(await IndexOrAliasExistsAsync($"{index.Name}-v1-{currentDate}"));
+        Assert.True(await IndexOrAliasExistsAsync($"{index.Name}-{currentDate}"));
+
+        async Task<bool> IndexOrAliasExistsAsync(string name)
+        {
+            var response = await _client.Indices.ExistsAsync(name, cancellationToken: TestCancellationToken);
+            return response.Exists;
         }
     }
 
