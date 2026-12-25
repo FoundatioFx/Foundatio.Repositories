@@ -302,10 +302,14 @@ await repository.PatchAsync(ids, new PartialPatch(new { Department = "Engineerin
 await repository.PatchAsync(ids, new ScriptPatch("ctx._source.reviewCount++"));
 ```
 
-Each document is patched once, even if its ID is listed twice. A document that fails doesn't stop the others: they are patched, invalidated in the cache and notified, and then the call throws an exception that names the failed IDs. See [Error Handling](#error-handling). If the patch itself throws, for example in an `ActionPatch` callback, nothing in that batch is written and the call stops.
+Each document is patched once, even if its ID is listed twice. A document that fails doesn't stop the others: they are patched, invalidated in the cache and notified, and then the call throws an exception that names the failed IDs. See [Error Handling](#error-handling). If the patch itself throws, for example in an `ActionPatch` callback, nothing in that batch is written and the call stops. The call also stops when Elasticsearch still rejects documents (429 or 503) after all retries, and reports the documents it didn't send as rejected too. For a `ScriptPatch` with a default pipeline, it stops as soon as Elasticsearch doesn't answer.
 
-::: warning
-Patches by ID read the documents by ID, like `GetByIdsAsync`. `BeforeQuery` handlers don't filter them, even with several IDs. If you use such a handler to limit access, for example to one tenant, check the IDs before you patch.
+**Changed behavior:** several IDs with a `JsonPatch` or `ActionPatch` used to skip IDs that don't exist. They now throw `DocumentNotFoundException` after the other documents are patched.
+
+::: warning Query filters only apply to some patches by ID
+`PatchAsync(ids)` with several IDs and a `JsonPatch` or `ActionPatch` first searches for the documents, so it only patches the ones that `BeforeQuery` handlers and the repository's other query filters let through. An ID they hide is reported as not found, like one that doesn't exist. If the search doesn't find every ID, the index is refreshed and searched again. The filters aren't checked again when a document changes between the search and the write.
+
+One ID, and any number of IDs with a `ScriptPatch` or `PartialPatch`, are patched directly, without the filters. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
 :::
 
 A child document can be patched without its routing, and a document in a time-based index can have an ID with another date. The repository then searches for the document, so it isn't found until it is searchable.
@@ -550,7 +554,7 @@ catch (VersionConflictDocumentException ex)
 
 All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConflictDocumentException` (HTTP 409). Other Elasticsearch errors produce a `DocumentException`.
 
-`PatchAsync(ids)` throws one exception after it has patched the documents it can. It is a `DocumentNotFoundException` only when every failed ID is missing. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs.
+`PatchAsync(ids)` throws one exception after it has patched the documents it can. It is a `DocumentNotFoundException` only when every failed ID is missing. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind.
 
 | Patch Type | 404 (Not Found) | 409 (Version Conflict) | Notes |
 |------------|-----------------|------------------------|-------|
@@ -586,6 +590,7 @@ See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full
 - One ID with a JsonPatch, ActionPatch or pipeline PartialPatch goes through the repository's resilience policy. When `Retry` isn't set, the policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second.
 - The resilience policy retries version conflicts and transient errors. It doesn't retry `DocumentNotFoundException`.
 - Patches that Elasticsearch rejects because of load (429 or 503) are retried the same way.
+- After a timeout or a lost response, only the resilience policy tries again. The first attempt may have been applied, so a patch like `e => e.Count++` can then run twice.
 
 ## Performance Considerations
 

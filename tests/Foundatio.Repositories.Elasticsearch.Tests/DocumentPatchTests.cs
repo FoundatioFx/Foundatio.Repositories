@@ -65,6 +65,11 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         }
     }
 
+    private sealed class CompanyLogEventRepository(MyAppElasticConfiguration configuration, string companyId) : DailyLogEventRepository(configuration)
+    {
+        protected override IRepositoryQuery<LogEvent> NewQuery() => base.NewQuery().Company(companyId);
+    }
+
     [Theory]
     [InlineData(PatchType.Action, false)]
     [InlineData(PatchType.Json, false)]
@@ -310,6 +315,114 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    public async Task PatchAsync_WithIdHiddenByBeforeQuery_PatchesOnlyTheOthers(PatchType patchType)
+    {
+        // Arrange
+        var employees = NewEmployees(3);
+        employees.ForEach(e => e.CompanyId = "tenant");
+        var hidden = employees[1];
+        hidden.CompanyId = "other tenant";
+        await _employeeRepository.AddAsync(employees);
+        _notified.Clear();
+        _employeeRepository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Company("tenant"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched")));
+        await Assert.ThrowsAsync<DocumentNotFoundException>(() => _employeeRepository.PatchAsync(new Ids(hidden.Id, hidden.Id), Set(patchType, "name", "patched")));
+
+        // Assert
+        Assert.Equal(hidden.Id, exception.Id);
+        Assert.Equal([employees[0].Id, employees[2].Id], _notified);
+        Assert.Equal(hidden.Name, (await _employeeRepository.GetByIdAsync(hidden.Id, o => o.Cache(false)))?.Name);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action)]
+    [InlineData(PatchType.Json)]
+    public async Task PatchAsync_WithIdHiddenByNewQuery_PatchesOnlyTheOthers(PatchType patchType)
+    {
+        // Arrange
+        var visible = LogEventGenerator.Generate(message: "original", companyId: "tenant", createdUtc: DateTime.UtcNow);
+        var hidden = LogEventGenerator.Generate(message: "original", companyId: "other tenant", createdUtc: DateTime.UtcNow);
+        await _logRepository.AddAsync([visible, hidden]);
+        using var repository = new CompanyLogEventRepository(_faultConfiguration, "tenant");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentNotFoundException>(() => repository.PatchAsync(GetIds([visible, hidden]), Set(patchType, "message", "patched")));
+
+        // Assert
+        Assert.Equal("patched", (await _logRepository.GetByIdAsync(visible.Id, o => o.Cache(false)))?.Message);
+        Assert.Equal("original", (await _logRepository.GetByIdAsync(hidden.Id, o => o.Cache(false)))?.Message);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, false)]
+    [InlineData(PatchType.Json, false)]
+    [InlineData(PatchType.Action, true)]
+    [InlineData(PatchType.Json, true)]
+    public async Task PatchAsync_WithIdsAndSoftDeletedParent_PatchesChildrenOnlyWhenIncluded(PatchType patchType, bool includeSoftDeletes)
+    {
+        // Arrange
+        var children = await AddChildrenAsync(2, isParentDeleted: true);
+
+        // Act
+        long modified = await _childRepository.PatchAsync(GetIds(children), Set(patchType, "childProperty", "patched"), o => o.IncludeSoftDeletes(includeSoftDeletes));
+
+        // Assert
+        Assert.Equal(includeSoftDeletes ? 2 : 0, modified);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, false)]
+    [InlineData(PatchType.Script, true)]
+    public async Task PatchAsync_WhenStillRejectedAfterRetries_DoesNotSendTheRest(PatchType patchType, bool usePipeline)
+    {
+        // Arrange
+        IRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
+        string path = usePipeline ? "/_update_by_query" : "/_bulk";
+        var employees = NewEmployees(3);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency());
+        int requestsBefore = _invoker.CountRequests(HttpMethod.POST, path);
+        _invoker.Respond(HttpMethod.POST, path, 429, """{"error":{"type":"es_rejected_execution_exception","reason":"queue full"},"status":429}""", count: 2);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.Retry(1).PageLimit(1)));
+
+        // Assert
+        Assert.Contains("3 of 3 documents", exception.Message);
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, path) - requestsBefore);
+    }
+
+    [Theory]
+    [InlineData(PatchType.Action, false, 1)]
+    [InlineData(PatchType.Json, false, 1)]
+    [InlineData(PatchType.Partial, false, 1)]
+    [InlineData(PatchType.Script, false, 1)]
+    [InlineData(PatchType.Script, true, 1)]
+    [InlineData(PatchType.Action, false, 2)]
+    [InlineData(PatchType.Json, false, 2)]
+    [InlineData(PatchType.Partial, false, 2)]
+    [InlineData(PatchType.Script, false, 2)]
+    [InlineData(PatchType.Script, true, 2)]
+    public async Task PatchAsync_WhenAppliedButResponseIsLost_InvalidatesCache(PatchType patchType, bool usePipeline, int count)
+    {
+        // Arrange
+        IRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
+        var employees = NewEmployees(count);
+        await repository.AddAsync(employees, o => o.ImmediateConsistency().Cache());
+        SaveConcurrently(employees[0].Id, "applied");
+        _invoker.Respond(HttpMethod.POST, usePipeline ? "/_update_by_query" : "/_bulk", 504, "{}");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => repository.PatchAsync(GetIds(employees), Set(patchType, "name", "patched"), o => o.Retry(0)));
+
+        // Assert
+        Assert.Equal("applied", (await repository.GetByIdAsync(employees[0].Id, o => o.Cache()))?.CompanyName);
+    }
+
+    [Theory]
     [InlineData(PatchType.Action, false)]
     [InlineData(PatchType.Json, false)]
     [InlineData(PatchType.Action, true)]
@@ -420,7 +533,9 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         // Arrange
         IRepository<Employee> repository = usePipeline ? _pipelineRepository : _employeeRepository;
         await _client.Indices.DeleteAsync("employees", TestCancellationToken);
-        var response = await _client.Indices.CreateAsync("employees", c => c.Settings(s => s.AddOtherSetting("index.disable_sequence_numbers", true)), TestCancellationToken);
+        var response = await _client.Indices.CreateAsync<Employee>("employees", c => c
+            .Mappings(m => m.Properties(p => p.Keyword(e => e.Id)))
+            .Settings(s => s.AddOtherSetting("index.disable_sequence_numbers", true)), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
         var employees = NewEmployees(count);
         await repository.AddAsync(employees, o => o.ImmediateConsistency());
@@ -663,7 +778,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
     }
 
     /// <summary>Adds children to an index with several shards, where a child can't be found by its ID alone.</summary>
-    private async Task<List<Child>> AddChildrenAsync(int count)
+    private async Task<List<Child>> AddChildrenAsync(int count, bool isParentDeleted = false)
     {
         var index = _faultConfiguration.ParentChild;
         await _client.Indices.DeleteAsync(index.VersionedName, TestCancellationToken);
@@ -675,7 +790,9 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         Assert.True(response.IsValidResponse, response.DebugInformation);
 
         using var parentRepository = new ParentRepository(_faultConfiguration);
-        var parent = await parentRepository.AddAsync(ParentGenerator.Generate(), o => o.ImmediateConsistency());
+        var parent = ParentGenerator.Generate();
+        parent.IsDeleted = isParentDeleted;
+        await parentRepository.AddAsync(parent, o => o.ImmediateConsistency());
         var children = Enumerable.Range(0, count).Select(_ => ChildGenerator.Generate(ObjectId.GenerateNewId().ToString(), parent.Id)).ToList();
         await _childRepository.AddAsync(children, o => o.ImmediateConsistency().Cache());
         _notified.Clear();
