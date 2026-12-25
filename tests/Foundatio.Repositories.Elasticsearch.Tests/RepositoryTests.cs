@@ -906,6 +906,35 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.True(employee.UpdatedUtc > originalUpdatedUtc, $"UpdatedUtc should have advanced: original={originalUpdatedUtc} current={employee.UpdatedUtc}");
     }
 
+    [Theory]
+    [InlineData("ctx._source.name = 'Patched'")]
+    [InlineData("ctx._source.name = 'Patched';")]
+    [InlineData("ctx._source.name = 'Patched'; \r\n")]
+    [InlineData("ctx._source.name = 'Patched' // rename;")]
+    [InlineData("ctx._source.name = 'Patched'; // rename")]
+    [InlineData("ctx._source.name = 'Patched' /* rename; */")]
+    [InlineData("ctx._source.name = 'Patched'; /* rename */")]
+    [InlineData("if (ctx._source.name != null) { ctx._source.name = 'Patched'; }")]
+    [InlineData("ctx._source.name = 'Patched'; ctx._source.companyName = 'https://example.com';")]
+    [InlineData("ctx._source.name = 'Patched'; ctx._source.companyName = \"it's \\\" /*\"")]
+    [InlineData("String rename() { return 'Patched'; } ctx._source.name = rename()")]
+    public async Task ScriptPatchAsync_WithAnyValidEnding_SetsUpdatedUtc(string script)
+    {
+        // Arrange
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        _configuration.TimeProvider = timeProvider;
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        timeProvider.Advance(TimeSpan.FromSeconds(5));
+
+        // Act
+        await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch(script));
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.Equal("Patched", employee?.Name);
+        Assert.Equal(timeProvider.GetUtcNow().UtcDateTime, employee?.UpdatedUtc);
+    }
+
     [Fact]
     public async Task ScriptPatchAsync_WhenClockIsBehindStoredUpdatedUtc_KeepsNewerUpdatedUtc()
     {

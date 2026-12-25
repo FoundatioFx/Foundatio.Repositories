@@ -48,6 +48,7 @@ This creates two fundamentally different read paths:
 | `CountAsync` | ❌ No | Search API (`size: 0`) | Uses Search (not the Count API) to support aggregations |
 | `GetAllAsync` | ❌ No | Search API | Delegates to `FindAsync` with an empty query |
 | `BatchProcessAsync` | ❌ No | Search API | Iterates with search-after paging via `FindAsAsync` |
+| `PatchAllAsync`, `RemoveAllAsync(query)` | ❌ No | Search, Update By Query or Delete By Query API | A document that was saved but isn't searchable yet can be missed or skipped |
 
 ## The Dirty Read Problem
 
@@ -195,10 +196,12 @@ This is appropriate for small, correctness-critical indices (migration state, fi
 
 ### How Read-Side Refresh Works
 
-Search-based operations (`FindAsync`, `CountAsync`, `ExistsAsync(query)`, `FindOneAsync`) call `RefreshForConsistency` before executing the search. This is essential for:
+Search-based operations (`FindAsync`, `CountAsync`, `ExistsAsync(query)`, `FindOneAsync`) call `RefreshForConsistency` before executing the search. `PatchAllAsync` and `RemoveAllAsync(query)` do the same, also when they send an update by query or delete by query. This is essential for:
 
 1. **Cross-process consistency**: Process A writes with Eventual consistency, Process B reads with Immediate -- the read-side refresh ensures B sees A's write.
 2. **Batch pagination correctness**: `RemoveAllAsync` and `PatchAllAsync` intentionally downgrade inner writes to Eventual for performance, then rely on the read-side refresh between pages to prevent reprocessing.
+
+A refresh covers every write that finished before it. A write that is still running can't be covered: it can be missed, or conflict with an update by query or delete by query.
 
 ### Batch Processing and Consistency
 
@@ -215,7 +218,6 @@ The inner writes are downgraded to Eventual to avoid the cost of per-write refre
 ### Known Limitations
 
 - **`UpdateByQuery` and `DeleteByQuery`**: These ES APIs only accept `bool?` for their refresh parameter (not the `Refresh` enum). `Consistency.Wait` is treated identically to `Immediate` for these operations.
-- **Non-idempotent scripts**: If using `PatchAllAsync` with a non-idempotent script (e.g., counter increment) and Eventual consistency, a document could theoretically be processed twice between page refreshes. Use `ImmediateConsistency` for non-idempotent patches.
 - **Exceptions bypass final refresh**: If an exception occurs during batch processing, the final refresh is skipped. Partially-processed writes may not be immediately visible.
 
 ## Next Steps
