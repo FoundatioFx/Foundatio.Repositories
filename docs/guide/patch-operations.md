@@ -304,17 +304,19 @@ await repository.PatchAsync(ids, new ScriptPatch("ctx._source.reviewCount++"));
 
 Each document is patched once, even if its ID is listed twice. A document that fails doesn't stop the others: they are patched, invalidated in the cache and notified, and then the call throws an exception that names the failed IDs. See [Error Handling](#error-handling). If the patch itself throws, for example in an `ActionPatch` callback, nothing in that batch is written and the call stops. The call also stops when Elasticsearch still rejects documents (429 or 503) after all retries, and reports the documents it didn't send as rejected too. For a `ScriptPatch` with a default pipeline, it stops as soon as Elasticsearch doesn't answer.
 
-**Changed behavior:** several IDs with a `JsonPatch` or `ActionPatch` used to skip IDs that don't exist. They now throw `DocumentNotFoundException` after the other documents are patched.
+**Changed behavior:** `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch` used to skip IDs that don't exist. They now throw `DocumentNotFoundException` after the other documents are patched.
+
+A list with one ID follows the same rules as any other list. It isn't a shortcut for `PatchAsync(id)`.
 
 ::: warning Query filters only apply to some patches by ID
-`PatchAsync(ids)` with several IDs and a `JsonPatch` or `ActionPatch` first searches for the documents, so it only patches the ones that `BeforeQuery` handlers and the repository's other query filters let through. An ID they hide is reported as not found, like one that doesn't exist. The filters aren't checked again when a document changes between the search and the write.
+`PatchAsync(ids)` with a `JsonPatch` or `ActionPatch` first searches for the documents, so it only patches the ones that `BeforeQuery` handlers and the repository's other query filters let through. An ID they hide is reported as not found, like one that doesn't exist. The filters aren't checked again when a document changes between the search and the write.
 
-One ID, and any number of IDs with a `ScriptPatch` or `PartialPatch`, are patched directly, without the filters. Only an ID that has to be searched for is filtered here too: a child ID without its routing, or an ID in a time-based index that isn't in the index its date implies. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
+`PatchAsync(id)`, and `PatchAsync(ids)` with a `ScriptPatch` or `PartialPatch`, patch the documents directly, without the filters. `PatchAllAsync(q => q.Id(ids), patch)` runs the `BeforeQuery` handlers, except for a `ScriptPatch` on a repository without a cache. Only an ID that has to be searched for is filtered here too: a child ID without its routing, or an ID in a time-based index that isn't in the index its date implies. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
 :::
 
 A child document can be patched without its routing, and a document in a time-based index can have an ID with another date. The repository then searches for the document. A child that isn't searchable yet is found after an index refresh. A document in another time-based index is only found once it is searchable.
 
-IDs that don't exist are expensive. With several IDs and a `JsonPatch` or `ActionPatch`, a single missing ID adds an index refresh and up to two more searches to the call. With child IDs without routing it adds a refresh and one search. For a time-based index, the refresh covers every index behind the alias.
+IDs that don't exist are expensive. In a list with a `JsonPatch` or `ActionPatch`, a single missing ID adds an index refresh and up to two more searches to the call. With child IDs without routing it adds a refresh and one search. For a time-based index, the refresh covers every index behind the alias.
 
 `JsonPatch`, `ActionPatch` and pipeline `PartialPatch` read and write 500 documents at a time. Change that with `o.PageLimit(n)`.
 
@@ -515,7 +517,7 @@ await repository.InvalidateCacheAsync($"employee:email:{oldEmail}");
 
 ## Soft Delete Behavior
 
-Patch operations work on documents regardless of soft delete status, except `PatchAsync(ids)` with several IDs and a `JsonPatch` or `ActionPatch`. That skips soft-deleted documents without an error, unless you pass `IncludeSoftDeletes()`:
+Patch operations work on documents regardless of soft delete status, except `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch`. That skips soft-deleted documents without an error, unless you pass `IncludeSoftDeletes()`:
 
 ```csharp
 // This will patch even if document is soft-deleted
