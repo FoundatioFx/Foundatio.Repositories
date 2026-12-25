@@ -334,7 +334,7 @@ public class ElasticReindexer
             // If a shard can't be read, the error only says that some shards failed.
             string? cause = (task.Error.CausedBy ?? task.Error.FailedShards?.FirstOrDefault()?.Reason)?.Reason;
             _logger.LogError("Error reindex: {Type}, {Reason}, Cause: {CausedBy} Stack: {Stack}", task.Error.Type, task.Error.Reason, cause, String.Join("\r\n", task.Error.ScriptStack ?? []));
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{task.Error.Type}: {task.Error.Reason} {cause}".TrimEnd());
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{task.Error.Type}: {task.Error.Reason} {cause}".TrimEnd() + GetOverloadAdvice(task));
         }
 
         if (task.Response is null)
@@ -351,7 +351,7 @@ public class ElasticReindexer
                 _logger.LogError(ex, "Error recording the documents that could not be copied to {NewIndex}: {Message}", workItem.NewIndex, ex.Message);
             }
 
-            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}");
+            throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"{failures.Count:N0} failure(s) while copying documents, see the log and {workItem.NewIndex}-error. First failure: {failures.First().Message}{GetOverloadAdvice(task)}");
         }
 
         // A canceled or timed out task also completes, without reporting an error.
@@ -359,6 +359,17 @@ public class ElasticReindexer
             throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, $"only {task.Response.Completed:N0} of {task.Response.Total:N0} documents were processed");
 
         return task.Response;
+    }
+
+    /// <summary>
+    /// Returns how to reduce the load if Elasticsearch rejected requests of the copy because of it, otherwise an empty string.
+    /// </summary>
+    private static string GetOverloadAdvice(TaskWithReindexResponse task)
+    {
+        // A bulk or search request that is rejected as a whole fails the task and isn't listed as a failure.
+        string?[] errorTypes = [task.Error?.Type, task.Error?.CausedBy?.Type, task.Error?.FailedShards?.FirstOrDefault()?.Reason?.Type];
+        bool isOverloaded = errorTypes.Any(t => t is "es_rejected_execution_exception" or "circuit_breaking_exception") || task.Response?.Failures?.Any(f => f.Status is 429) is true;
+        return isOverloaded ? $". If Elasticsearch is overloaded, use a lower {nameof(ReindexWorkItem.ReindexBatchSize)} or {nameof(ReindexWorkItem.ReindexRequestsPerSecond)}" : String.Empty;
     }
 
     /// <summary>
