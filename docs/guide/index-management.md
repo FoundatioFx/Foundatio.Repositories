@@ -143,10 +143,10 @@ Earlier versions formatted the date with the process culture. Cultures whose def
 - `SaveAsync` throws `VersionConflictDocumentException`. Without a version check, it stores a second copy, and queries return both.
 - Maintenance reads the old dates as Gregorian. Thai years never expire. Hijri and Persian years look expired and are deleted when `MaxIndexAge` is set.
 
-Copy them as part of the upgrade, with all writers stopped and before calling `ConfigureIndexesAsync`, which runs maintenance. Only delete an old index without copying it if you don't need any of its documents.
+Copy them as part of the upgrade, with all writers and every scheduled `MaintainIndexesAsync` job stopped, including those still on the old version, because `MaintainIndexesAsync` deletes the indexes that look expired. Do it before calling `ConfigureIndexesAsync`, which removes those indexes from the aliases. Only delete an old index without copying it if you don't need any of its documents.
 
 1. Set `index.MaxIndexAge` to `null` until the copy is finished. Otherwise the next step throws for dates past that age.
-2. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. Hijri and Persian months overlap two Gregorian months, so for those monthly indexes call it once for each.
+2. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. Don't raise the schema version until the copy is finished, because `_reindex` does not run your reindex scripts. Hijri and Persian months overlap two Gregorian months, so for those monthly indexes call it once for each.
 3. Refresh the old index, because `_reindex` skips writes that are not searchable yet. Then copy the documents. `create` keeps documents that are already in the new index:
 
    ```json
