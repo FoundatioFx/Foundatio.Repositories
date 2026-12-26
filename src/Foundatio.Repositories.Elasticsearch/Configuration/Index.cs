@@ -264,7 +264,8 @@ public class Index : IIndex, IHaveLogger
         var createIndexRequestDescriptor = new CreateIndexRequestDescriptor((IndexName)name);
         ConfigureIndex(createIndexRequestDescriptor);
         CreateIndexRequest createRequest = createIndexRequestDescriptor;
-        var settings = createRequest.Settings!;
+        if (createRequest.Settings is not { } settings)
+            return;
 
         // strip off non-dynamic index settings
         settings.Store = null;
