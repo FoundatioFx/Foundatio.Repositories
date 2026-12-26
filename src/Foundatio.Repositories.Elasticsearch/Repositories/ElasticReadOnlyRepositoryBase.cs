@@ -548,7 +548,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return results;
         }
 
-        if (options.ShouldUseSearchAfterPaging())
+        if (options.HasSearchBefore() && !options.HasSearchAfter())
+            options.SearchBeforeToken(previousResults.GetSearchBeforeToken(), ElasticIndex.Configuration.Serializer);
+        else if (options.ShouldUseSearchAfterPaging())
             options.SearchAfterToken(previousResults.GetSearchAfterToken(), ElasticIndex.Configuration.Serializer);
 
         if (options.ShouldUseSearchAfterPagingPointInTime())
