@@ -64,7 +64,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (HasDates)
             _updatedUtcField = new Lazy<string>(() => InferField(d => ((IHaveDates)d).UpdatedUtc));
         if (SupportsSoftDeletes)
+        {
             _isDeletedField = new Lazy<Field>(() => new Field(InferField(d => ((ISupportSoftDeletes)d).IsDeleted) ?? "isDeleted"));
+            _requiredFields.Add(_isDeletedField);
+        }
         _lazyClient = new Lazy<ElasticsearchClient>(() => index.Configuration.Client);
 
         SetCacheClient(index.Configuration.Cache);
@@ -571,7 +574,11 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         var result = IsCacheEnabled && options.ShouldReadCache() && options.HasCacheKey() ? await GetCachedFindHit(options).AnyContext() : null;
         if (result != null)
-            return result.FirstOrDefault() ?? FindHit<T>.Empty;
+        {
+            var cachedHit = result.FirstOrDefault() ?? FindHit<T>.Empty;
+            if (cachedHit.Document is null || ShouldReturnDocument(cachedHit.Document, options))
+                return cachedHit;
+        }
 
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
