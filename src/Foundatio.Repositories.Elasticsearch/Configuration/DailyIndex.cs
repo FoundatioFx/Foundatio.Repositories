@@ -297,14 +297,24 @@ public class DailyIndex : VersionedIndex
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
     {
+        bool deleteExpiredIndexes = includeOptionalTasks && DiscardExpiredIndexes && MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero;
+
         var indexes = await GetIndexesAsync().AnyContext();
-        if (indexes.Count == 0)
+        if (indexes.Count > 0)
+        {
+            await UpdateAliasesAsync(indexes).AnyContext();
+
+            if (deleteExpiredIndexes)
+                await DeleteOldIndexesAsync(indexes).AnyContext();
+        }
+
+        if (!deleteExpiredIndexes)
             return;
 
-        await UpdateAliasesAsync(indexes).AnyContext();
-
-        if (includeOptionalTasks && DiscardExpiredIndexes && MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero)
-            await DeleteOldIndexesAsync(indexes).AnyContext();
+        // Closed indexes expire too. Only retention looks at them, because they can't be read, written or reindexed.
+        var closedIndexes = await GetIndexesAsync(-1, ExpandWildcard.Closed).AnyContext();
+        if (closedIndexes.Count > 0)
+            await DeleteOldIndexesAsync(closedIndexes).AnyContext();
     }
 
     protected virtual async Task UpdateAliasesAsync(IList<IndexInfo> indexes)
@@ -390,8 +400,14 @@ public class DailyIndex : VersionedIndex
             try
             {
                 await DeleteIndexAsync(index.Index).AnyContext();
-                _logger.LogInformation("Deleted index {Index} of age {Age:g} in {Duration:g}", index.Index,
-                    Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed);
+
+                // Someone may have closed the index to keep it.
+                if (index.IsClosed)
+                    _logger.LogWarning("Deleted closed index {Index} of age {Age:g} in {Duration:g} because it is past the max index age of {MaxIndexAge:g}", index.Index,
+                        Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed, MaxIndexAge);
+                else
+                    _logger.LogInformation("Deleted index {Index} of age {Age:g} in {Duration:g}", index.Index,
+                        Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed);
             }
             catch (Exception ex)
             {
