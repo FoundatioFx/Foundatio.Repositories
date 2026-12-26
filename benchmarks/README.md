@@ -13,6 +13,7 @@ dotnet run -c Release -f net11.0 --project benchmarks/Foundatio.Repositories.Ben
 - `-f` is the runtime to measure: `net10.0` or `net11.0`. It has to be installed.
 - On .NET 11 the benchmarks run inside the host process, and the header of the table says `Toolchain=InProcessEmitToolchain`. BenchmarkDotNet 0.15.8 can't build its generated project for .NET 11, so `Program.cs` adds `--inProcess` there. On .NET 10 each benchmark runs in a process of its own. Compare only runs that used the same runtime and toolchain.
 - `--filter` is a glob on `Namespace.Class.Method`. `--list flat` prints every name; without a filter the program asks.
+- In process, every case of a run shares one process and what its JIT has learned from the cases before. `SequenceOfString` with 0 items reads 45 ns when the whole class runs and 40 ns when it runs alone. Before you trust a difference of a few nanoseconds, run that case alone with a narrower `--filter`, on both sides.
 - The result table is printed at the end and written to `BenchmarkDotNet.Artifacts/results/` (ignored by git) as Markdown, ready to paste.
 - `--job short` gives a rough answer in a fraction of the time. Numbers in a pull request come from the default job.
 
