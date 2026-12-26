@@ -197,6 +197,8 @@ public enum MigrationResult
 }
 ```
 
+Only one runner can hold the migration lock. A second runner returns `UnableToAcquireLock` without waiting and without running any migrations, so check the result before you use the migrated data.
+
 ### Dependency Injection Setup
 
 ```csharp

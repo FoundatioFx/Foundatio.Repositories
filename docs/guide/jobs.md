@@ -181,7 +181,13 @@ public abstract class ElasticMigrationJobBase : JobBase
         // time-series) queue-based reindex path:
         await _configuration.ConfigureIndexesAsync(null, false);
 
-        await _migrationManager.Value.RunMigrationsAsync();
+        // Stops here if migrations failed or another process holds the migration lock:
+        var result = await _migrationManager.Value.RunMigrationsAsync();
+        if (result is MigrationResult.UnableToAcquireLock or MigrationResult.Cancelled)
+            return JobResult.CancelledWithMessage($"Migrations did not complete: {result}");
+
+        if (result is not MigrationResult.Success)
+            return JobResult.FailedWithMessage($"Migrations did not complete: {result}");
 
         // Reindexes every outdated IVersionedIndex directly (index.ReindexAsync()),
         // one index at a time internally, but all outdated indexes IN PARALLEL
