@@ -17,7 +17,8 @@ public interface IMigration
     /// are run and can be repeatedly run without causing issues. Version is not required on
     /// <see cref="MigrationType.Repeatable">Repeatable</see> migrations, if the <see cref="Version">Version</see> property
     /// is populated, it is treated as a revision for that specific migration and if it has a revision
-    /// that is higher than from when it was last run, then the migration will be run again.
+    /// that is higher than from when it was last run, then the migration will be run again. A
+    /// <see cref="MigrationType.Repeatable">Repeatable</see> migration that didn't complete is also run again.
     /// </summary>
     MigrationType MigrationType { get; }
 
