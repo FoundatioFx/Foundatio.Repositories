@@ -273,13 +273,20 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
 
             // NOTE: Calling UseScoring here to keep the query from being wrapped in a filter which happens ElasticQueryBuilderExtensions.BuildQuery
             if (!String.IsNullOrEmpty(filter))
+            {
+                AllowedFieldsVisitor.ExemptSystemExpression(ctx, QueryExpressionsExtensions.FilterKey);
                 ctx.Filter &= await _parser.BuildQueryAsync(filter, ctx.SetDefaultOperator(Operator.And).UseScoring()).AnyContext();
+            }
 
             if (!String.IsNullOrEmpty(search))
+            {
+                AllowedFieldsVisitor.ExemptSystemExpression(ctx, QueryExpressionsExtensions.SearchKey);
                 ctx.Query &= await _parser.BuildQueryAsync(search, ctx.UseSearchMode()).AnyContext();
+            }
 
             if (!String.IsNullOrEmpty(sort))
             {
+                AllowedFieldsVisitor.ExemptSystemExpression(ctx, QueryExpressionsExtensions.SortKey);
                 var sortFields = (await _parser.BuildSortAsync(sort, ctx).AnyContext()).ToList();
 
                 if (ctx.Data.TryGetValue(SortQueryBuilder.SortFieldsKey, out var existingSorts) && existingSorts is List<SortOptions> existing)

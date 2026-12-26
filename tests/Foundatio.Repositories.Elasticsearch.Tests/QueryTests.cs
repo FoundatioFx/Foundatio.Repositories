@@ -1874,6 +1874,119 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.Contains("Guid", ex.Message);
     }
 
+    [Fact]
+    public async Task FindAsync_WithAllowedFields_DoesNotRestrictTypedQueriesOrSystemFilters()
+    {
+        // Arrange
+        var deleted = EmployeeGenerator.Generate(age: 21, name: "Deleted", companyName: "Exceptionless");
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync([
+            EmployeeGenerator.Generate(age: 19, name: "Eric", companyName: "Exceptionless"),
+            EmployeeGenerator.Generate(age: 20, name: "Blake", companyName: "Other"),
+            deleted
+        ], o => o.ImmediateConsistency());
+        var index = _configuration.Employees;
+        index.EnforceAllowedFields = true;
+        index.AllowedQueryFields.Add("name");
+        index.AllowedSortFields.Add("age");
+        index.AllowedAggregationFields.Add("age");
+        var systemFilter = new RepositoryQuery<Employee>().FilterExpression("companyName:Exceptionless");
+        var systemExpressions = new RepositoryQuery<Employee>().SearchExpression("companyName:Exceptionless").SortExpression("companyName").AggregationsExpression("terms:companyName");
+
+        // Act
+        var typed = await _employeeRepository.FindAsync(q => q.FieldEquals(e => e.CompanyName, "Exceptionless").SortDescending(e => e.CompanyName));
+        var filtered = await _employeeRepository.FindAsync(q => q.SearchExpression("name:(eric blake deleted)").SystemFilter(systemFilter).SortExpression("-age"));
+        var aggregated = await _employeeRepository.FindAsync(q => q.FilterExpression("name:eric").SystemFilter(systemExpressions));
+
+        // Assert
+        Assert.Equal("Eric", Assert.Single(typed.Documents).Name);
+        Assert.Equal("Eric", Assert.Single(filtered.Documents).Name);
+        Assert.Equal("Eric", Assert.Single(aggregated.Documents).Name);
+        Assert.Single(aggregated.Aggregations);
+
+        // A system filter does not open up the other expressions of the same query.
+        await Assert.ThrowsAsync<FieldQueryValidationException>(() => _employeeRepository.FindAsync(q => q.SearchExpression("companyName:Exceptionless").SystemFilter(systemFilter)));
+        await Assert.ThrowsAsync<FieldQueryValidationException>(() => _employeeRepository.FindAsync(q => q.SortExpression("companyName").SystemFilter(systemFilter)));
+        await Assert.ThrowsAsync<FieldQueryValidationException>(() => _employeeRepository.CountAsync(q => q.AggregationsExpression("terms:companyName").SystemFilter(systemFilter)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindAsync_WithSystemFilterThatCreatesItsExpression_ChecksOnlyTheExpressionOfTheQuery(bool search)
+    {
+        // Arrange
+        await _employeeRepository.AddAsync([
+            EmployeeGenerator.Generate(age: 19, name: "Eric", companyName: "Exceptionless"),
+            EmployeeGenerator.Generate(age: 20, name: "Blake", companyName: "Exceptionless"),
+            EmployeeGenerator.Generate(age: 21, name: "Eric", companyName: "Exceptionless"),
+            EmployeeGenerator.Generate(age: 22, name: "Eric", companyName: "Other")
+        ], o => o.ImmediateConsistency());
+        _configuration.Employees.EnforceAllowedFields = true;
+        _configuration.Employees.AllowedQueryFields.Add("name");
+        var systemFilter = new ExpressionSystemFilter("companyName:Exceptionless");
+
+        // Act
+        var results = await FindAsync("name:eric");
+        var ages = results.Documents.Select(e => e.Age).ToList();
+        while (await results.NextPageAsync())
+            ages.AddRange(results.Documents.Select(e => e.Age));
+
+        // Assert
+        Assert.Equal([19, 21], ages);
+        var ex = await Assert.ThrowsAsync<FieldQueryValidationException>(() => FindAsync("yearsEmployed:>=0"));
+        Assert.Equal("yearsEmployed", ex.Field);
+
+        Task<FindResults<Employee>> FindAsync(string expression)
+        {
+            return _employeeRepository.FindAsync(q => (search ? q.SearchExpression(expression) : q.FilterExpression(expression))
+                .SortAscending(e => e.Age)
+                .SystemFilter(systemFilter), o => o.PageLimit(1));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindAsync_WithBeforeQueryHandlerThatAddsAnExpression_ChecksTheExpression(bool useSystemFilter)
+    {
+        // Arrange
+        _configuration.Employees.EnforceAllowedFields = true;
+        _configuration.Employees.AllowedQueryFields.Add("name");
+        var systemFilter = new RepositoryQuery<Employee>().FilterExpression("companyName:Exceptionless");
+        using var handler = _employeeRepository.BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.SearchExpression("age:19");
+            return Task.CompletedTask;
+        });
+
+        // Act
+        var ex = await Assert.ThrowsAsync<FieldQueryValidationException>(() => _employeeRepository.FindAsync(q => useSystemFilter ? q.SystemFilter(systemFilter) : q));
+
+        // Assert
+        Assert.Equal("age", ex.Field);
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithFieldMissingFromAllowedQueryFields_RemovesNothingOnlyIfEnforced()
+    {
+        // Arrange
+        var repository = new IdentityWithNoCachingRepository(_configuration);
+        await repository.AddAsync(IdentityGenerator.GenerateIdentities(3), o => o.ImmediateConsistency());
+        _configuration.Identities.AllowedQueryFields.Add("name");
+        _configuration.Identities.EnforceAllowedFields = true;
+
+        // Act
+        var ex = await Assert.ThrowsAsync<FieldQueryValidationException>(() => repository.RemoveAllAsync(q => q.FilterExpression("_exists_:id"), o => o.ImmediateConsistency()));
+
+        // Assert
+        Assert.Equal("id", ex.Field);
+        Assert.Equal(3, await repository.CountAsync());
+
+        _configuration.Identities.EnforceAllowedFields = false;
+        Assert.Equal(3, await repository.RemoveAllAsync(q => q.FilterExpression("_exists_:id"), o => o.ImmediateConsistency()));
+    }
+
     public static TheoryData<string> SystemFilterConditions => ["expression", "search", "field", "id", "excludedId", "date", "elastic"];
 
     [Theory]
@@ -2202,6 +2315,16 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         public IRepositoryQuery GetQuery()
         {
             return new RepositoryQuery<Employee>().FieldEquals(e => e.CompanyId, companyId);
+        }
+    }
+
+    private sealed class ExpressionSystemFilter(string expression) : ISystemFilter
+    {
+        private int _count;
+
+        public IRepositoryQuery GetQuery()
+        {
+            return new RepositoryQuery<Employee>().FilterExpression($"{expression} OR companyName:unused{_count++}");
         }
     }
 }

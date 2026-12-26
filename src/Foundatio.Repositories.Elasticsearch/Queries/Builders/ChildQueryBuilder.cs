@@ -64,7 +64,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             {
                 var childOptions = ctx.Options.Clone();
                 childOptions.DocumentType(childQuery.GetDocumentType());
-                var childContext = new QueryBuilderContext<object>(childQuery, childOptions);
+                var childContext = new QueryBuilderContext<object>(AllowedFieldsVisitor.MarkSystemQuery(ctx.Source, childQuery), childOptions);
 
                 await index.QueryBuilder.BuildAsync(childContext).AnyContext();
 

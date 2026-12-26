@@ -392,6 +392,35 @@ public sealed class CustomFieldTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithAllowedQueryFields_ChecksTheNameOfTheCustomField()
+    {
+        // Arrange
+        await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition
+        {
+            EntityType = nameof(EmployeeWithCustomFields),
+            TenantKey = "1",
+            Name = "MyField1",
+            IndexType = StringFieldType.IndexType
+        });
+        var employee = EmployeeWithCustomFieldsGenerator.Generate(age: 19);
+        employee.CompanyId = "1";
+        employee.Data["MyField1"] = "hey";
+        await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+        _configuration.EmployeeWithCustomFields.EnforceAllowedFields = true;
+        _configuration.EmployeeWithCustomFields.AllowedQueryFields.Add("MyField1");
+
+        // Act
+        var results = await _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("myfield1:hey"));
+        var slotException = await Assert.ThrowsAsync<QueryValidationException>(() => _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("idx.string-1:hey")));
+        var noFieldException = await Assert.ThrowsAsync<QueryValidationException>(() => _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("hey")));
+
+        // Assert: this index has no default fields, so a term without a field searches everything
+        Assert.Equal(1, results.Total);
+        Assert.Equal("idx.string-1", slotException.Field);
+        Assert.Equal("*", noFieldException.Field);
+    }
+
+    [Fact]
     public async Task FieldHasValue_WithCustomFieldName_ResolvesToIndexSlot()
     {
         // Arrange

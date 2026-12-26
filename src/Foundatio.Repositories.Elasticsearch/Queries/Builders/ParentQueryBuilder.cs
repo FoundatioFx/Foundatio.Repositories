@@ -93,7 +93,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                     parentOptions.DocumentType(parentQuery.GetDocumentType());
                     parentOptions.ParentDocumentType(null);
 
-                    var parentContext = new QueryBuilderContext<object>(parentQuery, parentOptions, null);
+                    var parentContext = new QueryBuilderContext<object>(AllowedFieldsVisitor.MarkSystemQuery(ctx.Source, parentQuery), parentOptions, null);
 
                     await index.QueryBuilder.BuildAsync(parentContext).AnyContext();
 

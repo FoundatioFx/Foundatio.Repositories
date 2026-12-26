@@ -104,6 +104,7 @@ public class Index : IIndex, IHaveLogger
             config.UseMappings(_mappingResolver.Value);
             Configuration.ConfigureGlobalQueryParsers(config);
             ConfigureQueryParser(config);
+            config.AddVisitorAfter<ValidationVisitor>(new AllowedFieldsVisitor(this));
         });
 
         return parser;
@@ -115,9 +116,43 @@ public class Index : IIndex, IHaveLogger
 
     public string Name { get; init; }
     public bool HasMultipleIndexes { get; init; } = false;
+
+    /// <summary>
+    /// The fields that <c>FilterExpression</c> and <c>SearchExpression</c> may use, also in child and parent queries.
+    /// An empty set, the default, allows every field. Fill it in the constructor of the index.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An expression that uses another field logs a warning, or fails if <see cref="EnforceAllowedFields"/> is set.
+    /// Expressions in your own code are checked too. Typed methods such as <c>FieldEquals</c>, <c>ElasticFilter</c>, soft
+    /// deletes and everything in a <c>SystemFilter</c> are not checked, and returned documents keep all their fields.
+    /// </para>
+    /// <para>
+    /// List names as expressions write them, ignoring case. Aliases, custom fields, nested fields and sub-fields need their
+    /// own entries, and wildcard patterns are not supported. A term without a field needs every default field of the query
+    /// parser, or <c>*</c> if there are none. <c>*:*</c> always needs <c>*</c>.
+    /// </para>
+    /// </remarks>
     public ISet<string> AllowedQueryFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The fields that <c>AggregationsExpression</c> may use. Works like <see cref="AllowedQueryFields"/>.
+    /// </summary>
+    /// <remarks><c>tophits</c> returns whole documents, so it needs <c>_</c> no matter which field it names.</remarks>
     public ISet<string> AllowedAggregationFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The fields that <c>SortExpression</c> may use. Works like <see cref="AllowedQueryFields"/>.
+    /// </summary>
     public ISet<string> AllowedSortFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether an expression with a field that is missing from a non-empty allow list fails with a
+    /// <see cref="QueryValidationException"/> before a request is sent. The default, <c>false</c>, only logs one warning per
+    /// list and field. The next major version changes the default to <c>true</c>.
+    /// </summary>
+    public bool EnforceAllowedFields { get; set; }
+
     public IElasticConfiguration Configuration { get; }
     public ILogger Logger => _logger;
 
