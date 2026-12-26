@@ -170,6 +170,8 @@ public class CleanupIndexesJob : IJob
 
 Both cleanup jobs stop when the host shuts down. The run ends as cancelled, no further deletes are sent, and `OnIndexDeleteFailure`, `OnSnapshotDeleteFailure` and `OnCompleted` aren't called for it. A delete that times out is still a failed delete, and the cleanup continues with the next one.
 
+`CleanupSnapshotJob` returns a failed result when a repository can't be listed or a snapshot can't be deleted. It tries the other repositories and snapshots first, and a snapshot that is already gone counts as deleted. A repository that isn't configured gives a cancelled result, as it does in `SnapshotJob`, unless something else failed. A run that finds nothing to delete succeeds.
+
 ### ElasticMigrationJob
 
 `ElasticMigrationJobBase` is an **abstract, opt-in** base class for a job that runs pending data migrations and then reindexes every outdated versioned index:
