@@ -39,12 +39,21 @@ public class Employee : IIdentity, IHaveDates, ISupportSoftDeletes
 ### 2. Create Index Configuration
 
 ```csharp
+using Elastic.Clients.Elasticsearch.IndexManagement;
+using Elastic.Clients.Elasticsearch.Mapping;
+using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Extensions;
 
 public sealed class EmployeeIndex : VersionedIndex<Employee>
 {
     public EmployeeIndex(IElasticConfiguration configuration)
         : base(configuration, "employees", version: 1) { }
+
+    public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
+    {
+        base.ConfigureIndex(idx.Settings(s => s.Analysis(a => a.AddSortNormalizer())));
+    }
 
     public override void ConfigureIndexMapping(TypeMappingDescriptor<Employee> map)
     {
@@ -60,7 +69,31 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
 }
 ```
 
-### 3. Create Repository
+### 3. Create Elasticsearch Configuration
+
+```csharp
+using Elastic.Transport;
+using Foundatio.Repositories.Elasticsearch.Configuration;
+using Microsoft.Extensions.Logging;
+
+public class MyElasticConfiguration : ElasticConfiguration
+{
+    public MyElasticConfiguration(ILoggerFactory loggerFactory)
+        : base(loggerFactory: loggerFactory)
+    {
+        AddIndex(Employees = new EmployeeIndex(this));
+    }
+
+    protected override NodePool CreateConnectionPool()
+    {
+        return new SingleNodePool(new Uri("http://localhost:9200"));
+    }
+
+    public EmployeeIndex Employees { get; }
+}
+```
+
+### 4. Create Repository
 
 ```csharp
 using Foundatio.Repositories;
@@ -75,7 +108,9 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>, IEmployeeRepo
 }
 ```
 
-### 4. Use the Repository
+### 5. Use the Repository
+
+Register `MyElasticConfiguration` and `IEmployeeRepository` as singletons, and call `ConfigureIndexesAsync` once at startup. See [Getting Started](https://repositories.foundatio.dev/guide/getting-started).
 
 ```csharp
 // Add
@@ -147,7 +182,7 @@ await repository.RemoveAsync(employee);
 - `DocumentsSaving` / `DocumentsSaved`
 - `DocumentsRemoving` / `DocumentsRemoved`
 - `DocumentsChanging` / `DocumentsChanged`
-- `BeforeQuery` - Query interception
+- `BeforeGet` / `BeforeQuery` / `AfterQuery` - Read interception
 - `BeforePublishEntityChanged` - Notification interception
 
 ### Additional Features
@@ -174,10 +209,13 @@ Visit the [full documentation](https://repositories.foundatio.dev) for detailed 
 - [Patch Operations](https://repositories.foundatio.dev/guide/patch-operations)
 - [Soft Deletes](https://repositories.foundatio.dev/guide/soft-deletes)
 - [Versioning](https://repositories.foundatio.dev/guide/versioning)
+- [Consistency](https://repositories.foundatio.dev/guide/consistency)
 - [Index Management](https://repositories.foundatio.dev/guide/index-management)
 - [Migrations](https://repositories.foundatio.dev/guide/migrations)
 - [Jobs](https://repositories.foundatio.dev/guide/jobs)
 - [Custom Fields](https://repositories.foundatio.dev/guide/custom-fields)
+- [Troubleshooting](https://repositories.foundatio.dev/guide/troubleshooting)
+- [Upgrading to Elastic.Clients.Elasticsearch](https://repositories.foundatio.dev/guide/upgrading-to-elastic-clients-elasticsearch)
 
 ## Sample Application
 
@@ -190,7 +228,7 @@ See the [sample Blazor application](samples/Foundatio.SampleApp) for a complete 
 
 ## Contributing
 
-We welcome contributions! Please see our [contributing guidelines](CONTRIBUTING.md) for details.
+We welcome contributions! Open an issue or a pull request on GitHub.
 
 ## License
 

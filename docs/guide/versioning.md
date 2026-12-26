@@ -176,7 +176,7 @@ public async Task<Employee> UpdateWithRetryAsync(string id, Action<Employee> upd
 When you don't need to compare against a version you read (for example a counter), let Elasticsearch apply the change to the latest document:
 
 ```csharp
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++;"));
 ```
 
 This is last-write-wins at the document level. Elasticsearch re-runs the script on the latest document on conflict (up to `Retry(n)` times). If the retries run out, `VersionConflictDocumentException` is thrown.

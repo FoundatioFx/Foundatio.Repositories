@@ -183,7 +183,6 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
             .Dynamic(DynamicMapping.False)
             .Properties(p => p
                 .SetupDefaults()
-                .Keyword(e => e.Id)
                 .Keyword(e => e.CompanyId)
                 .Text(e => e.Name)
             );
@@ -240,6 +239,8 @@ services.AddSingleton<ICustomFieldDefinitionRepository>(s =>
 
 ```csharp
 using Foundatio.Repositories.Elasticsearch;
+using Foundatio.Repositories.Options;
+using Foundatio.Repositories.Queries;
 
 public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
@@ -247,8 +248,20 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
     {
         AutoCreateCustomFields = true;
     }
+
+    // Tells the repository which tenant's custom fields a query uses
+    protected override string GetTenantKey(IRepositoryQuery query)
+    {
+        string companyId = InferField(e => e.CompanyId);
+        var condition = query.GetFieldConditions()
+            .FirstOrDefault(c => c.Operator is ComparisonOperator.Equals && Infer.Field(c.Field) == companyId);
+
+        return condition?.Value as string;
+    }
 }
 ```
+
+Override `GetTenantKey(IRepositoryQuery)` to query custom fields by name. It returns `null` by default, and then a name like `department` in a filter isn't resolved and matches nothing.
 
 When `AutoCreateCustomFields` is `true`, any key in `Data` that doesn't have a matching `CustomFieldDefinition` will automatically get one created as a `string` type.
 
@@ -367,43 +380,45 @@ Do **not** set values directly on `Idx`. The framework clears and repopulates `I
 
 ### Querying Custom Fields
 
-Custom fields support automatic field name resolution. Use logical field names in filter expressions — the framework translates them to the correct `idx.*` slot:
+Use the field names in filter expressions. The repository translates them to the correct `idx.*` slot:
 
 ```csharp
 var results = await _repository.FindAsync(q => q
+    .FieldEquals(e => e.CompanyId, "tenant-123")
     .FilterExpression("department:Engineering"));
 
 var results = await _repository.FindAsync(q => q
+    .FieldEquals(e => e.CompanyId, "tenant-123")
     .FilterExpression("level:5"));
 ```
 
-Field name resolution is case-insensitive and requires the query to include a tenant key so the correct field mapping can be loaded.
+Names are case-insensitive. The query must contain the tenant that [`GetTenantKey(IRepositoryQuery)`](#_5-configure-your-repository) looks for, because each tenant has its own fields.
+
+### Patches
+
+Only `AddAsync` and `SaveAsync` fill `Idx`. A patch that changes `Data` stores the new value, but queries keep finding the old one until the document is saved. `PatchAllAsync` with an `ActionPatch` or a `JsonPatch` clears `Idx`, even when it changes another property: custom field queries then miss the document until it is saved.
 
 ### Type Mismatches
 
-If a value in `Data` does not match the `IndexType` of its `CustomFieldDefinition`, the document will still be saved but Elasticsearch will silently reject the malformed index value. The field will appear to not exist when queried:
+If a value in `Data` does not match the `IndexType` of its `CustomFieldDefinition`, Elasticsearch rejects the whole document and the save throws a `DocumentException`:
 
 ```csharp
 // Definition expects an integer
 await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition
 {
     EntityType = nameof(Employee),
-    TenantKey = "acme",
+    TenantKey = "tenant-123",
     Name = "Level",
     IndexType = IntegerFieldType.IndexType
 });
 
-// But we store a string value
+// Throws, because the value isn't a number
 employee.Data["Level"] = "not-a-number";
-await _repository.AddAsync(employee, o => o.ImmediateConsistency());
-
-// This returns NO results — Elasticsearch ignored the malformed value
-var results = await _repository.FindAsync(q => q
-    .FilterExpression("_exists_:level"));
+await _repository.SaveAsync(employee);
 ```
 
 ::: warning
-The document is saved successfully and `Data["Level"]` will contain `"not-a-number"` when retrieved. However, the value is **not indexed** — it won't appear in search results, `_exists_` checks, or aggregations. Always validate values before saving to avoid silent data loss in the index.
+If you set `index.mapping.ignore_malformed` to `true` on the index, the save succeeds and `Data["Level"]` keeps the value, but it is **not indexed**. It won't appear in search results, `_exists_` checks, or aggregations. Validate values before saving in that case.
 :::
 
 ## Custom Field Types
@@ -577,7 +592,7 @@ var definition = await _customFieldDefinitionRepository.AddFieldAsync(
 **Slot assignment** is automatic. Slots start at 1 and increment per `(EntityType, TenantKey, IndexType)` scope. You cannot pre-assign a slot — `IndexSlot` must be 0 when calling `AddAsync`.
 
 **Duplicate handling:**
-- Adding a field with the **same name and same type** as an existing **active** definition silently returns the existing definition.
+- Adding a field with the **same name and same type** as an existing **active** definition adds nothing. You get your own object back with the existing `IndexSlot` and no `Id`. Use `GetFieldMappingAsync` to get the stored definition.
 - Adding a field with the **same name but different type** throws `DocumentValidationException`.
 - Adding a field with the **same name** as a **soft-deleted** definition creates a **new** definition with a **new slot**. The soft-deleted record's slot remains occupied until it is hard-deleted.
 
@@ -631,12 +646,9 @@ do
 {
     allFields.AddRange(tenantFields.Documents);
 } while (await tenantFields.NextPageAsync());
-
-// Hard-delete all definitions for a tenant (frees all slots)
-await _customFieldDefinitionRepository.RemoveAllAsync(q => q
-    .FieldEquals(d => d.EntityType, nameof(Employee))
-    .FieldEquals(d => d.TenantKey, "tenant-123"));
 ```
+
+To hard-delete all definitions for a tenant, see [Tenant Offboarding](#tenant-offboarding).
 
 ## Cleanup Patterns
 
@@ -651,8 +663,11 @@ When a tenant is removed, hard-delete all their custom field definitions to free
 ```csharp
 await _customFieldDefinitionRepository.RemoveAllAsync(q => q
     .FieldEquals(d => d.EntityType, nameof(Employee))
-    .FieldEquals(d => d.TenantKey, "tenant-123"));
+    .FieldEquals(d => d.TenantKey, "tenant-123"),
+    o => o.IncludeSoftDeletes());
 ```
+
+Without `IncludeSoftDeletes()`, soft-deleted definitions stay and keep their slots.
 
 ### Slot Reclamation
 
@@ -670,7 +685,7 @@ await _customFieldDefinitionRepository.RemoveAllAsync(q => q
 
 When your domain model controls which custom fields exist (e.g., tenant settings define available fields), you need to keep `CustomFieldDefinition` records in sync. A common pattern is subscribing to `DocumentsChanged` events and comparing the original vs. modified documents.
 
-Below is a **simplified** example. Real-world implementations will handle more edge cases depending on your domain model.
+Below is a **simplified** example. Real-world implementations will handle more edge cases depending on your domain model. The settings repository must set `OriginalsEnabled = true`. Without it, `Original` is `null` and removed fields aren't detected.
 
 ```csharp
 public class CustomFieldSyncService : IStartupAction
@@ -689,7 +704,13 @@ public class CustomFieldSyncService : IStartupAction
     public Task RunAsync(CancellationToken shutdownToken = default)
     {
         _settingsRepository.DocumentsChanged.AddHandler((_, args) =>
-            SynchronizeCustomFieldsAsync(args.Documents));
+        {
+            // The removed document still lists its fields. See Tenant Offboarding.
+            if (args.ChangeType is ChangeType.Removed)
+                return Task.CompletedTask;
+
+            return SynchronizeCustomFieldsAsync(args.Documents);
+        });
         return Task.CompletedTask;
     }
 
@@ -701,10 +722,10 @@ public class CustomFieldSyncService : IStartupAction
 
         foreach (var change in changes)
         {
-            string tenantKey = change.Value?.Id ?? change.Original.Id;
+            string tenantKey = change.Value.Id;
 
             var originalFieldNames = (change.Original?.FieldNames ?? []).ToHashSet();
-            var modifiedFieldNames = (change.Value?.FieldNames ?? []).ToHashSet();
+            var modifiedFieldNames = (change.Value.FieldNames ?? []).ToHashSet();
 
             // New fields: in modified but not in original
             foreach (string name in modifiedFieldNames.Except(originalFieldNames))
@@ -866,11 +887,13 @@ await _customFieldDefinitionRepository.AddAsync([
 Now when a document is saved with `Field1 = 1` and `Field2 = 2`, the `Calculated` field automatically computes to `3` and is indexed for querying:
 
 ```csharp
+employee.CompanyId = "1";
 employee.Data["Field1"] = 1;
 employee.Data["Field2"] = 2;
 await _repository.AddAsync(employee, o => o.ImmediateConsistency());
 
 var results = await _repository.FindAsync(q => q
+    .FieldEquals(e => e.CompanyId, "1")
     .FilterExpression("calculated:3"));
 ```
 
@@ -910,7 +933,7 @@ Cache invalidation happens automatically on add, save, and remove operations. Bu
 
 ### Consistency
 
-The `CustomFieldDefinitionRepository` defaults to `Consistency.Immediate` (all writes use `refresh=wait_for`), ensuring that newly created definitions are immediately visible for subsequent queries and slot allocation checks.
+The `CustomFieldDefinitionRepository` defaults to `Consistency.Immediate` (all writes use `refresh=true`), ensuring that newly created definitions are immediately visible for subsequent queries and slot allocation checks.
 
 ## Best Practices
 

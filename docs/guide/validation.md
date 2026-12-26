@@ -63,10 +63,12 @@ protected override async Task ValidateAndThrowAsync(Employee document)
         .FieldEquals(e => e.Email, document.Email)
         .ExcludedId(document.Id));
     
-    if (existing != null)
+    if (existing.Document is not null)
         throw new DuplicateDocumentException($"Email {document.Email} is already in use");
 }
 ```
+
+`FindOneAsync` never returns `null`, so check its `Document`. The check is a search, so two saves at the same moment can both pass it. Use the unique value as the document ID if you need a guarantee.
 
 ## Exception Hierarchy
 
@@ -80,6 +82,8 @@ classDiagram
     DocumentException <|-- DocumentNotFoundException
     DocumentException <|-- DuplicateDocumentException
     DocumentException <|-- VersionConflictDocumentException
+    RepositoryException <|-- AsyncQueryNotFoundException
+    RepositoryException <|-- QueryValidationException
     
     class DocumentNotFoundException {
         +string Id
@@ -123,8 +127,8 @@ public class DocumentNotFoundException : DocumentException
 
 **When thrown:**
 - `PatchAsync` when document doesn't exist
-- `SaveAsync` when updating a non-existent document (in some cases)
-- `RemoveAsync` when deleting a non-existent document
+
+`GetByIdAsync` returns `null` for a missing document, and `RemoveAsync(id)` does nothing.
 
 ### DuplicateDocumentException
 
@@ -158,6 +162,7 @@ public class VersionConflictDocumentException : DocumentException
 
 **When thrown:**
 - `SaveAsync` when the document version doesn't match (if `IVersioned`)
+- `PatchAsync` when the document keeps changing until the retries run out
 
 ## Skipping Validation
 
@@ -238,6 +243,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
     public EmployeeRepository(EmployeeIndex index) : base(index)
     {
+        OriginalsEnabled = true;  // Without this, modified.Original is always null
         DocumentsAdding.AddHandler(ValidateNewEmployee);
         DocumentsSaving.AddHandler(ValidateEmployeeUpdate);
     }
@@ -327,20 +333,10 @@ catch (DocumentValidationException ex)
     // Validation failed
     return BadRequest(new { error = "Validation failed", message = ex.Message });
 }
-catch (DocumentNotFoundException ex)
-{
-    // Document doesn't exist
-    return NotFound(new { error = "Not found", id = ex.Id });
-}
 catch (VersionConflictDocumentException ex)
 {
     // Concurrent modification
     return Conflict(new { error = "Version conflict", message = ex.Message });
-}
-catch (DuplicateDocumentException ex)
-{
-    // Duplicate document
-    return Conflict(new { error = "Duplicate", message = ex.Message });
 }
 catch (RepositoryException ex)
 {

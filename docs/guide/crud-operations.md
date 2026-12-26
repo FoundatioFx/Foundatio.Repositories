@@ -39,7 +39,7 @@ await repository.AddAsync(employees);
 ### Add with Options
 
 ```csharp
-// Immediate consistency - wait for index refresh
+// Immediate consistency - refresh the index so searches find the document right away
 var employee = await repository.AddAsync(entity, o => o.ImmediateConsistency());
 
 // Disable notifications
@@ -69,6 +69,8 @@ if (employee == null)
 
 ### Get Multiple by IDs
 
+Arrays and lists of strings convert to `Ids`. Both `Foundatio.Repositories` and `Elastic.Clients.Elasticsearch` have an `Id` and an `Ids` type. If a file imports both and uses one of these names, add an alias such as `using Ids = Foundatio.Repositories.Ids;`.
+
 ```csharp
 var ids = new[] { "emp-1", "emp-2", "emp-3" };
 var employees = await repository.GetByIdsAsync(ids);
@@ -77,14 +79,17 @@ Console.WriteLine($"Found {employees.Count} employees");
 
 ### Get All Documents
 
+`GetAllAsync` returns one page, 10 documents by default. Read the next pages with `NextPageAsync`:
+
 ```csharp
-var results = await repository.GetAllAsync();
+var results = await repository.GetAllAsync(o => o.SearchAfterPaging().PageLimit(500));
 Console.WriteLine($"Total: {results.Total}");
 
-foreach (var employee in results.Documents)
+do
 {
-    Console.WriteLine($"- {employee.Name}");
-}
+    foreach (var employee in results.Documents)
+        Console.WriteLine($"- {employee.Name}");
+} while (await results.NextPageAsync());
 ```
 
 ### Check Existence
@@ -158,7 +163,7 @@ await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 await repository.SaveAsync(employee, o => o.ImmediateConsistency());
 
 // Provide original for change detection
-await repository.SaveAsync(employee, o => o.AddOriginals(originalEmployee));
+await repository.SaveAsync(employee, o => o.Originals().AddOriginals(originalEmployee));
 ```
 
 ::: warning
@@ -190,11 +195,11 @@ await repository.RemoveAsync(employees);
 ### Remove All Documents
 
 ::: warning
-This permanently deletes ALL documents in the index.
+This permanently deletes ALL documents in the index, including soft-deleted ones. Leave out `IncludeSoftDeletes()` to keep those.
 :::
 
 ```csharp
-long deleted = await repository.RemoveAllAsync();
+long deleted = await repository.RemoveAllAsync(o => o.IncludeSoftDeletes());
 Console.WriteLine($"Deleted {deleted} documents");
 ```
 
@@ -231,7 +236,7 @@ See [Soft Deletes](/guide/soft-deletes) for more details.
 
 ## Patch Operations
 
-Patch operations allow partial updates without fetching the full document.
+Patch operations change part of a document. `PartialPatch` and `ScriptPatch` run in Elasticsearch. `JsonPatch` and `ActionPatch` read the document, change it and write it back.
 
 ### Partial Patch
 
@@ -246,7 +251,7 @@ await repository.PatchAsync(id, new PartialPatch(new { Age = 32 }));
 Use Elasticsearch Painless scripts:
 
 ```csharp
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter += params.increment")
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter += params.increment;")
 {
     Params = new Dictionary<string, object> { ["increment"] = 1 }
 });
@@ -284,7 +289,7 @@ Patch multiple documents by query:
 // Increment counter for all employees in department
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Department, "Engineering"),
-    new ScriptPatch("ctx._source.reviewCount++"));
+    new ScriptPatch("ctx._source.reviewCount++;"));
 ```
 
 See [Patch Operations](/guide/patch-operations) for more details.
@@ -375,7 +380,7 @@ do
 
 | Option | Description |
 |--------|-------------|
-| `.ImmediateConsistency()` | Wait for index refresh |
+| `.ImmediateConsistency()` | Refresh the index so searches find the change right away |
 | `.Consistency(mode)` | Set consistency mode |
 | `.Cache()` | Enable caching |
 | `.CacheKey(key)` | Set cache key |
@@ -399,11 +404,6 @@ try
 {
     await repository.SaveAsync(employee);
 }
-catch (DocumentNotFoundException ex)
-{
-    // Document doesn't exist
-    Console.WriteLine($"Document {ex.Id} not found");
-}
 catch (VersionConflictDocumentException ex)
 {
     // Optimistic concurrency conflict
@@ -414,12 +414,9 @@ catch (DocumentValidationException ex)
     // Validation failed
     Console.WriteLine($"Validation error: {ex.Message}");
 }
-catch (DuplicateDocumentException ex)
-{
-    // Duplicate document
-    Console.WriteLine($"Duplicate document: {ex.Message}");
-}
 ```
+
+`AddAsync` throws `DuplicateDocumentException` when the ID already exists, and `PatchAsync` throws `DocumentNotFoundException` when the document doesn't exist. See [Validation](/guide/validation#exception-hierarchy) for all exceptions.
 
 ### Retry Pattern
 

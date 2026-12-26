@@ -65,6 +65,7 @@ export default withMermaid(
             { text: 'Patch Operations', link: '/guide/patch-operations' },
             { text: 'Soft Deletes', link: '/guide/soft-deletes' },
             { text: 'Versioning', link: '/guide/versioning' },
+            { text: 'Consistency', link: '/guide/consistency' },
           ],
         },
         {

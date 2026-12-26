@@ -124,6 +124,8 @@ When you need to look up documents by a non-ID field (e.g., email, company, slug
 ```csharp
 public class UserRepository : ElasticRepositoryBase<User>
 {
+    public UserRepository(UserIndex index) : base(index) { }
+
     public async Task<User?> GetByEmailAddressAsync(string emailAddress)
     {
         if (String.IsNullOrWhiteSpace(emailAddress))
@@ -135,12 +137,12 @@ public class UserRepository : ElasticRepositoryBase<User>
             q => q.FieldEquals(u => u.EmailAddress, emailAddress),
             o => o.Cache($"email:{emailAddress}"));
 
-        return hit?.Document;
+        return hit.Document;
     }
 }
 ```
 
-The first call searches Elasticsearch (may be a dirty read), but caches the result by the email key. Subsequent calls return the cached result. When the document is saved, the repository's cache invalidation clears the key, and the next lookup fetches fresh data. See [Caching - Custom Cache Keys for Eventual Consistency](caching.md#custom-cache-keys-for-eventual-consistency) for the full pattern with `InvalidateCacheAsync`.
+The first call searches Elasticsearch (may be a dirty read), but caches the result by the email key. Subsequent calls return the cached result. The repository only clears the keys of IDs when the document is saved, so override `InvalidateCacheAsync` to clear this one too. See [Caching - Custom Cache Keys for Eventual Consistency](caching.md#custom-cache-keys-for-eventual-consistency) for the full pattern.
 
 ### ImmediateConsistency (Tests Only)
 
@@ -202,7 +204,7 @@ Search-based operations (`FindAsync`, `CountAsync`, `ExistsAsync(query)`, `FindO
 
 ### Batch Processing and Consistency
 
-`BatchProcessAsAsync` (used by `RemoveAllAsync` and `PatchAllAsync` when listeners/cache are active) uses this pattern:
+`PatchAllAsync` works page by page, except for a `ScriptPatch` without caching. `RemoveAllAsync` does so when caching or a document event handler is active. Both use this pattern:
 
 1. Refresh (via `FindAsAsync`) → search for page 1
 2. Process batch (inner writes use Eventual for performance)

@@ -111,7 +111,8 @@ The repository provides a comprehensive event system that allows you to hook int
 | `DocumentsChanging` | Before any change | Universal change tracking |
 | `DocumentsChanged` | After any change | Universal change tracking |
 | `BeforeQuery` | Before query execution | Add filters, track metrics |
-| `AfterQuery` | After query execution | Transform aggregations, modify results |
+| `AfterQuery` | After `FindAsync` and `CountAsync` read from Elasticsearch, but not for `FindOneAsync`, `ExistsAsync` or cache hits | Transform aggregations, modify results |
+| `BeforeGet` | Before `GetByIdAsync` and `GetByIdsAsync` | Adjust options, track metrics |
 | `BeforePublishEntityChanged` | Before notification publish | Modify or cancel notifications |
 
 ### Event Argument Types
@@ -144,7 +145,7 @@ public class ModifiedDocumentsEventArgs<T> : EventArgs
 public class ModifiedDocument<T>
 {
     public T Value { get; set; }      // Current/modified document
-    public T Original { get; }        // Original document before changes
+    public T? Original { get; }       // Original document, null unless OriginalsEnabled is true
 }
 ```
 
@@ -224,6 +225,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
     public EmployeeRepository(EmployeeIndex index) : base(index)
     {
+        OriginalsEnabled = true;  // Without this, modified.Original is always null
         DocumentsAdding.AddHandler(OnDocumentsAdding);
         DocumentsSaving.AddHandler(OnDocumentsSaving);
         BeforeQuery.AddHandler(OnBeforeQuery);
@@ -249,11 +251,11 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
             var current = modified.Value;
             
             // Detect salary changes
-            if (original?.Salary != current.Salary)
+            if (original is not null && original.Salary != current.Salary)
             {
                 _logger.LogInformation(
                     "Salary changed for {Id}: {Old} -> {New}",
-                    current.Id, original?.Salary, current.Salary);
+                    current.Id, original.Salary, current.Salary);
             }
         }
         return Task.CompletedTask;
@@ -261,8 +263,8 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 
     private Task OnBeforeQuery(object sender, BeforeQueryEventArgs<Employee> args)
     {
-        // Add tenant filter to all queries using typed expression
-        args.Query.FieldEquals(e => e.TenantId, _currentTenantId);
+        // Add tenant filter to all queries
+        args.Query.FieldEquals(InferField(e => e.TenantId), _currentTenantId);
         return Task.CompletedTask;
     }
 
@@ -455,11 +457,11 @@ DocumentsRemoving.AddHandler(async (sender, args) =>
 ```csharp
 BeforeQuery.AddHandler((sender, args) =>
 {
-    // Always filter by tenant using typed expression
-    args.Query.FieldEquals(e => e.TenantId, _tenantId);
+    // Always filter by tenant
+    args.Query.FieldEquals(InferField(e => e.TenantId), _tenantId);
     
     // Exclude archived by default
-    args.Query.FieldEquals(e => e.IsArchived, false);
+    args.Query.FieldEquals(InferField(e => e.IsArchived), false);
     
     return Task.CompletedTask;
 });

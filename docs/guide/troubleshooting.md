@@ -41,6 +41,7 @@ telnet localhost 9200
 ```csharp
 protected override void ConfigureSettings(ElasticsearchClientSettings settings)
 {
+    base.ConfigureSettings(settings);
     settings.DisableDirectStreaming();
     settings.PrettyJson();
 }
@@ -57,6 +58,8 @@ protected override void ConfigureSettings(ElasticsearchClientSettings settings)
 ```csharp
 protected override void ConfigureSettings(ElasticsearchClientSettings settings)
 {
+    base.ConfigureSettings(settings);
+
     // Basic authentication
     settings.Authentication(new BasicAuthentication("username", "password"));
 
@@ -146,7 +149,7 @@ var results = await repository.FindAsync(query, o => o.IncludeSoftDeletes());
 2. **Use immediate consistency:**
 
 ```csharp
-// Wait for index refresh
+// Refresh the index so searches find the document right away
 await repository.AddAsync(entity, o => o.ImmediateConsistency());
 var results = await repository.FindAsync(query);
 ```
@@ -176,28 +179,13 @@ var results = await repository.FindAsync(query, o => o.QueryLogLevel(LogLevel.De
 
 **Solutions:**
 
-1. **Escape special characters:**
-
-```csharp
-// Escape: + - = && || > < ! ( ) { } [ ] ^ " ~ * ? : \ /
-var escaped = Regex.Escape(userInput);
-```
-
-2. **Use strongly-typed queries:**
-
-```csharp
-// Instead of filter expression
-var results = await repository.FindAsync(q => q
-    .FieldEquals(e => e.Status, "active")
-    .FieldCondition(e => e.Name, ComparisonOperator.Contains, "John"));
-```
-
-For numeric comparisons, use `FilterExpression` with Lucene syntax:
+Use strongly-typed queries instead of putting user input into a filter expression. They don't need escaping:
 
 ```csharp
 var results = await repository.FindAsync(q => q
-    .FieldEquals(e => e.Status, "active")
-    .FilterExpression("age:[25 TO *]"));
+    .FieldEquals(e => e.Status, userInput)
+    .FieldContains(e => e.Name, "John")
+    .FieldGreaterThanOrEqual(e => e.Age, 25));
 ```
 
 ## Cache Issues
@@ -226,7 +214,7 @@ var results = await repository.FindAsync(query, o => o.Cache(false));
 3. **Check cache invalidation gaps:**
 
 ```csharp
-// PatchAllAsync doesn't invalidate custom keys
+// ScriptPatch and PartialPatch don't invalidate custom keys
 await repository.PatchAllAsync(query, patch);
 await repository.InvalidateCacheAsync("affected-key");
 ```
@@ -286,7 +274,7 @@ Don't use `VersionCheck(false)` for this; it's inverted today ([#344](https://gi
 
 ```csharp
 // Applied to the latest document on the node; conflicts are retried there
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++;"));
 ```
 
 4. **Make sure `Version` came from a read.** A `Version` you set yourself, one read from `_source` (raw queries, `top_hits` aggregations), or one captured before a reindex can be stale. See [Versioning](/guide/versioning#where-the-version-comes-from-on-reads).
@@ -305,8 +293,8 @@ await repository.PatchAsync(id, new ScriptPatch("ctx._source.counter++"));
 
 ```csharp
 // Ensure fields are properly mapped
-.Keyword(f => f.Name(e => e.Status))  // For filtering
-.Text(f => f.Name(e => e.Name).AddKeywordAndSortFields())  // For search + sort
+.Keyword(e => e.Status)  // For filtering
+.Text(e => e.Name, t => t.AddKeywordAndSortFields())  // For search + sort
 ```
 
 2. **Limit result size:**
@@ -416,12 +404,11 @@ public MyElasticConfiguration(IMessageBus messageBus, ...)
 2. **Check notifications are enabled:**
 
 ```csharp
-// Repository level
+// In the repository constructor
 NotificationsEnabled = true;
-
-// Operation level
-await repository.SaveAsync(entity, o => o.Notifications(true));
 ```
+
+`o => o.Notifications(true)` can't turn them on for one operation if this is `false`.
 
 3. **Verify subscription:**
 
@@ -458,6 +445,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 // In configuration
 protected override void ConfigureSettings(ElasticsearchClientSettings settings)
 {
+    base.ConfigureSettings(settings);
     settings.DisableDirectStreaming();
     settings.PrettyJson();
 }

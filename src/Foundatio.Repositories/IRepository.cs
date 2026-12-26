@@ -14,7 +14,8 @@ namespace Foundatio.Repositories;
 /// <see cref="RemoveAsync(Id, ICommandOptions)"/> performs a hard delete, permanently removing the document.
 /// To soft delete a document, set <see cref="ISupportSoftDeletes.IsDeleted"/> to <c>true</c> and call
 /// <see cref="SaveAsync(T, ICommandOptions)"/>. When a document's <c>IsDeleted</c> changes from <c>false</c>
-/// to <c>true</c>, the repository publishes a <see cref="ChangeType.Removed"/> change notification.
+/// to <c>true</c>, the repository publishes a <see cref="ChangeType.Removed"/> change notification, but only
+/// if it tracks originals (<c>OriginalsEnabled = true</c> or <c>o => o.Originals()</c>).
 /// </para>
 /// </remarks>
 public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdentity, new()

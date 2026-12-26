@@ -8,162 +8,84 @@ Jobs are background tasks that perform maintenance operations on your Elasticsea
 
 ## Available Jobs
 
-### MaintainIndexesJob
+| Job | What it does | Constructor |
+|-----|--------------|-------------|
+| `MaintainIndexesJob` | Updates the aliases of every configured index and deletes expired indexes if `DiscardExpiredIndexes` is true | `(configuration, lockProvider, loggerFactory)` |
+| `SnapshotJob` | Creates a snapshot in the snapshot repository `data` and waits up to one hour for it to finish | `(client, lockProvider, timeProvider, loggerFactory)` |
+| `CleanupSnapshotJob` | Deletes snapshots older than 3 days from the snapshot repository `data` | `(client, loggerFactory)` |
+| `CleanupIndexesJob` | Deletes indexes named `{prefix}-yyyy.MM.dd` by age, by default `logstash` and `.marvel` indexes older than 7 days | `(client, lockProvider, timeProvider, loggerFactory)` |
 
-Runs maintenance tasks on all configured indexes:
+Run them on a schedule with `AddCronJob` from the `Foundatio.Extensions.Hosting` package:
 
 ```csharp
-public class MaintainIndexesJob : IJob
-{
-    private readonly IElasticConfiguration _configuration;
+// The jobs get these from dependency injection
+services.AddSingleton<IElasticConfiguration>(sp => sp.GetRequiredService<MyElasticConfiguration>());
+services.AddSingleton<ElasticsearchClient>(sp => sp.GetRequiredService<IElasticConfiguration>().Client);
+services.AddSingleton<ILockProvider>(sp => sp.GetRequiredService<IElasticConfiguration>().LockProvider);
+services.AddSingleton(TimeProvider.System);
 
-    public MaintainIndexesJob(IElasticConfiguration configuration)
+services.AddCronJob<MaintainIndexesJob>("0 * * * *");  // Every hour
+```
+
+::: warning Don't use `AddJob` without an interval
+`services.AddJob<MaintainIndexesJob>()` starts the job again as soon as it finishes, so it calls Elasticsearch in an endless loop. The same is true for the other jobs in the table.
+:::
+
+### Snapshots
+
+Register the snapshot repository in Elasticsearch first. The location must be listed in `path.repo` in `elasticsearch.yml`:
+
+```json
+PUT _snapshot/backups
+{
+  "type": "fs",
+  "settings": { "location": "/mnt/backups" }
+}
+```
+
+Derive from `SnapshotJob` to use another repository name or to include only some indexes:
+
+```csharp
+using Elastic.Clients.Elasticsearch.Snapshot;
+
+public class BackupJob : SnapshotJob
+{
+    public BackupJob(ElasticsearchClient client, ILockProvider lockProvider, TimeProvider timeProvider, ILoggerFactory loggerFactory)
+        : base(client, lockProvider, timeProvider, loggerFactory)
     {
-        _configuration = configuration;
+        Repository = "backups";
+        IncludedIndexes.Add("employees*");
     }
 
-    public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
+    public override async Task OnFailure(string snapshotName, CreateSnapshotResponse response, TimeSpan duration)
     {
-        await _configuration.MaintainIndexesAsync();
-        return JobResult.Success;
+        await base.OnFailure(snapshotName, response, duration);
+        // Alert someone
     }
 }
 ```
 
-**Tasks performed:**
-- Update aliases for time-series indexes
-- Delete expired indexes (if `DiscardExpiredIndexes` is true)
-- Ensure index consistency
+Override `OnFailure` to be told when a snapshot failed or didn't finish in time. If the snapshot repository doesn't exist, the job returns a cancelled result.
 
-**Usage:**
+`CleanupSnapshotJob` needs the same repository name and the age you want to keep:
 
 ```csharp
-// Register the job
-services.AddJob<MaintainIndexesJob>();
-
-// Run manually
-var job = new MaintainIndexesJob(configuration);
+var job = new CleanupSnapshotJob(client, loggerFactory);
+job.AddRepository("backups", TimeSpan.FromDays(30));
 await job.RunAsync();
 ```
 
-### SnapshotJob
+### Deleting Old Indexes
 
-Creates Elasticsearch snapshots for backup:
+Use `CleanupIndexesJob` for dated indexes that no index class manages. For a `DailyIndex` or `MonthlyIndex`, set [`MaxIndexAge` and `DiscardExpiredIndexes`](/guide/index-management#configuring-retention) instead.
 
 ```csharp
-public class SnapshotJob : IJob
+public class CleanupLogsJob : CleanupIndexesJob
 {
-    private readonly ElasticsearchClient _client;
-    private readonly string _repositoryName;
-
-    public SnapshotJob(ElasticsearchClient client, string repositoryName = "backups")
+    public CleanupLogsJob(ElasticsearchClient client, ILockProvider lockProvider, TimeProvider timeProvider, ILoggerFactory loggerFactory)
+        : base(client, lockProvider, timeProvider, loggerFactory)
     {
-        _client = client;
-        _repositoryName = repositoryName;
-    }
-
-    public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
-    {
-        var snapshotName = $"snapshot-{DateTime.UtcNow:yyyy-MM-dd-HH-mm-ss}";
-
-        var response = await _client.Snapshot.CreateAsync(
-            _repositoryName,
-            snapshotName,
-            s => s.WaitForCompletion(false));
-
-        if (!response.IsValidResponse)
-            return JobResult.FromException(response.OriginalException(), response.GetErrorMessage());
-
-        return JobResult.Success;
-    }
-}
-```
-
-**Configuration:**
-
-```csharp
-// Register snapshot repository in Elasticsearch first
-await client.Snapshot.CreateRepositoryAsync("backups", r => r
-    .FileSystem(fs => fs
-        .Location("/mnt/backups")
-        .Compress(true)));
-
-// Then use the job
-var job = new SnapshotJob(client, "backups");
-await job.RunAsync();
-```
-
-### CleanupSnapshotJob
-
-Cleans up old snapshots:
-
-```csharp
-public class CleanupSnapshotJob : IJob
-{
-    private readonly ElasticsearchClient _client;
-    private readonly string _repositoryName;
-    private readonly TimeSpan _maxAge;
-
-    public CleanupSnapshotJob(ElasticsearchClient client, string repositoryName, TimeSpan maxAge)
-    {
-        _client = client;
-        _repositoryName = repositoryName;
-        _maxAge = maxAge;
-    }
-
-    public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
-    {
-        var cutoffDate = DateTime.UtcNow - _maxAge;
-
-        var snapshots = await _client.Snapshot.GetAsync(_repositoryName, "_all");
-
-        foreach (var snapshot in snapshots.Snapshots)
-        {
-            if (snapshot.StartTime < cutoffDate)
-            {
-                await _client.Snapshot.DeleteAsync(_repositoryName, snapshot.Name);
-            }
-        }
-
-        return JobResult.Success;
-    }
-}
-```
-
-### CleanupIndexesJob
-
-Deletes old indexes based on patterns and age:
-
-```csharp
-public class CleanupIndexesJob : IJob
-{
-    private readonly ElasticsearchClient _client;
-    private readonly string _indexPattern;
-    private readonly TimeSpan _maxAge;
-
-    public CleanupIndexesJob(ElasticsearchClient client, string indexPattern, TimeSpan maxAge)
-    {
-        _client = client;
-        _indexPattern = indexPattern;
-        _maxAge = maxAge;
-    }
-
-    public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
-    {
-        var cutoffDate = DateTime.UtcNow - _maxAge;
-
-        var indices = await _client.Cat.IndicesAsync(i => i.Index(_indexPattern));
-
-        foreach (var index in indices.Records)
-        {
-            // Parse date from index name (e.g., logs-2024.01.15)
-            if (TryParseIndexDate(index.Index, out var indexDate) && indexDate < cutoffDate)
-            {
-                await _client.Indices.DeleteAsync(index.Index);
-            }
-        }
-
-        return JobResult.Success;
+        AddIndex("app-logs", TimeSpan.FromDays(30));  // Deletes app-logs-2024.01.15 after 30 days
     }
 }
 ```
@@ -274,9 +196,9 @@ The `ElasticReindexer` provides detailed progress reporting during reindex opera
 ### Progress Callback
 
 ```csharp
-await configuration.ReindexAsync(async (progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
 {
-    // progress: 0-100 percentage
+    // progress: 0-100 with one outdated index, 0-50 for each of two, and so on
     // message: Status description
 
     _logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
@@ -330,14 +252,14 @@ public class ReindexMigration : MigrationBase
     public ReindexMigration(IElasticConfiguration configuration)
     {
         _configuration = configuration;
+        MigrationType = MigrationType.VersionedAndResumable;
     }
 
-    public override MigrationType MigrationType => MigrationType.VersionedAndResumable;
     public override int? Version => 15;
 
     public override async Task RunAsync(MigrationContext context)
     {
-        await _configuration.ReindexAsync(async (progress, message) =>
+        await _configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
         {
             context.Logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
 
@@ -349,6 +271,18 @@ public class ReindexMigration : MigrationBase
 ```
 
 ### Handling Reindex Failures
+
+`configuration.ReindexAsync()` doesn't throw when an index can't be upgraded. After its retries it logs the error and goes on with the next index. Check the result, especially in a migration, which is recorded as completed otherwise:
+
+```csharp
+await configuration.ReindexAsync();
+
+foreach (var index in configuration.Indexes.OfType<IVersionedIndex>())
+{
+    if (await index.GetCurrentVersionAsync() < index.Version)
+        throw new InvalidOperationException($"Reindex of {index.Name} did not finish.");
+}
+```
 
 Failed documents are stored in an error index for investigation:
 
@@ -376,7 +310,7 @@ if (existsResponse.Exists)
 ### Manual Execution
 
 ```csharp
-var job = new MaintainIndexesJob(configuration);
+var job = new MaintainIndexesJob(configuration, lockProvider, loggerFactory);
 var result = await job.RunAsync();
 
 if (result.IsSuccess)
@@ -391,80 +325,12 @@ else
 
 ### Scheduled Execution
 
-Using Foundatio's job runner:
+Use `AddCronJob` from the `Foundatio.Extensions.Hosting` package:
 
 ```csharp
-// Run job on a schedule
-var runner = new JobRunner(
-    new MaintainIndexesJob(configuration),
-    loggerFactory,
-    runContinuous: true,
-    interval: TimeSpan.FromHours(1));
-
-await runner.RunAsync();
-```
-
-### Hosted Service
-
-```csharp
-public class MaintenanceHostedService : BackgroundService
-{
-    private readonly IElasticConfiguration _configuration;
-    private readonly ILogger _logger;
-
-    public MaintenanceHostedService(
-        IElasticConfiguration configuration,
-        ILogger<MaintenanceHostedService> logger)
-    {
-        _configuration = configuration;
-        _logger = logger;
-    }
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                _logger.LogInformation("Running index maintenance...");
-                await _configuration.MaintainIndexesAsync();
-                _logger.LogInformation("Index maintenance completed");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Index maintenance failed");
-            }
-
-            await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
-        }
-    }
-}
-
-// Register
-services.AddHostedService<MaintenanceHostedService>();
-```
-
-### Cron-Based Scheduling
-
-```csharp
-public class ScheduledMaintenanceJob : IJob
-{
-    private readonly IElasticConfiguration _configuration;
-
-    public ScheduledMaintenanceJob(IElasticConfiguration configuration)
-    {
-        _configuration = configuration;
-    }
-
-    public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
-    {
-        await _configuration.MaintainIndexesAsync();
-        return JobResult.Success;
-    }
-}
-
-// Register with cron schedule (using Foundatio.Jobs.Hosting)
-services.AddCronJob<ScheduledMaintenanceJob>("0 0 * * *");  // Daily at midnight
+services.AddCronJob<MaintainIndexesJob>("0 * * * *");   // Every hour
+services.AddCronJob<BackupJob>("0 2 * * *");            // Daily at 02:00
+services.AddCronJob<CleanupLogsJob>("0 3 * * *");       // Daily at 03:00
 ```
 
 ## Custom Jobs
@@ -485,15 +351,15 @@ public class IndexStatisticsJob : IJob
 
     public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
     {
-        var stats = await _client.Indices.StatsAsync("_all");
+        var stats = await _client.Indices.StatsAsync(Indices.All, cancellationToken);
 
         foreach (var index in stats.Indices)
         {
             _logger.LogInformation(
-                "Index {Name}: {Docs} docs, {Size}",
+                "Index {Name}: {Docs} docs, {Size} bytes",
                 index.Key,
-                index.Value.Primaries.Documents.Count,
-                index.Value.Primaries.Store.Size);
+                index.Value.Primaries.Docs.Count,
+                index.Value.Primaries.Store.SizeInBytes);
         }
 
         return JobResult.Success;
@@ -618,15 +484,14 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 ```csharp
 public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
 {
-    await using var lockHandle = await _lockProvider.AcquireAsync(
+    await using var lockHandle = await _lockProvider.TryAcquireAsync(
         "maintenance-job",
         TimeSpan.FromMinutes(30),
-        cancellationToken);
+        acquireTimeout: TimeSpan.Zero);
 
-    if (lockHandle == null)
+    if (lockHandle is null)
     {
-        _logger.LogInformation("Could not acquire lock, another instance is running");
-        return JobResult.Success;
+        return JobResult.CancelledWithMessage("Could not acquire lock, another instance is running");
     }
 
     await DoMaintenanceAsync(cancellationToken);
@@ -643,7 +508,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
     long processed = 0;
 
     await _repository.BatchProcessAsync(
-        q => q.All(),
+        q => q,
         async batch =>
         {
             await ProcessBatchAsync(batch);
@@ -663,10 +528,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 
 ### 1. Use Distributed Locks
 
-```csharp
-await using var lockHandle = await _lockProvider.AcquireAsync("job-name");
-if (lockHandle == null) return JobResult.Success;
-```
+Use `TryAcquireAsync` and check for `null`, as in [Distributed Locking](#distributed-locking). `AcquireAsync` never returns `null`: it waits, and throws `LockAcquisitionTimeoutException` when the timeout ends.
 
 ### 2. Handle Cancellation
 
@@ -704,4 +566,4 @@ if (!result.IsSuccess)
 
 - [Index Management](/guide/index-management) - Index configuration
 - [Migrations](/guide/migrations) - Data migrations
-- [Configuration](/guide/configuration) - Job configuration
+- [Configuration](/guide/configuration) - Repository options

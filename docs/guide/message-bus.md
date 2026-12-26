@@ -18,10 +18,10 @@ using Foundatio.Messaging;
 public class MyElasticConfiguration : ElasticConfiguration
 {
     public MyElasticConfiguration(
-        ICacheClient cache,
+        ICacheClient cacheClient,
         IMessageBus messageBus,
         ILoggerFactory loggerFactory)
-        : base(cache: cache, messageBus: messageBus, loggerFactory: loggerFactory)
+        : base(cacheClient: cacheClient, messageBus: messageBus, loggerFactory: loggerFactory)
     {
         AddIndex(Employees = new EmployeeIndex(this));
     }
@@ -38,11 +38,11 @@ services.AddSingleton<IMessageBus>(new InMemoryMessageBus());
 
 // Redis
 services.AddSingleton<IMessageBus>(sp =>
-    new RedisMessageBus(new RedisConnection("localhost:6379")));
+    new RedisMessageBus(o => o.Subscriber(sp.GetRequiredService<ConnectionMultiplexer>().GetSubscriber())));
 
 // RabbitMQ
 services.AddSingleton<IMessageBus>(sp =>
-    new RabbitMQMessageBus(new RabbitMQOptions { ConnectionString = "amqp://localhost" }));
+    new RabbitMQMessageBus(o => o.ConnectionString("amqp://localhost:5672")));
 ```
 
 ## EntityChanged Message
@@ -76,6 +76,7 @@ public enum ChangeType : byte
 | `Saved` | `PatchAsync(Ids)` - Documents patched (one message per modified ID) |
 | `Saved` | `PatchAllAsync` - Documents patched (per ID or type-level) |
 | `Removed` | `RemoveAsync` - Document deleted |
+| `Removed` | `RemoveAllAsync` - Documents deleted (per ID, or type-level when it uses delete-by-query) |
 | `Removed` | Soft delete transition (`IsDeleted: false → true`) via `SaveAsync` |
 
 ### Patch Notification Behavior
@@ -235,17 +236,7 @@ Only set a delay if your message bus implementation supports delayed delivery. M
 
 ### BatchNotifications
 
-Batch multiple notifications together:
-
-```csharp
-public class EmployeeRepository : ElasticRepositoryBase<Employee>
-{
-    public EmployeeRepository(EmployeeIndex index) : base(index)
-    {
-        BatchNotifications = true;
-    }
-}
-```
+Leave this off. It doesn't batch anything yet, see [Configuration](/guide/configuration#batchnotifications).
 
 ### Per-Operation Control
 
@@ -337,7 +328,7 @@ Synchronous events fired within the same process:
 ```csharp
 repository.DocumentsChanged.AddHandler(async (sender, args) =>
 {
-    // Runs in the same process, same transaction context
+    // Runs in the same process, after the write
     foreach (var doc in args.Documents)
     {
         await UpdateRelatedDataAsync(doc.Value);
@@ -377,7 +368,7 @@ await messageBus.SubscribeAsync<EntityChanged>(async (msg, ct) =>
 | Timing | Synchronous | Asynchronous |
 | Reliability | Guaranteed | Depends on bus |
 | Use Case | Local side effects | Cross-service |
-| Access to Document | Full document for `SaveAsync` and single-doc `PatchAsync(id, ActionPatch)` only; empty list for all other patch paths | ID only (or `null` for type-level) |
+| Access to Document | Full document for adds, saves, removes and `PatchAsync(id, ActionPatch)`; empty list for all other patches | ID only (or `null` for type-level) |
 
 ## Distributed Cache Invalidation
 
@@ -399,7 +390,7 @@ public class CacheInvalidationService : IHostedService
     {
         await _messageBus.SubscribeAsync<EntityChanged>(async (msg, ct) =>
         {
-            if (msg.Type == nameof(Employee))
+            if (msg.Type == nameof(Employee) && msg.Id is not null)
             {
                 // Invalidate local cache when other instances make changes
                 await _repository.InvalidateCacheAsync(msg.Id);

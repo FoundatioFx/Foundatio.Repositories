@@ -2106,8 +2106,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     protected bool OriginalsEnabled { get; set; }
 
     /// <summary>
-    /// Gets or sets whether notifications for multiple documents are batched together.
-    /// When enabled, bulk operations may consolidate notifications. Defaults to <c>false</c>.
+    /// Doesn't batch notifications yet, so leave it <c>false</c>. One notification is published per document
+    /// either way. When <c>true</c> and only some documents of a save become soft-deleted, these get a
+    /// <see cref="ChangeType.Saved"/> notification instead of <see cref="ChangeType.Removed"/>.
     /// </summary>
     public bool BatchNotifications { get; set; }
 
