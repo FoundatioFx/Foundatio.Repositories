@@ -10,6 +10,7 @@ using Foundatio.Caching;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Options;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
@@ -2201,6 +2202,56 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(0, await _employeeRepository.CountAsync());
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public async Task RemoveAsync_WithSoftDeletedDocuments_RemovesThemAndTheirCacheEntries(int count, bool isCached)
+    {
+        // Arrange
+        var employees = EmployeeGenerator.GenerateEmployees(count);
+        employees.ForEach(e => e.IsDeleted = true);
+        await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency());
+        var ids = new Ids(employees.Select(e => e.Id));
+        if (isCached)
+            await _employeeRepository.GetByIdsAsync(ids, o => o.Cache().IncludeSoftDeletes());
+
+        var events = new List<string>();
+        _employeeRepository.DocumentsRemoving.AddSyncHandler((_, args) => events.AddRange(args.Documents.Select(d => $"removing {d.Id}")));
+        _employeeRepository.DocumentsRemoved.AddSyncHandler((_, args) => events.AddRange(args.Documents.Select(d => $"removed {d.Id}")));
+        _messageBus.ResetMessagesSent();
+
+        // Act
+        var options = new CommandOptions<Employee>();
+        await _employeeRepository.RemoveAsync(ids, options);
+
+        // Assert
+        Assert.Equal(SoftDeleteQueryMode.ActiveOnly, options.GetSoftDeleteMode());
+        Assert.Empty(await _employeeRepository.GetByIdsAsync(ids, o => o.IncludeSoftDeletes()));
+        Assert.Empty(await _employeeRepository.GetByIdsAsync(ids, o => o.ReadCache().IncludeSoftDeletes()));
+        Assert.Equal(employees.SelectMany(e => new[] { $"removing {e.Id}", $"removed {e.Id}" }).Order(), events.Order());
+        Assert.Equal(count, _messageBus.MessagesSent);
+    }
+
+    [Theory]
+    [InlineData(SoftDeleteQueryMode.ActiveOnly)]
+    [InlineData(SoftDeleteQueryMode.DeletedOnly)]
+    public async Task RemoveAsync_WithSoftDeleteMode_KeepsDocumentsInOtherState(SoftDeleteQueryMode mode)
+    {
+        // Arrange
+        var active = EmployeeGenerator.Generate();
+        var deleted = EmployeeGenerator.Generate();
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync([active, deleted], o => o.ImmediateConsistency());
+        var ids = new Ids(active.Id, deleted.Id);
+
+        // Act
+        await _employeeRepository.RemoveAsync(ids, o => o.SoftDeleteMode(mode));
+
+        // Assert
+        var remaining = Assert.Single(await _employeeRepository.GetByIdsAsync(ids, o => o.IncludeSoftDeletes()));
+        Assert.Equal(mode is SoftDeleteQueryMode.ActiveOnly ? deleted.Id : active.Id, remaining.Id);
     }
 
     [Fact]
