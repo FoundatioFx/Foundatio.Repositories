@@ -21,7 +21,8 @@ namespace Foundatio.Repositories.Elasticsearch.Jobs;
 /// <summary>
 /// Creates a snapshot of the included indexes and waits up to an hour for it to end. The run succeeds only when the
 /// snapshot ends as <c>SUCCESS</c>. It fails when the snapshot ends in any other state, is missing or does not end in
-/// time. It is cancelled when the repository is not configured or when another instance holds the snapshot lock.
+/// time. It is cancelled when the repository is not configured, when another instance holds the snapshot lock, or
+/// when the host shuts down during the run.
 /// </summary>
 public class SnapshotJob : IJob
 {
@@ -49,10 +50,20 @@ public class SnapshotJob : IJob
 
     public virtual async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
     {
-        var hasSnapshotRepositoryResponse = await _client.Snapshot.GetRepositoryAsync(r => r.Name(Repository), cancellationToken);
+        GetRepositoryResponse hasSnapshotRepositoryResponse;
+        try
+        {
+            hasSnapshotRepositoryResponse = await _client.Snapshot.GetRepositoryAsync(r => r.Name(Repository), cancellationToken).AnyContext();
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         _logger.LogRequest(hasSnapshotRepositoryResponse);
         if (!hasSnapshotRepositoryResponse.IsValidResponse)
         {
+            // The client reports a request canceled by a shutdown as a failed response.
+            cancellationToken.ThrowIfCancellationRequested();
             if (hasSnapshotRepositoryResponse.ApiCallDetails.HttpStatusCode == 404)
                 return JobResult.CancelledWithMessage($"Snapshot repository {Repository} has not been configured.");
 
@@ -71,16 +82,25 @@ public class SnapshotJob : IJob
             var started = _timeProvider.GetUtcNow();
             var result = await _resiliencePolicy.ExecuteAsync(async ct =>
             {
-                var response = await _client.Snapshot.CreateAsync(
-                    Repository,
-                    snapshotName,
-                    d => d
-                        .Indices(IncludedIndexes.Count > 0 ? String.Join(",", IncludedIndexes) : "*")
-                        .IgnoreUnavailable(true)
-                        .IncludeGlobalState(false)
-                        .WaitForCompletion(false)
-                    , ct).AnyContext();
+                CreateSnapshotResponse response;
+                try
+                {
+                    response = await _client.Snapshot.CreateAsync(
+                        Repository,
+                        snapshotName,
+                        d => d
+                            .Indices(IncludedIndexes.Count > 0 ? String.Join(",", IncludedIndexes) : "*")
+                            .IgnoreUnavailable(true)
+                            .IncludeGlobalState(false)
+                            .WaitForCompletion(false)
+                        , ct).AnyContext();
+                }
+                catch (Exception) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
                 _logger.LogRequest(response);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // 400 means the snapshot already exists
                 if (!response.IsValidResponse && response.ApiCallDetails.HttpStatusCode != 400)
