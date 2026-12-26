@@ -1333,7 +1333,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // query at the application level until no conflicts remain or the retry budget is exhausted.
         var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
-        int maxAttempts = options.GetRetryCount() + 1;
+        int maxRetries = options.GetRetryCount();
         int attempt = 0;
         long totalDeleted = 0;
         long lastConflicts;
@@ -1367,7 +1367,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             totalDeleted += response.Deleted ?? 0;
             lastConflicts = response.VersionConflicts ?? 0;
         }
-        while (lastConflicts > 0 && attempt < maxAttempts && !DisposedCancellationToken.IsCancellationRequested);
+        while (lastConflicts > 0 && attempt <= maxRetries && !DisposedCancellationToken.IsCancellationRequested);
 
         if (totalDeleted > 0)
         {
