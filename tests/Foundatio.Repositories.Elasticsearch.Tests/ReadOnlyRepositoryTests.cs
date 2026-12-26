@@ -1893,6 +1893,48 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(deleted.Id, results.Single().Id);
     }
 
+    [Theory]
+    [InlineData("Include")]
+    [InlineData("Exclude")]
+    public async Task GetByIdAsync_WithProjectionWithoutIsDeleted_HonorsSoftDeleteMode(string projection)
+    {
+        // Arrange
+        var employee = EmployeeGenerator.Default;
+        employee.IsDeleted = true;
+        await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+        ICommandOptions<Employee> Project(ICommandOptions<Employee> o) => projection is "Include" ? o.Include(e => e.Name) : o.Exclude(e => e.IsDeleted);
+
+        // Act
+        var active = await _employeeRepository.GetByIdAsync(employee.Id, o => Project(o));
+        var activeByIds = await _employeeRepository.GetByIdsAsync(new Ids(employee.Id), o => Project(o));
+        var deleted = await _employeeRepository.GetByIdAsync(employee.Id, o => Project(o).SoftDeleteMode(SoftDeleteQueryMode.DeletedOnly));
+
+        // Assert
+        Assert.Null(active);
+        Assert.Empty(activeByIds);
+        Assert.Equal(employee.Name, deleted?.Name);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FindOneAsync_WithSoftDeletedDocumentUnderCacheKey_ReturnsItOnlyWhenRequested(bool projected)
+    {
+        // Arrange
+        var employee = EmployeeGenerator.Default;
+        employee.IsDeleted = true;
+        await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+
+        // Act
+        var deleted = await _employeeRepository.FindOneAsync(q => projected ? q.Id(employee.Id).Include(e => e.Name) : q.Id(employee.Id),
+            o => o.Cache("employee").IncludeSoftDeletes());
+        var active = await _employeeRepository.FindOneAsync(q => q.Id(employee.Id), o => o.Cache("employee"));
+
+        // Assert
+        Assert.Equal(employee.Name, deleted.Document?.Name);
+        Assert.Null(active.Document);
+    }
+
     [Fact]
     public async Task ExistsAsync_WithNonExistentIdOnSoftDeleteModel_ReturnsFalse()
     {
