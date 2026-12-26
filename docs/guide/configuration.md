@@ -258,10 +258,6 @@ await repository.FindAsync(query, o => o.SoftDeleteMode(SoftDeleteQueryMode.Acti
 await repository.SaveAsync(entity, o => o.SkipVersionCheck());
 ```
 
-::: warning
-`o.VersionCheck(bool)` is currently inverted: `VersionCheck(false)` keeps the check on and `VersionCheck(true)` skips it. Use `SkipVersionCheck()`. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-:::
-
 ### Originals Options
 
 ```csharp
@@ -386,7 +382,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 | Query Log Level | Trace | `DefaultQueryLogLevel` | `.QueryLogLevel()` |
 | Validation | true | N/A | `.SkipValidation()`, `.Validation()` |
 | Soft Deletes | ActiveOnly | N/A | `.IncludeSoftDeletes()`, `.SoftDeleteMode()` |
-| Version Check | true | N/A | `.SkipVersionCheck()`, `.VersionCheck()` |
+| Version Check | true | N/A | `.SkipVersionCheck()` |
 
 ## Next Steps
 

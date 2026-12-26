@@ -187,8 +187,11 @@ This is last-write-wins at the document level. Elasticsearch re-runs the script 
 await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 ```
 
-::: danger Known gap: `VersionCheck(bool)` is inverted
-`o.VersionCheck(false)` currently **enables** the check, and `o.VersionCheck(true)` **skips** it. Use `SkipVersionCheck()` until this is fixed ([#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344)).
+::: warning VersionCheck(bool) no longer compiles
+`VersionCheck(bool)` does the opposite of what its parameter says, so calling it is now a compiler error. Libraries that were compiled against 8.0.1 or older keep working as before. To keep the behavior of your code:
+
+- Remove `VersionCheck(false)`. It keeps the check, which is on by default. If you wanted to skip the check, use `SkipVersionCheck()`.
+- Replace `VersionCheck(true)` with `SkipVersionCheck()`. It skips the check. If you wanted to check the version, remove the call.
 :::
 
 `SkipVersionCheck()` applies to `SaveAsync` and to the single-document JsonPatch, ActionPatch and pipeline Partial patches. The bulk patch paths ignore it today.
