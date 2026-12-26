@@ -34,7 +34,12 @@ public abstract class ElasticMigrationJobBase : JobBase
     {
         await _configuration.ConfigureIndexesAsync(null, false).AnyContext();
 
-        await _migrationManager.Value.RunMigrationsAsync().AnyContext();
+        var result = await _migrationManager.Value.RunMigrationsAsync().AnyContext();
+        if (result is MigrationResult.UnableToAcquireLock or MigrationResult.Cancelled)
+            return JobResult.CancelledWithMessage($"Migrations did not complete: {result}");
+
+        if (result is not MigrationResult.Success)
+            return JobResult.FailedWithMessage($"Migrations did not complete: {result}");
 
         var tasks = _configuration.Indexes.OfType<IVersionedIndex>().Select(ReindexIfNecessary);
         await Task.WhenAll(tasks).AnyContext();
