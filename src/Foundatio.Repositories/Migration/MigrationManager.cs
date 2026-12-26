@@ -210,34 +210,24 @@ public class MigrationManager
             State = migrationStates.FirstOrDefault(s => s.Id.Equals(m.GetId()))
         }).ToList();
 
-        int max = 0;
         var versioned = migrationInfos.Where(i => i.Migration.MigrationType != MigrationType.Repeatable && i.Migration.Version.HasValue).ToArray();
 
         // if migrations have never run before, mark highest version as completed
-        if (migrationStates.Count == 0)
+        if (migrationStates.Count == 0 && versioned.Length > 0)
         {
-            if (migrationInfos.Count > 0)
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
+            int max = versioned.Max(v => v.Migration.Version!.Value);
+            var state = new MigrationState
             {
-                if (versioned.Length > 0)
-                {
-                    var now = _timeProvider.GetUtcNow().UtcDateTime;
-                    max = versioned.Max(v => v.Migration.Version!.Value);
+                Id = max.ToString(),
+                Version = max,
+                MigrationType = MigrationType.Versioned,
+                StartedUtc = now,
+                CompletedUtc = now
+            };
 
-                    // marking highest version as completed
-                    await _migrationStatusRepository.SaveAsync(new MigrationState
-                    {
-                        Id = max.ToString(),
-                        Version = max,
-                        MigrationType = MigrationType.Versioned,
-                        StartedUtc = now,
-                        CompletedUtc = now
-                    }).AnyContext();
-
-                    return new MigrationStatus(null, max);
-                }
-            }
-
-            return new MigrationStatus(null, -1);
+            await _migrationStatusRepository.SaveAsync(state).AnyContext();
+            migrationStates.Add(state);
         }
 
         var completedVersionedMigrations = migrationStates.Where(i => i.MigrationType != MigrationType.Repeatable && i.CompletedUtc.HasValue).ToList();
