@@ -308,6 +308,28 @@ var results = await repository.FindAsync(q => q.Id("emp-1", "emp-2", "emp-3"));
 var results = await repository.FindAsync(q => q.ExcludedId("emp-1"));
 ```
 
+### System Filter
+
+Use a system filter for rules that every query must follow, such as the tenant:
+
+```csharp
+public class TenantFilter(string companyId) : ISystemFilter
+{
+    public IRepositoryQuery GetQuery()
+    {
+        return new RepositoryQuery<Employee>().FieldEquals(e => e.CompanyId, companyId);
+    }
+}
+
+var results = await repository.FindAsync(q => q
+    .FieldEquals(e => e.Department, "Engineering")
+    .SystemFilter(new TenantFilter(companyId)));
+```
+
+Only documents that match both the query and the system filter are found, counted, patched or removed. For options that aren't conditions, such as the sort, the included fields or the indexes set with `Index`, the value of the system filter replaces the value of the query. So limit a query to a time span with `DateRange`, not only with `Index`. Child and parent queries ignore system filters, so set it on the main query.
+
+`BeforeQuery` handlers run after the system filter is added and can still change its conditions. See [BeforeQueryEventArgs](/guide/repository-pattern#event-argument-types).
+
 ## Sorting
 
 ### Sort Expression
