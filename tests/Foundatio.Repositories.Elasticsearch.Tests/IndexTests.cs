@@ -623,6 +623,23 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Error && l.Message.Contains("requires a new index version"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfigureAsync_WhenExistingIndexHasNoConfiguredSettings_Succeeds(bool isVersioned)
+    {
+        // Arrange
+        IIndex CreateIndex() => isVersioned
+            ? new VersionedIndex<Employee>(_configuration, "employees-without-settings", 1)
+            : new Index<Employee>(_configuration, "employees-without-settings");
+
+        await using AsyncDisposableAction _ = new(() => CreateIndex().DeleteAsync());
+        await CreateIndex().ConfigureAsync();
+
+        // Act
+        await CreateIndex().ConfigureAsync();
+    }
+
     [Fact]
     public async Task ConfigureAsync_WhenAddingNewAnalyzerToExistingIndex_LogsCloseReopenWarning()
     {
