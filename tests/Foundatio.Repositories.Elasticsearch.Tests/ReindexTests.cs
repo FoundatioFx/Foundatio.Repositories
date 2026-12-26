@@ -466,6 +466,41 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenADocumentIsRejectedAndTheClientDoesNotBufferResponses_KeepsTheAlias()
+    {
+        // Arrange - the new mapping rejects the document
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2, createMappings: m => m.Dynamic(DynamicMapping.False).Properties(p => p.IntegerNumber(e => e.Id)));
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+        await version2Index.ConfigureAsync();
+
+        // Act
+        await CreateReindexerWithDefaultClient().ReindexAsync(version2Index.CreateReindexWorkItem(1));
+
+        // Assert
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        Assert.True((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheScriptFailsAndTheClientDoesNotBufferResponses_KeepsTheAlias()
+    {
+        // Arrange - the script of version 22 doesn't compile, so nothing is copied
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version22Index = new VersionedEmployeeIndex(_configuration, 22);
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+        await version22Index.ConfigureAsync();
+
+        // Act
+        await CreateReindexerWithDefaultClient().ReindexAsync(version22Index.CreateReindexWorkItem(1));
+
+        // Assert
+        Assert.Equal(1, await version22Index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
     public async Task CanReindexVersionedIndexWithDataInBothIndexesAsync()
     {
         var version1Index = new VersionedEmployeeIndex(_configuration, 1);
@@ -1399,5 +1434,12 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         _logger.LogRequest(aliasCountResponse);
         Assert.True(aliasCountResponse.IsValidResponse);
         Assert.Equal(1, aliasCountResponse.Count);
+    }
+
+    /// <summary>The configuration of the tests buffers every response, which applications only do for debugging.</summary>
+    private ElasticReindexer CreateReindexerWithDefaultClient()
+    {
+        var client = new ElasticsearchClient(new ElasticsearchClientSettings(_client.ElasticsearchClientSettings.NodePool));
+        return new ElasticReindexer(client, _serializer, _logger);
     }
 }
