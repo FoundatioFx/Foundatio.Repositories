@@ -419,7 +419,7 @@ public class VersionedIndex : Index, IVersionedIndex
                         currentVersion = GetIndexVersion(indexName);
                 }
 
-                return new IndexInfo { DateUtc = indexDate, Index = indexName, Version = GetIndexVersion(indexName), CurrentVersion = currentVersion };
+                return new IndexInfo { DateUtc = indexDate, Index = indexName, Version = GetIndexVersion(indexName), CurrentVersion = currentVersion, IsClosed = state is ExpandWildcard.Closed };
             })
             .OrderBy(i => i.DateUtc)
             .ToList();
@@ -445,6 +445,7 @@ public class VersionedIndex : Index, IVersionedIndex
         public int Version { get; init; }
         public int CurrentVersion { get; set; } = -1;
         public DateTime DateUtc { get; init; }
+        internal bool IsClosed { get; init; }
     }
 }
 

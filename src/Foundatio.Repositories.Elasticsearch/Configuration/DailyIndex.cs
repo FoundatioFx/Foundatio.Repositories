@@ -400,8 +400,14 @@ public class DailyIndex : VersionedIndex
             try
             {
                 await DeleteIndexAsync(index.Index).AnyContext();
-                _logger.LogInformation("Deleted index {Index} of age {Age:g} in {Duration:g}", index.Index,
-                    Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed);
+
+                // Someone may have closed the index to keep it.
+                if (index.IsClosed)
+                    _logger.LogWarning("Deleted closed index {Index} of age {Age:g} in {Duration:g} because it is past the max index age of {MaxIndexAge:g}", index.Index,
+                        Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed, MaxIndexAge);
+                else
+                    _logger.LogInformation("Deleted index {Index} of age {Age:g} in {Duration:g}", index.Index,
+                        Configuration.TimeProvider.GetUtcNow().UtcDateTime.Subtract(index.DateUtc), sw.Elapsed);
             }
             catch (Exception ex)
             {
