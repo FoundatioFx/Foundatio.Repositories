@@ -1286,12 +1286,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (affectedRecords > 0)
         {
             if (IsCacheEnabled)
-            {
-                // Overrides can read conditions of the system filter, such as the tenant.
-                var invalidationQuery = query.Clone();
-                await OnBeforeQueryAsync(invalidationQuery, options, typeof(T)).AnyContext();
-                await InvalidateCacheByQueryAsync(invalidationQuery.As<T>()).AnyContext();
-            }
+                await InvalidateCacheByFilteredQueryAsync(query, options).AnyContext();
 
             // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
             // This fires the DocumentsChanged event so subscribers know documents were modified.
@@ -1313,6 +1308,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
         return (indices, await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext());
+    }
+
+    /// <summary>Overrides of <see cref="ElasticReadOnlyRepositoryBase{T}.InvalidateCacheByQueryAsync(IRepositoryQuery{T})"/> can read conditions of the system filter, such as the tenant.</summary>
+    private async Task InvalidateCacheByFilteredQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        query = query.Clone();
+        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -1379,7 +1382,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (totalDeleted > 0)
         {
             if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+                await InvalidateCacheByFilteredQueryAsync(query, options).AnyContext();
 
             await OnDocumentsRemovedAsync(EmptyList, options).AnyContext();
             await SendQueryNotificationsAsync(ChangeType.Removed, query, options).AnyContext();

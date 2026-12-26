@@ -2245,6 +2245,58 @@ public sealed class QueryTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FindAsync_WithBeforeQueryHandlerThatReplacesTheExpression_KeepsTheCallersOnlyWhenTheSystemFilterHasOne(bool systemFilterHasExpression)
+    {
+        // Arrange
+        var (both, onlyFilter, onlySystemFilter) = await AddSystemFilterEmployeesAsync();
+        var systemFilter = new RepositoryQuery<Employee>();
+        if (systemFilterHasExpression)
+            systemFilter.FilterExpression("age:(19 OR 21)");
+        using var handler = _employeeRepository.BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.FilterExpression("age:>=19");
+            return Task.CompletedTask;
+        });
+
+        // Act
+        var results = await _employeeRepository.FindAsync(q => q.FilterExpression("age:(19 OR 20)").SystemFilter((ISystemFilter)systemFilter));
+
+        // Assert
+        string[] expected = systemFilterHasExpression ? [both.Id, onlyFilter.Id] : [both.Id, onlyFilter.Id, onlySystemFilter.Id];
+        Assert.Equal(expected.Order(), results.Documents.Select(e => e.Id).Order());
+    }
+
+    [Theory]
+    [InlineData("expression")]
+    [InlineData("search")]
+    [InlineData("id")]
+    public async Task FindAsync_WithBeforeQueryHandlerAndUnrelatedOverlap_UsesTheHandlersCondition(string condition)
+    {
+        // Arrange
+        var (both, onlyFilter, onlySystemFilter) = await AddSystemFilterEmployeesAsync();
+        var systemFilter = new RepositoryQuery<Employee>().FieldEquals(e => e.CompanyId, [both.CompanyId, onlyFilter.CompanyId, onlySystemFilter.CompanyId]).SortDescending(e => e.Age);
+        using var handler = _employeeRepository.BeforeQuery.AddHandler((_, args) =>
+        {
+            AddCondition(args.Query.As<Employee>(), condition, [both, onlySystemFilter], onlyFilter);
+            return Task.CompletedTask;
+        });
+
+        // Act: both queries set field conditions and a sort, but only the caller sets the condition that the handler changes
+        var results = await _employeeRepository.FindAsync(q => AddCondition(q, condition, [both, both], onlySystemFilter)
+            .FieldEquals(e => e.EmploymentType, EmploymentType.FullTime)
+            .SortAscending(e => e.Age)
+            .SystemFilter((ISystemFilter)systemFilter), o => o.PageLimit(1));
+        var ids = results.Documents.Select(e => e.Id).ToList();
+        while (await results.NextPageAsync())
+            ids.AddRange(results.Documents.Select(e => e.Id));
+
+        // Assert
+        Assert.Equal([onlySystemFilter.Id, both.Id], ids);
+    }
+
+    [Theory]
     [InlineData("field")]
     [InlineData("excludedId")]
     public async Task FindAsync_WithSharedSystemFilterAndBeforeQueryHandler_DoesNotKeepTheConditionOfAnotherCall(string condition)
@@ -2296,19 +2348,24 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.Equal(typeof(AgeQuery), queryType);
     }
 
-    [Fact]
-    public async Task PatchAllAsync_WithSystemFilterAndCache_InvalidatesCacheWithSystemFilterConditions()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WithSystemFilterAndCache_InvalidateCacheWithSystemFilterConditions(bool remove)
     {
         // Arrange
         var (both, _, _) = await AddSystemFilterEmployeesAsync();
         var repository = new QueryInvalidationEmployeeRepository(_configuration);
+        var query = new RepositoryQuery<Employee>().Id(both.Id).SystemFilter(new CompanySystemFilter(both.CompanyId));
+        var options = new CommandOptions<Employee>().ImmediateConsistency();
 
         // Act
-        long patched = await repository.PatchAllAsync(q => q.Id(both.Id).SystemFilter(new CompanySystemFilter(both.CompanyId)),
-            new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+        long changed = remove
+            ? await repository.RemoveAllAsync(query, options.Cache(false))
+            : await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), options);
 
         // Assert
-        Assert.Equal(1, patched);
+        Assert.Equal(1, changed);
         Assert.Equal(both.CompanyId, Assert.Single(repository.InvalidatedConditions).Value);
     }
 
