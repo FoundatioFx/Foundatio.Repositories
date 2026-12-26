@@ -132,8 +132,11 @@ public sealed class SnapshotJobTests : TestWithLoggingBase
         return new SnapshotJob(new ElasticsearchClient(settings.ThrowExceptions(throwExceptions)), lockProvider, new SkippingTimeProvider(), policyProvider, Log);
     }
 
-    /// <summary>A clock on which every delay ends at once and moves the time forward by its length.</summary>
-    private sealed class SkippingTimeProvider : TimeProvider
+    /// <summary>
+    /// A clock on which every delay moves the time forward by its length. The delay itself ends at once, or after
+    /// <paramref name="realDelay"/> when a real server needs time between two requests.
+    /// </summary>
+    internal sealed class SkippingTimeProvider(TimeSpan realDelay = default) : TimeProvider
     {
         private long _utcTicks = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
@@ -145,7 +148,7 @@ public sealed class SnapshotJobTests : TestWithLoggingBase
                 return base.CreateTimer(callback, state, dueTime, period);
 
             Interlocked.Add(ref _utcTicks, dueTime.Ticks);
-            return base.CreateTimer(callback, state, TimeSpan.Zero, period);
+            return base.CreateTimer(callback, state, realDelay, period);
         }
     }
 
