@@ -240,7 +240,7 @@ public class MigrationStartupAction : IStartupAction
     {
         _logger.LogInformation("Running migrations...");
         
-        var result = await _migrationManager.RunMigrationsAsync();
+        var result = await _migrationManager.RunMigrationsAsync(cancellationToken);
         
         if (result != MigrationResult.Success)
         {
@@ -291,7 +291,7 @@ public class LongRunningMigration : MigrationBase
         long processed = 0;
         
         await _repository.BatchProcessAsync(
-            q => q.All(),
+            q => q,
             async batch =>
             {
                 // Process batch
@@ -411,7 +411,7 @@ public class NormalizeEmailMigration : MigrationBase
     {
         await _repository.PatchAllAsync(
             q => q.FieldHasValue(e => e.Email),
-            new ScriptPatch("ctx._source.email = ctx._source.email.toLowerCase()"));
+            new ScriptPatch("ctx._source.email = ctx._source.email.toLowerCase();"));
     }
 }
 ```
@@ -468,23 +468,25 @@ public class RemoveOrphanedRecordsMigration : MigrationBase
 
     public override async Task RunAsync(MigrationContext context)
     {
-        // Find all company IDs
-        var companies = await _companyRepo.GetAllAsync();
-        var validCompanyIds = companies.Documents.Select(c => c.Id).ToHashSet();
-        
-        // Remove employees with invalid company IDs
+        // Remove employees whose company no longer exists
         await _employeeRepo.BatchProcessAsync(
-            q => q.All(),
+            q => q.FieldHasValue(e => e.CompanyId),
             async batch =>
             {
-                var orphaned = batch.Documents
-                    .Where(e => !validCompanyIds.Contains(e.CompanyId))
-                    .ToList();
-                
+                context.CancellationToken.ThrowIfCancellationRequested();
+
+                var orphaned = new List<Employee>();
+                foreach (var employees in batch.Documents.GroupBy(e => e.CompanyId))
+                {
+                    // Throws if the company can't be read. GetByIdsAsync would leave it out, as if it didn't exist
+                    if (!await _companyRepo.ExistsAsync(employees.Key, o => o.IncludeSoftDeletes()))
+                        orphaned.AddRange(employees);
+                }
+
                 if (orphaned.Any())
                 {
                     await _employeeRepo.RemoveAsync(orphaned);
-                    _logger.LogInformation("Removed {Count} orphaned employees", orphaned.Count);
+                    context.Logger.LogInformation("Removed {Count} orphaned employees", orphaned.Count);
                 }
                 
                 return true;
@@ -505,7 +507,7 @@ await repository.PatchAllAsync(
 
 // Bad: Always update
 await repository.PatchAllAsync(
-    q => q.All(),
+    q => q,
     new PartialPatch(new { NewField = "default" }));
 ```
 
@@ -547,7 +549,7 @@ await repository.BatchProcessAsync(query, async batch =>
 public async Task Migration_Should_Update_Department()
 {
     // Arrange
-    var employee = await _repository.AddAsync(new Employee { Name = "Test" });
+    var employee = await _repository.AddAsync(new Employee { Name = "Test" }, o => o.ImmediateConsistency());
     var lock_ = await _lockProvider.AcquireAsync("test");
     
     // Act
