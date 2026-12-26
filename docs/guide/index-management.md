@@ -1106,7 +1106,7 @@ Options:
 When multiple distributed processes (pods, workers, migration runners) call `ConfigureIndexesAsync` on startup, a distributed lock and cache marker prevent redundant Elasticsearch admin API calls:
 
 1. **Cache check**: If a configuration marker exists in the distributed cache, the call returns immediately with zero Elasticsearch calls and zero lock overhead.
-2. **Distributed lock**: A distributed lock serializes concurrent callers so only one process runs the full configure pass at a time.
+2. **Distributed lock**: A distributed lock serializes concurrent callers so only one process runs the full configure pass at a time. If the lock isn't free after a minute, for example because the process that holds it was stopped, the caller logs a warning and configures the indexes without it. That is safe for instances of the same version, because every step can run twice. Don't start two versions of an app at the same moment on an empty cluster: without the lock, the alias can end up on the indexes of both versions, and writes then fail.
 3. **Double-check**: After acquiring the lock, the cache is checked again in case another process finished while waiting.
 4. **Configure**: The full configure and maintain pass runs on all indexes in parallel.
 5. **Set cache marker**: A 5-minute TTL marker is set in the distributed cache so subsequent callers skip.
