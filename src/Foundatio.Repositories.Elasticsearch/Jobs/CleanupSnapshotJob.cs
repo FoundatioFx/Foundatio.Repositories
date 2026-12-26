@@ -16,6 +16,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Foundatio.Repositories.Elasticsearch.Jobs;
 
+/// <summary>
+/// Deletes the snapshots that are older than the maximum age of their repository. The newest successful snapshot of a
+/// repository is kept however old it is, because every newer backup may have failed. A repository without a
+/// successful snapshot keeps its newest partial one.
+/// </summary>
 public class CleanupSnapshotJob : IJob
 {
     protected readonly ElasticsearchClient _client;
@@ -79,7 +84,7 @@ public class CleanupSnapshotJob : IJob
         {
             snapshots = result.Snapshots
                 .Where(r => !String.Equals(r.State, "IN_PROGRESS"))
-                .Select(r => new SnapshotDate { Name = r.Snapshot, Date = r.EndTime.HasValue ? r.EndTime.Value.UtcDateTime : DateTime.MinValue })
+                .Select(r => new SnapshotDate { Name = r.Snapshot, State = r.State, Date = r.EndTime.HasValue ? r.EndTime.Value.UtcDateTime : DateTime.MinValue })
                 .ToList();
         }
 
@@ -93,11 +98,18 @@ public class CleanupSnapshotJob : IJob
 
         var oldestValidSnapshot = _timeProvider.GetUtcNow().UtcDateTime.Subtract(maxAge);
         var snapshotsToDelete = snapshots.Where(r => r.Date.IsBefore(oldestValidSnapshot)).OrderBy(s => s.Date).ToList();
+
+        // A partial snapshot can still restore the shards it holds, so it is the best backup when none succeeded.
+        var snapshotToKeep = snapshots.Where(s => s.State is "SUCCESS").MaxBy(s => s.Date)
+            ?? snapshots.Where(s => s.State is "PARTIAL").MaxBy(s => s.Date);
+        if (snapshotToKeep is not null && snapshotsToDelete.Remove(snapshotToKeep))
+            _logger.LogWarning("Keeping {SnapshotState} snapshot {SnapshotName} in {Repo} past its maximum age of {MaxAge:g}, because no newer snapshot succeeded", snapshotToKeep.State, snapshotToKeep.Name, repo, maxAge);
+
         if (snapshotsToDelete.Count == 0)
             return;
 
         // log that we are seeing snapshots that should have been deleted already
-        var oldSnapshots = snapshots.Where(s => s.Date < oldestValidSnapshot.AddDays(-1)).Select(s => s.Name).ToList();
+        var oldSnapshots = snapshotsToDelete.Where(s => s.Date < oldestValidSnapshot.AddDays(-1)).Select(s => s.Name).ToList();
         if (oldSnapshots.Count > 0)
             _logger.LogError("Found old snapshots that should have been deleted: {SnapShots}", String.Join(", ", oldSnapshots));
 
@@ -180,6 +192,7 @@ public class CleanupSnapshotJob : IJob
     private record SnapshotDate
     {
         public required string Name { get; init; }
+        public string? State { get; init; }
         public DateTime Date { get; init; }
     }
 }
