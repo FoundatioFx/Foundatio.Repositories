@@ -93,6 +93,8 @@ var job = new SnapshotJob(client, "backups");
 await job.RunAsync();
 ```
 
+**Result:** the run succeeds only when the snapshot ends as `SUCCESS`. It fails when the snapshot ends as `PARTIAL` or `FAILED`, when it is gone before it ends, and when it doesn't end within an hour. It is cancelled when the snapshot repository isn't configured or when another instance holds the snapshot lock for 30 minutes.
+
 ### CleanupSnapshotJob
 
 Cleans up old snapshots:
