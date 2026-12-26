@@ -1303,6 +1303,9 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     private async Task<(Indices Indices, Query Query)> PrepareByQueryAsync(IRepositoryQuery query, ICommandOptions options)
     {
         query = query.Clone();
+
+        // A repository without soft deletes that gets the same options while this waits would turn off the soft delete filter.
+        options = options.Clone();
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
         query = ConfigureQuery(query.As<T>()).Unwrap();
 

@@ -2042,6 +2042,34 @@ public sealed class QueryTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WhenOptionsAreUsedElsewhereDuringBeforeQuery_SkipSoftDeletedDocuments(bool remove)
+    {
+        // Arrange
+        var repository = new AgeQueryEmployeeRepository(_configuration);
+        var identityRepository = new IdentityRepository(_configuration);
+        var active = EmployeeGenerator.Generate(name: "active");
+        var deleted = EmployeeGenerator.Generate(name: "deleted");
+        deleted.IsDeleted = true;
+        await repository.AddAsync([active, deleted], o => o.ImmediateConsistency());
+
+        // The other repository has no soft deletes, and says so in the options that both calls use.
+        ICommandOptions options = new CommandOptions().Consistency(Consistency.Immediate);
+        using var handler = repository.BeforeQuery.AddHandler(async (_, _) => await identityRepository.CountAsync(new RepositoryQuery<Identity>(), options));
+        IRepositoryQuery query = new RepositoryQuery<Employee>().Id(active.Id, deleted.Id);
+
+        // Act
+        long changed = remove
+            ? await repository.RemoveAllAsync(query, options)
+            : await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), options);
+
+        // Assert
+        Assert.Equal(1, changed);
+        Assert.Equal("deleted", (await repository.GetByIdAsync(deleted.Id, o => o.IncludeSoftDeletes()))?.Name);
+    }
+
+    [Theory]
     [InlineData("expression")]
     [InlineData("search")]
     [InlineData("id")]
