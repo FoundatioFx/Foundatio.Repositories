@@ -55,9 +55,17 @@ public class CleanupIndexesJob : IJob
         _logger.LogInformation("Starting index cleanup...");
 
         var sw = Stopwatch.StartNew();
-        // Note: ResolveIndexAsync sends a body in ES 9.x client which ES rejects; use GetAsync instead.
-        var result = await _client.Indices.GetAsync(Indices.All,
-            d => d.LimitToNamesAndAliases().IgnoreUnavailable().RequestConfiguration(r => r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
+        GetIndexResponse result;
+        try
+        {
+            // Note: ResolveIndexAsync sends a body in ES 9.x client which ES rejects; use GetAsync instead.
+            result = await _client.Indices.GetAsync(Indices.All,
+                d => d.LimitToNamesAndAliases().IgnoreUnavailable().RequestConfiguration(r => r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         sw.Stop();
 
         if (result.IsValidResponse)
@@ -67,6 +75,8 @@ public class CleanupIndexesJob : IJob
         }
         else
         {
+            // The client reports a request canceled by a shutdown as a failed response.
+            cancellationToken.ThrowIfCancellationRequested();
             _logger.LogErrorRequest(result, "Failed to retrieve list of indexes");
         }
 
@@ -105,7 +115,7 @@ public class CleanupIndexesJob : IJob
             _logger.LogInformation("Acquiring lock to delete index {OldIndex}", oldIndex.Index);
             try
             {
-                await _lockProvider.TryUsingAsync("es-delete-index", async t =>
+                bool gotLock = await _lockProvider.TryUsingAsync("es-delete-index", async t =>
                 {
                     _logger.LogInformation("Got lock to delete index {OldIndex}", oldIndex.Index);
                     sw.Restart();
@@ -114,14 +124,25 @@ public class CleanupIndexesJob : IJob
                     _logger.LogRequest(response);
 
                     if (response.IsValidResponse)
+                    {
                         await OnIndexDeleted(oldIndex.Index, sw.Elapsed).AnyContext();
+                    }
                     else
+                    {
+                        // The client reports a request canceled by a shutdown as a failed response.
+                        cancellationToken.ThrowIfCancellationRequested();
                         shouldContinue = await OnIndexDeleteFailure(oldIndex.Index, sw.Elapsed, response, null).AnyContext();
+                    }
                 }, TimeSpan.FromMinutes(30), cancellationToken).AnyContext();
+
+                // A shutdown also ends the wait for the lock.
+                if (!gotLock)
+                    cancellationToken.ThrowIfCancellationRequested();
             }
             catch (Exception ex)
             {
                 sw.Stop();
+                cancellationToken.ThrowIfCancellationRequested();
                 shouldContinue = await OnIndexDeleteFailure(oldIndex.Index, sw.Elapsed, null, ex).AnyContext();
             }
         }
