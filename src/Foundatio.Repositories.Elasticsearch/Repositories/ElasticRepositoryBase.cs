@@ -1341,10 +1341,20 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         do
         {
             attempt++;
+            if (attempt > 1)
+            {
+                // Delete-by-query skips its own refresh when it deleted nothing. Without a refresh, the next pass finds the
+                // same outdated versions and conflicts again.
+                var refreshResponse = await _client.Indices.RefreshAsync(indices, r => r.IgnoreUnavailable(), DisposedCancellationToken).AnyContext();
+                if (refreshResponse.IsValidResponse)
+                    _logger.LogRequest(refreshResponse);
+                else
+                    _logger.LogErrorRequest(refreshResponse, "Failed to refresh indices before retrying version conflicts");
+            }
+
             var response = await _client.DeleteByQueryAsync(new DeleteByQueryRequest(indices)
             {
-                // Force a refresh on retry passes so the next snapshot observes the resolved versions and converges.
-                Refresh = attempt > 1 || options.GetRefreshMode(DefaultConsistency) != Refresh.False,
+                Refresh = options.GetRefreshMode(DefaultConsistency) != Refresh.False,
                 Conflicts = Conflicts.Proceed,
                 IgnoreUnavailable = true,
                 Query = esQuery
