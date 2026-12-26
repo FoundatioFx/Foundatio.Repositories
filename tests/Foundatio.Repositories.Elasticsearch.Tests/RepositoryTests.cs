@@ -3155,6 +3155,25 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAllAsync_DeleteByQueryWithMaxRetryCount_RetriesUntilDocumentIsRemoved()
+    {
+        // Arrange: without scheduled refreshes, the first pass finds the version from before the patch and conflicts.
+        var settingsResponse = await _client.Indices.PutSettingsAsync(_configuration.Identities.Name,
+            s => s.Settings(i => i.RefreshInterval(Elastic.Clients.Elasticsearch.Duration.MinusOne)), TestCancellationToken);
+        Assert.True(settingsResponse.IsValidResponse, settingsResponse.DebugInformation);
+        var identity = await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+        await _identityRepositoryWithNoCaching.PatchAsync(identity.Id, new ScriptPatch("ctx._source.name = 'patched'"), o => o.Consistency(Consistency.Eventual));
+
+        // Act
+        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.ImmediateConsistency().Retry(Int32.MaxValue))
+            .WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+
+        // Assert
+        Assert.Equal(1, deleted);
+        Assert.False(await _identityRepositoryWithNoCaching.ExistsAsync(identity.Id));
+    }
+
+    [Fact]
     public async Task RemoveAllAsync_BatchProcess_FinalRefreshRespectsDefaultConsistency()
     {
         // Arrange
