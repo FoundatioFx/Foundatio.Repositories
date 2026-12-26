@@ -2042,6 +2042,34 @@ public sealed class QueryTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData("expression")]
+    [InlineData("search")]
+    [InlineData("id")]
+    public async Task FindAsync_WithBeforeQueryHandlerAndUnrelatedOverlap_UsesTheHandlersCondition(string condition)
+    {
+        // Arrange
+        var (both, onlyFilter, onlySystemFilter) = await AddSystemFilterEmployeesAsync();
+        var systemFilter = new RepositoryQuery<Employee>().FieldEquals(e => e.CompanyId, [both.CompanyId, onlyFilter.CompanyId, onlySystemFilter.CompanyId]).SortDescending(e => e.Age);
+        using var handler = _employeeRepository.BeforeQuery.AddHandler((_, args) =>
+        {
+            AddCondition(args.Query.As<Employee>(), condition, [both, onlySystemFilter], onlyFilter);
+            return Task.CompletedTask;
+        });
+
+        // Act: both queries set field conditions and a sort, but only the caller sets the condition that the handler changes
+        var results = await _employeeRepository.FindAsync(q => AddCondition(q, condition, [both, both], onlySystemFilter)
+            .FieldEquals(e => e.EmploymentType, EmploymentType.FullTime)
+            .SortAscending(e => e.Age)
+            .SystemFilter((ISystemFilter)systemFilter), o => o.PageLimit(1));
+        var ids = results.Documents.Select(e => e.Id).ToList();
+        while (await results.NextPageAsync())
+            ids.AddRange(results.Documents.Select(e => e.Id));
+
+        // Assert
+        Assert.Equal([onlySystemFilter.Id, both.Id], ids);
+    }
+
+    [Theory]
     [InlineData("field")]
     [InlineData("excludedId")]
     public async Task FindAsync_WithSharedSystemFilterAndBeforeQueryHandler_DoesNotKeepTheConditionOfAnotherCall(string condition)
