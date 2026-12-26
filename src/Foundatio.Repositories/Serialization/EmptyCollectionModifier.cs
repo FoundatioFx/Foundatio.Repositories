@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Serialization.Metadata;
 
@@ -24,6 +25,7 @@ namespace Foundatio.Repositories.Serialization;
 /// <list type="number">
 ///   <item>If the value is <c>null</c>, the property is omitted.</item>
 ///   <item>If the value implements <see cref="ICollection"/>, the <c>Count</c> property is checked (O(1)).</item>
+///   <item>If the value is a class that implements <see cref="IReadOnlyCollection{T}"/> of a reference type, such as a <c>HashSet&lt;string&gt;</c>, its <c>Count</c> is checked.</item>
 ///   <item>Otherwise, <c>GetEnumerator().MoveNext()</c> probes for emptiness (one element advance).</item>
 /// </list>
 /// </remarks>
@@ -63,6 +65,11 @@ public static class EmptyCollectionModifier
 
         if (value is ICollection collection)
             return collection.Count > 0;
+
+        // IReadOnlyCollection<T> is covariant, so this matches a collection of any reference type, such as HashSet<string>.
+        // A struct keeps the enumerator: a default ArraySegment<T> has a count of 0 and throws when it is enumerated.
+        if (value is not ValueType && value is IReadOnlyCollection<object> references)
+            return references.Count > 0;
 
         if (value is not IEnumerable enumerable)
             return true;
