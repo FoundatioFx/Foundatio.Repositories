@@ -11,6 +11,7 @@ using Foundatio.Lock;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Utility;
@@ -108,7 +109,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
 
-        // Add a document and ensure it resumes from this document.
+        // Add a document and ensure it is copied as well.
         await version1Repository.AddAsync(EmployeeGenerator.Generate(ObjectId.GenerateNewId(DateTime.UtcNow.AddMinutes(1)).ToString()), o => o.ImmediateConsistency());
         await version2Index.ReindexAsync();
 
@@ -133,6 +134,87 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Equal(numberOfEmployeesToCreate + 1, countResponse.Count);
 
         Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WhenAnInterruptedReindexCopiedTheNewestDocument_CopiesTheOlderOnes(bool hasTimestampField)
+    {
+        // Arrange - Elasticsearch copies documents in no particular order, so the newest one can arrive first
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+
+        var oldest = GenerateEmployee("oldest", DateTime.UtcNow.AddDays(-2));
+        var newest = GenerateEmployee("newest", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, oldest);
+        await IndexAsync(version1Index.VersionedName, newest);
+        await IndexAsync(version2Index.VersionedName, newest);
+
+        var workItem = new ReindexWorkItem
+        {
+            OldIndex = version1Index.VersionedName,
+            NewIndex = version2Index.VersionedName,
+            Alias = version2Index.Name,
+            TimestampField = hasTimestampField ? version2Index.CreateReindexWorkItem(1).TimestampField : null
+        };
+
+        // Act
+        await new ElasticReindexer(_client, _serializer, _logger).ReindexAsync(workItem);
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("oldest", await GetEmployeeNameAsync(version2Index.VersionedName, oldest.Id));
+        Assert.Equal("newest", await GetEmployeeNameAsync(version2Index.VersionedName, newest.Id));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheAliasHasAlreadyMoved_KeepsBothIndexesAsTheyAre()
+    {
+        // Arrange - a queue can deliver the work item again after a crash that left the old index behind
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-2));
+        await IndexAsync(version1Index.VersionedName, employee);
+        await version2Index.ReindexAsync();
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+
+        var changedEmployee = GenerateEmployee("changed since", DateTime.UtcNow);
+        changedEmployee.Id = employee.Id;
+        await IndexAsync(version2Index.VersionedName, changedEmployee);
+
+        // Act
+        version2Index.DiscardIndexesOnReindex = true;
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        await reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1));
+
+        // Assert
+        Assert.Equal("changed since", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+        Assert.Equal("original", await GetEmployeeNameAsync(version1Index.VersionedName, employee.Id));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheNewVersionDeclaresTheAlias_StillCopiesTheDocuments()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2, idx => idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1)).Aliases(a => a.Add("employees", _ => { })));
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-2));
+        await IndexAsync(version1Index.VersionedName, employee);
+
+        // Act
+        await version2Index.ReindexAsync();
+
+        // Assert
+        Assert.Equal("original", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
     }
 
     [Fact]
@@ -1399,5 +1481,22 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         _logger.LogRequest(aliasCountResponse);
         Assert.True(aliasCountResponse.IsValidResponse);
         Assert.Equal(1, aliasCountResponse.Count);
+    }
+
+    private static Employee GenerateEmployee(string name, DateTime updatedUtc)
+    {
+        return EmployeeGenerator.Generate(ObjectId.GenerateNewId(updatedUtc).ToString(), name, createdUtc: updatedUtc, updatedUtc: updatedUtc);
+    }
+
+    private async Task IndexAsync(string index, Employee employee)
+    {
+        var response = await _client.IndexAsync(employee, d => d.Index(index).Id(employee.Id).Refresh(Refresh.True), TestCancellationToken);
+        Assert.True(response.IsValidResponse);
+    }
+
+    private async Task<string?> GetEmployeeNameAsync(string index, string id)
+    {
+        var response = await _client.GetAsync<Employee>(id, d => d.Index(index), TestCancellationToken);
+        return response.Source?.Name;
     }
 }

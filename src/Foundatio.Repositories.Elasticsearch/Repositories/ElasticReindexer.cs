@@ -14,6 +14,7 @@ using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
+using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Utility;
 using Foundatio.Resilience;
@@ -99,6 +100,15 @@ public class ElasticReindexer
         });
 
         _logger.LogInformation("Received reindex work item for {OldIndex} -> {NewIndex}", workItem.OldIndex, workItem.NewIndex);
+
+        // Documents may have changed in the new index since the alias moved, and copying everything again would replace them.
+        if (!workItem.StartUtc.HasValue && await HasAliasMovedAsync(workItem).AnyContext())
+        {
+            _logger.LogWarning("Not reindexing {OldIndex} -> {NewIndex} because alias {Alias} has already moved. If the old index still exists, compare both before you delete it", workItem.OldIndex, workItem.NewIndex, workItem.Alias);
+            await progressCallbackAsync(100, "Alias has already moved").AnyContext();
+            return;
+        }
+
         var startTime = _timeProvider.GetUtcNow().UtcDateTime.AddSeconds(-1);
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 90, workItem.StartUtc).AnyContext();
@@ -240,7 +250,7 @@ public class ElasticReindexer
 
     private async Task<ReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress = 0, int endProgress = 100, DateTime? startTime = null, CancellationToken cancellationToken = default)
     {
-        var query = await GetResumeQueryAsync(workItem.NewIndex, workItem.TimestampField, startTime).AnyContext();
+        var query = startTime.HasValue ? CreateRangeQuery(workItem.TimestampField, startTime.Value) : null;
 
         var result = await _resiliencePolicy.ExecuteAsync(async ct =>
         {
@@ -550,80 +560,38 @@ public class ElasticReindexer
         return [];
     }
 
-    private async Task<Query?> GetResumeQueryAsync(string newIndex, string? timestampField, DateTime? startTime)
+    /// <summary>
+    /// Returns true if only the new index has the alias. Before the reindex both have it if the new version declares it.
+    /// </summary>
+    private async Task<bool> HasAliasMovedAsync(ReindexWorkItem workItem)
     {
-        var descriptor = new QueryDescriptor<object>();
-        if (startTime.HasValue)
-            return CreateRangeQuery(descriptor, timestampField, startTime);
+        if (String.IsNullOrEmpty(workItem.Alias))
+            return false;
 
-        var startingPoint = await GetResumeStartingPointAsync(newIndex, timestampField ?? ID_FIELD).AnyContext();
-        if (startingPoint.HasValue)
-            return CreateRangeQuery(descriptor, timestampField, startingPoint);
+        var response = await _client.Indices.GetAliasAsync(d => d.Name(workItem.Alias)).AnyContext();
+        _logger.LogRequest(response);
 
-        // Return null when no query is needed - reindexing all documents
-        return null;
+        if (response.ApiCallDetails is { HttpStatusCode: 404 })
+            return false;
+
+        if (!response.IsValidResponse)
+            throw new RepositoryException(response.GetErrorMessage($"Error checking if alias {workItem.Alias} has moved"), response.OriginalException());
+
+#if ELASTICSEARCH9
+        var indexes = response.Aliases;
+#else
+        var indexes = response.Values;
+#endif
+        return indexes is not null && indexes.ContainsKey(workItem.NewIndex) && !indexes.ContainsKey(workItem.OldIndex);
     }
 
-    private Query? CreateRangeQuery(QueryDescriptor<object> descriptor, string? timestampField, DateTime? startTime)
+    private Query CreateRangeQuery(string? timestampField, DateTime start)
     {
-        if (!startTime.HasValue)
-            return descriptor;
-
-        var start = startTime.Value;
-
+        var descriptor = new QueryDescriptor<object>();
         if (!String.IsNullOrEmpty(timestampField))
             return descriptor.Range(dr => dr.Date(drr => drr.Field(timestampField).Gte(start)));
 
         return descriptor.Range(dr => dr.Term(tr => tr.Field(ID_FIELD).Gte(ObjectId.GenerateNewId(start).ToString())));
-    }
-
-    private async Task<DateTime?> GetResumeStartingPointAsync(string newIndex, string timestampField)
-    {
-        var newestDocumentResponse = await _client.SearchAsync<IDictionary<string, object>>(d => d
-            .Indices(newIndex)
-            .Sort(s => s.Field(timestampField, fs => fs.Order(SortOrder.Desc)))
-            .DocvalueFields(new FieldAndFormat[] { new() { Field = timestampField } })
-            .Source(new SourceConfig(false))
-            .Size(1)
-        ).AnyContext();
-
-        _logger.LogRequest(newestDocumentResponse);
-        if (!newestDocumentResponse.IsValidResponse || !newestDocumentResponse.Documents.Any())
-            return null;
-
-        var doc = newestDocumentResponse.Hits.FirstOrDefault();
-        if (doc == null)
-            return null;
-
-        if (timestampField == ID_FIELD)
-        {
-            if (!ObjectId.TryParse(doc.Id, out var objectId))
-                return null;
-
-            return objectId.CreationTime;
-        }
-
-        var value = doc.Fields?[timestampField];
-        if (value == null)
-            return null;
-
-        if (value is not JsonElement jsonElement)
-            return null;
-
-        var target = jsonElement;
-        if (jsonElement.ValueKind == JsonValueKind.Array)
-        {
-            if (jsonElement.GetArrayLength() == 0)
-                return null;
-            target = jsonElement[0];
-        }
-
-        if (target.TryGetDateTime(out var dateTime))
-            return dateTime;
-        if (target.ValueKind == JsonValueKind.String && DateTime.TryParse(target.GetString(), out dateTime))
-            return dateTime;
-
-        return null;
     }
 
     private enum SampleIdStatus { Found, Empty, Failed }
