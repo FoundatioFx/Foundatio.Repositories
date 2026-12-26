@@ -1824,6 +1824,46 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.False(HasConfigureIndexesCacheMarker());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeleteAsync_WhenTheNameIsAnAlias_ThrowsAndKeepsTheIndex(bool isVersioned)
+    {
+        // Arrange
+        string name = $"alias-{Guid.NewGuid():N}";
+        using var index = isVersioned ? new VersionedIndex(_configuration, name) : new Elasticsearch.Configuration.Index(_configuration, name);
+        string alias = isVersioned ? $"{name}-v1" : name;
+        string physicalIndex = $"renamed-{alias}";
+        await using AsyncDisposableAction _ = new(() => DeleteWildcardIndicesAsync(physicalIndex));
+        var createResponse = await _client.Indices.CreateAsync(physicalIndex, i => i.AddAlias(alias), TestCancellationToken);
+        Assert.True(createResponse.IsValidResponse, createResponse.DebugInformation);
+
+        // Act
+        await Assert.ThrowsAsync<RepositoryException>(() => index.DeleteAsync());
+
+        // Assert
+        var existsResponse = await _client.Indices.ExistsAsync(physicalIndex, TestCancellationToken);
+        Assert.True(existsResponse.Exists);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_WhenOnlyTheErrorIndexExists_DeletesIt()
+    {
+        // Arrange
+        string name = $"deleted-{Guid.NewGuid():N}";
+        using var index = new VersionedIndex(_configuration, name);
+        await using AsyncDisposableAction _ = new(() => DeleteWildcardIndicesAsync($"{name}-v1-error"));
+        var createResponse = await _client.Indices.CreateAsync($"{name}-v1-error", TestCancellationToken);
+        Assert.True(createResponse.IsValidResponse, createResponse.DebugInformation);
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        var existsResponse = await _client.Indices.ExistsAsync($"{name}-v1-error", TestCancellationToken);
+        Assert.False(existsResponse.Exists);
+    }
+
     [Fact]
     public async Task DeleteIndexesAsync_WhenMarkerExists_ClearsMarker()
     {

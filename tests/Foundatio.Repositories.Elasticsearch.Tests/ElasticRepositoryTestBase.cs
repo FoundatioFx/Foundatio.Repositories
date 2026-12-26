@@ -58,8 +58,9 @@ public abstract class ElasticRepositoryTestBase : TestWithLoggingBase
         _logger.LogInformation("Starting remove data");
 
         await _workItemQueue.DeleteQueueAsync();
-        await _configuration.DeleteIndexesAsync();
+        // A test can leave a versioned index behind whose alias is the name of a configured index.
         await DeleteWildcardIndicesAsync("employee*");
+        await _configuration.DeleteIndexesAsync();
         if (configureIndexes)
             await _configuration.ConfigureIndexesAsync(null, false);
 

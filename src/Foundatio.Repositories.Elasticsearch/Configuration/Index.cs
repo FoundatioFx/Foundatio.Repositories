@@ -332,7 +332,7 @@ public class Index : IIndex, IHaveLogger
             }
             else
             {
-                indexNames.Add(name);
+                await DeleteIndexByNameAsync(name).AnyContext();
             }
         }
 
@@ -355,6 +355,20 @@ public class Index : IIndex, IHaveLogger
             _logger.LogErrorRequest(response, "Error deleting the index {Indexes}", String.Join(",", batch));
             throw new RepositoryException(response.GetErrorMessage($"Error deleting the index {String.Join(",", batch)}"), response.OriginalException());
         }
+    }
+
+    private async Task DeleteIndexByNameAsync(string name)
+    {
+        // With ignore_unavailable, Elasticsearch skips an alias and reports success. Without it, the request fails.
+        var response = await Configuration.Client.Indices.DeleteAsync(Indices.Parse(name)).AnyContext();
+        if (response.IsValidResponse || response.ApiCallDetails.HttpStatusCode is 404)
+        {
+            _logger.LogRequest(response);
+            return;
+        }
+
+        _logger.LogErrorRequest(response, "Error deleting the index {Index}", name);
+        throw new RepositoryException(response.GetErrorMessage($"Error deleting the index {name}"), response.OriginalException());
     }
 
     protected async Task<bool> IndexExistsAsync(string name)

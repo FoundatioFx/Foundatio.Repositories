@@ -24,6 +24,9 @@ public interface IIndex : IDisposable
     Task ConfigureAsync();
     Task EnsureIndexAsync(object? target);
     Task MaintainAsync(bool includeOptionalTasks = true);
+
+    /// <summary>Deletes the index from Elasticsearch. Does nothing if it doesn't exist.</summary>
+    /// <exception cref="Foundatio.Repositories.Exceptions.RepositoryException">The name of the index is an alias, or Elasticsearch rejected the request.</exception>
     Task DeleteAsync();
     Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null);
     string CreateDocumentId(object document);
