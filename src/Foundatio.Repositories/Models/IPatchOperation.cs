@@ -142,7 +142,7 @@ public class JsonPatch : IPatchOperation
 /// </summary>
 /// <remarks>
 /// Elasticsearch does not automatically detect noops for script updates.
-/// To signal a no-op, the script must explicitly set <c>ctx.op = 'none'</c>.
+/// To signal a no-op, the script must explicitly set <c>ctx.op = 'noop'</c>.
 /// Painless uses <c>==</c> for equality (Java-style); <c>===</c> is not valid.
 /// <para><b>Cache invalidation:</b> Uses ID-based invalidation only. Scripts execute
 /// server-side and do not return the modified document to the client.</para>
