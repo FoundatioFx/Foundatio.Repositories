@@ -137,6 +137,8 @@ Single-doc read/write routing targets the **unversioned dated alias**, so the ph
 
 Schema versions are unrelated to the Elasticsearch version that created an index. To find indexes that must be reindexed before an Elasticsearch major upgrade, call `configuration.GetIndexCompatibilityAsync()`. It throws if the credentials cannot see all of them. It includes every index behind the alias with the configured name, but raising the schema version does not recreate one with a name the library did not choose, such as `employees-restored`; see `docs/guide/index-management.md` → "Check Indexes Before an Elasticsearch Major Upgrade".
 
+To recreate a versioned, daily, or monthly index for the new major, raise `version` by one and call `ReindexAsync()` with writers stopped. Use the Upgrade Assistant only where the version cannot be raised: `Index<T>` and the `AddCustomFieldIndex` index, and never remove the alias it leaves under the original name. Do not use it for the other index types: later schema upgrades and retention skip the `reindexed-v{major}-` names it creates. Steps: `docs/guide/index-management.md` → "Recreate Indexes Before an Elasticsearch Major Upgrade".
+
 ### How Versioned Indexes Work
 
 1. Each version creates a separate index (`employees-v1`, `employees-v2`)
