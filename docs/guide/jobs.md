@@ -35,6 +35,8 @@ public class MaintainIndexesJob : IJob
 - Delete expired indexes (if `DiscardExpiredIndexes` is true)
 - Ensure index consistency
 
+**Result:** when the job can't acquire its lock, usually because another instance is running the maintenance, the run is cancelled and not reported as a success.
+
 **Usage:**
 
 ```csharp
@@ -167,6 +169,8 @@ public class CleanupIndexesJob : IJob
     }
 }
 ```
+
+`CleanupIndexesJob` returns a failed result when the indexes can't be listed or an index can't be deleted. It tries the other indexes first, and an index that is already gone counts as deleted. `OnCompleted` receives the indexes this run deleted. If the job can't acquire the lock for an index and nothing failed, the result is cancelled. A run that finds nothing to delete succeeds.
 
 Both cleanup jobs stop when the host shuts down. The run ends as cancelled, no further deletes are sent, and `OnIndexDeleteFailure`, `OnSnapshotDeleteFailure` and `OnCompleted` aren't called for it. A delete that times out is still a failed delete, and the cleanup continues with the next one.
 
@@ -626,10 +630,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
         cancellationToken);
 
     if (lockHandle == null)
-    {
-        _logger.LogInformation("Could not acquire lock, another instance is running");
-        return JobResult.Success;
-    }
+        return JobResult.CancelledWithMessage("Could not acquire lock, another instance is running");
 
     await DoMaintenanceAsync(cancellationToken);
     return JobResult.Success;
@@ -667,7 +668,7 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 
 ```csharp
 await using var lockHandle = await _lockProvider.AcquireAsync("job-name");
-if (lockHandle == null) return JobResult.Success;
+if (lockHandle == null) return JobResult.CancelledWithMessage("Another instance is running");
 ```
 
 ### 2. Handle Cancellation
