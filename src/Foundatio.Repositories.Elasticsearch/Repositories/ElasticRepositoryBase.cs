@@ -16,6 +16,7 @@ using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Queries.Builders;
+using Foundatio.Repositories.Elasticsearch.Utility;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Models;
@@ -2369,7 +2370,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // Date tracking is appended AFTER the user's script. This is safe for noop detection
         // because ES evaluates ctx.op after the entire script executes — if the user set
         // ctx.op = 'none', the write is skipped regardless of source modifications.
-        return new ScriptPatch($"{script.Script} {scriptSuffix}") { Params = patchParams };
+        return new ScriptPatch(PainlessScript.Append(script.Script, scriptSuffix)) { Params = patchParams };
     }
 
     /// <summary>

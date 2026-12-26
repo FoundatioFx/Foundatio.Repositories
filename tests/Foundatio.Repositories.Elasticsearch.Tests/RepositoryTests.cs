@@ -966,6 +966,31 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(storedUpdatedUtc, employee.UpdatedUtc);
     }
 
+    [Theory]
+    [InlineData("ctx._source.name = 'Patched'")]
+    [InlineData("ctx._source.name = 'Patched' // rename")]
+    [InlineData("ctx._source.name = 'Patched'; // rename")]
+    [InlineData("ctx._source.name = 'Patched'; /* rename */")]
+    [InlineData("if (ctx._source.name != 'Patched') { ctx._source.name = 'Patched' }")]
+    [InlineData("if (ctx._source.name =~ /https?:\\/\\//) { return; } ctx._source.name = /\\/\\//.matcher('Patched').replaceAll('');")]
+    public async Task ScriptPatchAsync_WithAnyScriptEnding_SetsUpdatedUtc(string script)
+    {
+        // Arrange
+        var createdUtc = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        _configuration.TimeProvider = new FakeTimeProvider(createdUtc);
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default);
+        _configuration.TimeProvider = new FakeTimeProvider(createdUtc.AddMinutes(5));
+
+        // Act
+        bool modified = await _employeeRepository.PatchAsync(employee.Id, new ScriptPatch(script));
+
+        // Assert
+        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.True(modified);
+        Assert.Equal("Patched", employee?.Name);
+        Assert.Equal(createdUtc.AddMinutes(5), employee?.UpdatedUtc);
+    }
+
     [Fact]
     public async Task PartialPatchAsync_WithNameChange_SetsUpdatedUtcAndPreservesCreatedUtc()
     {
