@@ -4,12 +4,15 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.AsyncEx;
 using Foundatio.Caching;
+using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Options;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
@@ -3130,6 +3133,70 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(5, results.Total);
         foreach (var hit in results.Hits)
             Assert.NotNull(hit.Document);
+    }
+
+    [Theory]
+    [InlineData("field")]
+    [InlineData("distance")]
+    [InlineData("script")]
+    public async Task BatchProcessAsync_WithSearchBefore_ProcessesEachEarlierDocumentOnce(string sortType)
+    {
+        // Arrange
+        var query = await AddEmployeesSortedByAgeAsync(8, sortType);
+        string? beforeSixth = await GetTokenBeforeAsync(query, 6);
+        var ages = new List<int>();
+
+        // Act
+        // Stop after more documents than there are, because paging back and forth would never end.
+        await _employeeRepository.BatchProcessAsync(query, results =>
+        {
+            ages.AddRange(results.Documents.Select(e => e.Age));
+            return Task.FromResult(ages.Count <= 8);
+        }, new CommandOptions<Employee>().PageLimit(2).SearchBeforeToken(beforeSixth, _serializer));
+
+        // Assert
+        Assert.Equal([4, 5, 2, 3, 1], ages);
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithSearchBeforeAndDistanceSort_KeepsLaterDocuments()
+    {
+        // Arrange
+        var query = await AddEmployeesSortedByAgeAsync(8, "distance");
+        string? beforeSixth = await GetTokenBeforeAsync(query, 6);
+
+        // Without a listener, the documents are deleted by query instead of page by page.
+        using var _ = _employeeRepository.DocumentsRemoved.AddHandler((_, _) => Task.CompletedTask);
+
+        // Act
+        await _employeeRepository.RemoveAllAsync(query, new CommandOptions<Employee>().PageLimit(2).SearchBeforeToken(beforeSixth, _serializer).ImmediateConsistency());
+
+        // Assert
+        var remaining = await _employeeRepository.GetAllAsync();
+        Assert.Equal([6, 7, 8], remaining.Documents.Select(e => e.Age).Order());
+    }
+
+    private async Task<IRepositoryQuery<Employee>> AddEmployeesSortedByAgeAsync(int count, string sortType)
+    {
+        await _employeeRepository.AddAsync(Enumerable.Range(1, count).Select(i => EmployeeGenerator.Generate(age: i, location: $"0,{i}")).ToList(), o => o.ImmediateConsistency());
+
+        var query = new RepositoryQuery<Employee>();
+        if (sortType is "field")
+            return query.SortAscending(e => e.Age);
+
+        SortOptions sort = sortType is "distance"
+            ? new GeoDistanceSort { Field = "location", Location = [GeoLocation.Text("0,0")] }
+            : new ScriptSort { Type = ScriptSortType.Number, Script = new Script { Source = "doc['age'].value" } };
+        return query.AddCollectionOptionValue<IRepositoryQuery<Employee>, SortOptions>(SortQueryExtensions.SortsKey, sort);
+    }
+
+    private async Task<string?> GetTokenBeforeAsync(IRepositoryQuery<Employee> query, int age)
+    {
+        var results = await _employeeRepository.FindAsync(query, new CommandOptions<Employee>().PageLimit(age - 1).SearchAfterPaging());
+        Assert.True(await results.NextPageAsync());
+        Assert.Equal(age, results.Documents.First().Age);
+
+        return results.GetSearchBeforeToken();
     }
 
     [Fact]
