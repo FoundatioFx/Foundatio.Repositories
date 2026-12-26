@@ -355,23 +355,47 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 query.ExcludedId(deletedIds.Value);
         }
 
-        var systemFilter = query.GetSystemFilter();
-        if (systemFilter != null)
+        var systemQuery = query.GetSystemFilter()?.GetQuery();
+        IRepositoryQuery? callerQuery = null;
+        if (systemQuery is not null)
         {
-            var systemQuery = systemFilter.GetQuery();
-
             // Merging replaces options that both queries set, so keep the caller's conditions to apply them as well.
             // The query of a next page already has them.
-            if (query.GetCallerQuery() is null && systemQuery.Values.Any(o => query.Values.Contains(o.Key) && !ReferenceEquals(query.Values.Get<object>(o.Key), o.Value)))
-                query.BuildOption(QueryExpressionsExtensions.CallerQueryKey, query.Clone());
+            callerQuery = query.GetCallerQuery();
+            if (callerQuery is null && systemQuery.Values.Any(o => query.Values.Contains(o.Key) && !ReferenceEquals(query.Values.Get<object>(o.Key), o.Value)))
+                callerQuery = query.Clone();
 
             query.MergeFrom(systemQuery);
         }
 
-        if (BeforeQuery == null || !BeforeQuery.HasHandlers)
-            return;
+        if (BeforeQuery is { HasHandlers: true })
+            await BeforeQuery.InvokeAsync(this, new BeforeQueryEventArgs<T>(query, options, this, resultType)).AnyContext();
 
-        await BeforeQuery.InvokeAsync(this, new BeforeQueryEventArgs<T>(query, options, this, resultType)).AnyContext();
+        if (systemQuery is not null && callerQuery is not null)
+            query.BuildOption(QueryExpressionsExtensions.CallerQueryKey, RestoreReplacedOptions(query, callerQuery, systemQuery));
+    }
+
+    /// <summary>Gets the query with the caller's options instead of the ones of the system filter. Other options keep the changes of BeforeQuery handlers.</summary>
+    private static IRepositoryQuery RestoreReplacedOptions(IRepositoryQuery query, IRepositoryQuery callerQuery, IRepositoryQuery systemQuery)
+    {
+        var result = query.Clone();
+        result.Values.Remove(QueryExpressionsExtensions.CallerQueryKey);
+        foreach (var option in systemQuery.Values)
+        {
+            if (callerQuery.Values.Get<object>(option.Key) is { } value)
+                result.Values.Set(option.Key, value);
+            else
+                result.Values.Remove(option.Key);
+        }
+
+        // The query itself still has the expressions that were not replaced, so don't parse them twice.
+        if (!systemQuery.Values.Contains(QueryExpressionsExtensions.FilterKey))
+            result.FilterExpression(null);
+        if (!systemQuery.Values.Contains(QueryExpressionsExtensions.SearchKey))
+            result.SearchExpression(null);
+
+        // These don't select documents.
+        return result.SortExpression(null).AggregationsExpression(null);
     }
 
     public AsyncEvent<AfterQueryEventArgs<T>> AfterQuery { get; } = new AsyncEvent<AfterQueryEventArgs<T>>();
