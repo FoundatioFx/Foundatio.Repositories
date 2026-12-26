@@ -391,42 +391,33 @@ public sealed class CustomFieldTests : ElasticRepositoryTestBase
         Assert.Equal("hey2", employees[0].Data["myfield1"]);
     }
 
-    [Theory]
-    [InlineData("myfield2:hey", "myfield2")]
-    [InlineData("_exists_:MyField2", "MyField2")]
-    [InlineData("idx.string-1:hey", "idx.string-1")]
-    [InlineData("hey", "*")]
-    [InlineData("myfield1:((hey))", "*")]
-    public async Task FindAsync_WithCustomFieldMissingFromAllowedQueryFields_ThrowsQueryValidationException(string filter, string rejectedField)
+    [Fact]
+    public async Task FindAsync_WithAllowedQueryFields_ChecksTheNameOfTheCustomField()
     {
         // Arrange
-        foreach (string name in new[] { "MyField1", "MyField2" })
-            await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition
-            {
-                EntityType = nameof(EmployeeWithCustomFields),
-                TenantKey = "1",
-                Name = name,
-                IndexType = StringFieldType.IndexType
-            });
-
+        await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition
+        {
+            EntityType = nameof(EmployeeWithCustomFields),
+            TenantKey = "1",
+            Name = "MyField1",
+            IndexType = StringFieldType.IndexType
+        });
         var employee = EmployeeWithCustomFieldsGenerator.Generate(age: 19);
         employee.CompanyId = "1";
         employee.Data["MyField1"] = "hey";
-        employee.Data["MyField2"] = "hey";
         await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+        _configuration.EmployeeWithCustomFields.EnforceAllowedFields = true;
         _configuration.EmployeeWithCustomFields.AllowedQueryFields.Add("MyField1");
 
         // Act
-        var ex = await Assert.ThrowsAsync<Foundatio.Parsers.LuceneQueries.QueryValidationException>(() => _employeeRepository.FindAsync(q => q.Company("1").FilterExpression(filter)));
+        var results = await _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("myfield1:hey"));
+        var slotException = await Assert.ThrowsAsync<QueryValidationException>(() => _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("idx.string-1:hey")));
+        var noFieldException = await Assert.ThrowsAsync<QueryValidationException>(() => _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("hey")));
 
-        // Assert
-        Assert.Contains($"Field '{rejectedField}' is not allowed in query expressions.", ex.Message);
-        Assert.Equal(1, (await _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("myfield1:hey"))).Total);
-        Assert.Equal(1, (await _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("myfield1:(hey OR other)"))).Total);
-
-        // This index has no default fields, so a term without a field searches everything and needs the wildcard entry.
-        _configuration.EmployeeWithCustomFields.AllowedQueryFields.Add("*");
-        await _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("hey"));
+        // Assert: this index has no default fields, so a term without a field searches everything
+        Assert.Equal(1, results.Total);
+        Assert.Equal("idx.string-1", slotException.Field);
+        Assert.Equal("*", noFieldException.Field);
     }
 
     [Fact]

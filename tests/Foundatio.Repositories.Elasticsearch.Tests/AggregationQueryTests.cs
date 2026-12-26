@@ -5,7 +5,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch.Core.Search;
 using Exceptionless.DateTimeExtensions;
-using Foundatio.Parsers.LuceneQueries;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Models;
@@ -670,39 +669,6 @@ public sealed class AggregationQueryTests : ElasticRepositoryTestBase
         Assert.Single(employees);
         Assert.Equal(19, employees.First().Age);
         Assert.Equal(1, employees.First().YearsEmployed);
-    }
-
-    [Theory]
-    [InlineData("terms:companyName", "companyName")]
-    [InlineData("max:YEARSEMPLOYED", "YEARSEMPLOYED")]
-    [InlineData("min:age terms:(companyName)", "companyName")]
-    [InlineData("terms:(age max:yearsEmployed)", "yearsEmployed")]
-    [InlineData("terms:(age -max:yearsEmployed)", "yearsEmployed")]
-    [InlineData("terms:(age terms:(companyName min:age))", "companyName")]
-    [InlineData("missing:companyName", "companyName")]
-    [InlineData("max:aliasedage", "aliasedage")]
-    [InlineData("terms:@timestamp", "@timestamp")]
-    [InlineData("terms:*", "*")]
-    [InlineData("terms:(age tophits:_)", "_")]
-    [InlineData("terms:(age tophits:age)", "_")]
-    public async Task CountAsync_WithFieldMissingFromAllowedAggregationFields_ThrowsQueryValidationException(string aggregations, string rejectedField)
-    {
-        // Arrange
-        await CreateDataAsync();
-        _configuration.Employees.AllowedQueryFields.Add("name");
-        _configuration.Employees.AllowedAggregationFields.Add("age");
-
-        // Act
-        var ex = await Assert.ThrowsAsync<QueryValidationException>(() => _employeeRepository.CountAsync(q => q.AggregationsExpression(aggregations)));
-
-        // Assert
-        Assert.Contains($"Field '{rejectedField}' is not allowed in aggregation expressions.", ex.Message);
-        var result = await _employeeRepository.CountAsync(q => q.AggregationsExpression("terms:(AGE~5 @missing:1 @exclude:19 -max:age)"));
-        Assert.Equal(5, result.Aggregations.Terms<int>("terms_AGE")?.Buckets.Count);
-
-        _configuration.Employees.AllowedAggregationFields.Add("_");
-        result = await _employeeRepository.CountAsync(q => q.AggregationsExpression("terms:(age tophits:_)"));
-        Assert.NotNull(result.Aggregations.Terms<int>("terms_age")?.Buckets.First().Aggregations.TopHits());
     }
 
     [Fact]

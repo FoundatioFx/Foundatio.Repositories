@@ -1,9 +1,9 @@
 using System.Threading.Tasks;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Exceptions;
 using Microsoft.Extensions.Logging;
 using Xunit;
-using ParserQueryValidationException = Foundatio.Parsers.LuceneQueries.QueryValidationException;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
 
@@ -167,12 +167,13 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         // Arrange
         var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
         var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        _configuration.ParentChild.EnforceAllowedFields = true;
         _configuration.ParentChild.AllowedQueryFields.Add("id");
 
         // Act & Assert
         Assert.Equal(1, (await _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression("id:" + child.Id)))).Total);
-        await Assert.ThrowsAsync<ParserQueryValidationException>(() => _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression("parentId:" + parent.Id))));
-        await Assert.ThrowsAsync<ParserQueryValidationException>(() => _childRepository.FindAsync(q => q.ParentQuery(new RepositoryQuery<Parent>().FilterExpression("createdUtc:>2020-01-01"))));
+        await Assert.ThrowsAsync<QueryValidationException>(() => _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression("parentId:" + parent.Id))));
+        await Assert.ThrowsAsync<QueryValidationException>(() => _childRepository.FindAsync(q => q.ParentQuery(new RepositoryQuery<Parent>().FilterExpression("createdUtc:>2020-01-01"))));
     }
 
     [Fact]
@@ -181,6 +182,7 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         // Arrange
         await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
         var child = await _childRepository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+        _configuration.ParentChild.EnforceAllowedFields = true;
         _configuration.ParentChild.AllowedQueryFields.Add("id");
         const string expression = "createdUtc:>2020-01-01";
         var parentQuery = new RepositoryQuery<Parent>().FilterExpression(expression);
@@ -192,7 +194,7 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         Assert.Equal(1, (await _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression("id:" + child.Id)).SystemFilter(new RepositoryQuery<Parent>().ChildQuery(childQuery)))).Total);
 
         // A system filter does not open up the child and parent queries of the same query.
-        await Assert.ThrowsAsync<ParserQueryValidationException>(() => _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression(expression)).SystemFilter(new RepositoryQuery<Parent>().ChildQuery(childQuery))));
-        await Assert.ThrowsAsync<ParserQueryValidationException>(() => _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression(expression)).SystemFilter(new RepositoryQuery<Parent>().FilterExpression(expression))));
+        await Assert.ThrowsAsync<QueryValidationException>(() => _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression(expression)).SystemFilter(new RepositoryQuery<Parent>().ChildQuery(childQuery))));
+        await Assert.ThrowsAsync<QueryValidationException>(() => _parentRepository.FindAsync(q => q.ChildQuery(new RepositoryQuery<Child>().FilterExpression(expression)).SystemFilter(new RepositoryQuery<Parent>().FilterExpression(expression))));
     }
 }

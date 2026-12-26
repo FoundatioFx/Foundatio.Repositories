@@ -442,8 +442,10 @@ public EmployeeIndex(IElasticConfiguration configuration) : base(configuration, 
 }
 ```
 
-An empty set allows every field. With a non-empty set, an expression that uses another field throws
-`Foundatio.Parsers.LuceneQueries.QueryValidationException` naming the field.
+An empty set allows every field. With a non-empty set, an expression that uses another field logs one warning per list
+and field. Set `EnforceAllowedFields = true` on the index to throw
+`Foundatio.Repositories.Exceptions.QueryValidationException` instead (`Field` has the name); the next major version does
+so by default. Without it, the lists restrict nothing.
 
 - Names are matched as written in the expression (case-insensitive), before alias, field resolver, and custom field
   resolution. Aliases, nested fields, and sub-fields need their own entries; no wildcard patterns.

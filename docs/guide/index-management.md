@@ -300,10 +300,15 @@ public EmployeeIndex(IElasticConfiguration configuration) : base(configuration, 
     AllowedQueryFields.UnionWith(["name", "age"]);      // FilterExpression and SearchExpression
     AllowedAggregationFields.UnionWith(["age"]);        // AggregationsExpression
     AllowedSortFields.UnionWith(["age"]);               // SortExpression
+    EnforceAllowedFields = true;
 }
 ```
 
-An expression that uses any other field fails with the `QueryValidationException` from `Foundatio.Parsers.LuceneQueries`, which names the field. An empty set, the default, allows every field.
+With `EnforceAllowedFields`, an expression that uses any other field fails with a `QueryValidationException` from `Foundatio.Repositories.Exceptions`, and its `Field` property has the name. No request is sent. An empty set, the default, allows every field.
+
+::: warning
+Without `EnforceAllowedFields`, the lists restrict nothing: each field that is missing from a list logs one warning (up to 1,000 per index), and the expression runs. Use this to complete the lists of an existing application before you turn the switch on. The next major version turns it on by default.
+:::
 
 - List names as expressions write them (case is ignored, so two fields that differ only in case are both allowed). Aliases, custom fields, nested fields, and sub-fields such as `name.keyword` each need their own entry; wildcard patterns are not supported.
 - A term without a field needs every default field of the query parser to be listed. Without default fields it searches all fields and needs `*`.
@@ -1221,6 +1226,7 @@ public class Index<T>
     public ISet<string> AllowedQueryFields { get; }        // see Allowed Fields in Expressions
     public ISet<string> AllowedAggregationFields { get; }
     public ISet<string> AllowedSortFields { get; }
+    public bool EnforceAllowedFields { get; set; }
     public bool HasMultipleIndexes { get; }
     public int BulkBatchSize { get; set; } = 1000;
     public int? ReindexBatchSize { get; set; }
