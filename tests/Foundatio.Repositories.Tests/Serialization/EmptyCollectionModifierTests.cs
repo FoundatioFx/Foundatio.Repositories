@@ -1,3 +1,5 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
@@ -186,6 +188,59 @@ public class EmptyCollectionModifierTests
         Assert.Equal("{\"Name\":\"test\",\"Items\":[\"x\",\"y\"]}", json);
     }
 
+    [Theory]
+    [MemberData(nameof(CollectionsWithoutNonGenericCount))]
+    public void Modify_CollectionWithoutNonGenericCount_OmitsPropertyOnlyWhenEmptyOrNull(object document, string expectedJson)
+    {
+        // Act
+        string json = JsonSerializer.Serialize(document, document.GetType(), _options);
+
+        // Assert
+        Assert.Equal(expectedJson, json);
+    }
+
+    [Fact]
+    public void Modify_DefaultArraySegment_ThrowsAsItDoesWithoutTheModifier()
+    {
+        // A default ArraySegment<T> has a count of 0 and throws when it is enumerated. Reading its count would hide that.
+        Assert.Throws<InvalidOperationException>(() => JsonSerializer.Serialize(new Model<ArraySegment<string>>(), _options));
+        Assert.Throws<InvalidOperationException>(() => JsonSerializer.Serialize(new Model<IReadOnlyList<string>> { Items = default(ArraySegment<string>) }, _options));
+    }
+
+    public static TheoryData<object, string> CollectionsWithoutNonGenericCount()
+    {
+        return new TheoryData<object, string>
+        {
+            // HashSet<T> has a Count, but not through the non-generic ICollection.
+            { new Model<HashSet<string>> { Items = [] }, """{"Name":"test"}""" },
+            { new Model<HashSet<string>> { Items = ["a", "b"] }, """{"Name":"test","Items":["a","b"]}""" },
+            { new Model<HashSet<string>> { Items = null! }, """{"Name":"test"}""" },
+            { new Model<HashSet<int>> { Items = [] }, """{"Name":"test"}""" },
+            { new Model<HashSet<int>> { Items = [1, 2] }, """{"Name":"test","Items":[1,2]}""" },
+            { new Model<HashSet<int>> { Items = null! }, """{"Name":"test"}""" },
+
+            // The property is declared as an interface and holds a set.
+            { new Model<IEnumerable<string>> { Items = new HashSet<string>() }, """{"Name":"test"}""" },
+            { new Model<IEnumerable<string>> { Items = new HashSet<string> { "a" } }, """{"Name":"test","Items":["a"]}""" },
+            { new Model<IReadOnlyCollection<string>> { Items = new HashSet<string>() }, """{"Name":"test"}""" },
+            { new Model<IReadOnlyCollection<string>> { Items = new HashSet<string> { "a" } }, """{"Name":"test","Items":["a"]}""" },
+
+            // A struct that is a collection.
+            { new Model<ArraySegment<string>> { Items = new ArraySegment<string>([]) }, """{"Name":"test"}""" },
+            { new Model<ArraySegment<string>> { Items = new ArraySegment<string>(["a"]) }, """{"Name":"test","Items":["a"]}""" },
+
+            // Only IReadOnlyCollection<T>.
+            { new Model<CountedSequence<string>> { Items = new CountedSequence<string>() }, """{"Name":"test"}""" },
+            { new Model<CountedSequence<string>> { Items = new CountedSequence<string>("a") }, """{"Name":"test","Items":["a"]}""" },
+
+            // No Count at all: only the enumerator can tell.
+            { new Model<Sequence<string>> { Items = new Sequence<string>() }, """{"Name":"test"}""" },
+            { new Model<Sequence<string>> { Items = new Sequence<string>("a") }, """{"Name":"test","Items":["a"]}""" },
+            { new Model<Sequence<int>> { Items = new Sequence<int>() }, """{"Name":"test"}""" },
+            { new Model<Sequence<int>> { Items = new Sequence<int>(1) }, """{"Name":"test","Items":[1]}""" }
+        };
+    }
+
     private static IEnumerable<string> YieldItems(params string[] values)
     {
         foreach (var v in values)
@@ -227,5 +282,39 @@ public class EmptyCollectionModifierTests
     {
         public string Name { get; set; } = null!;
         public IEnumerable<string> Items { get; set; } = null!;
+    }
+
+    private class Model<TCollection>
+    {
+        public string Name { get; set; } = "test";
+        public TCollection Items { get; set; } = default!;
+    }
+
+    private sealed class CountedSequence<T>(params T[] items) : IReadOnlyCollection<T>
+    {
+        public int Count => items.Length;
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            return ((IEnumerable<T>)items).GetEnumerator();
+        }
+
+        IEnumerator IEnumerable.GetEnumerator()
+        {
+            return GetEnumerator();
+        }
+    }
+
+    private sealed class Sequence<T>(params T[] items) : IEnumerable<T>
+    {
+        public IEnumerator<T> GetEnumerator()
+        {
+            return ((IEnumerable<T>)items).GetEnumerator();
+        }
+
+        IEnumerator IEnumerable.GetEnumerator()
+        {
+            return GetEnumerator();
+        }
     }
 }
