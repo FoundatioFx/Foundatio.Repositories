@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -195,7 +196,7 @@ public class ElasticUtility
     public async Task<bool> CreateSnapshotAsync(CreateSnapshotOptions options)
     {
         if (String.IsNullOrEmpty(options.Name))
-            options.Name = _timeProvider.GetUtcNow().UtcDateTime.ToString("'" + options.Repository + "-'yyyy-MM-dd-HH-mm");
+            options.Name = _timeProvider.GetUtcNow().UtcDateTime.ToString("'" + options.Repository + "-'yyyy-MM-dd-HH-mm", CultureInfo.InvariantCulture);
 
         bool repoExists = await SnapshotRepositoryExistsAsync(options.Repository).AnyContext();
         if (!repoExists)
