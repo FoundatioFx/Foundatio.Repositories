@@ -448,8 +448,10 @@ different shapes of the same data:
 - **Read path (`GetSettingsAsync`)** returns analysis nested under the `index` key, i.e.
   `response.Settings[name].Settings.Index.Analysis`. This is the canonical location for the *current* live
   state and is what the diff reads. The root `Settings.Analysis` is **not** populated on reads.
-- **Write path (create/update request)** uses the root `Settings.Analysis` shape (what your
-  `ConfigureIndex(...).Analysis(...)` builds). This is the *desired* state sent to Elasticsearch.
+- **Create request** uses the root `Settings.Analysis` shape (what your `ConfigureIndex(...).Analysis(...)`
+  builds). This is the *desired* state.
+- **Update request (`PutSettingsAsync`)** needs `Settings.Index.Analysis`. With the root shape Elasticsearch
+  returns `200` but ignores the components if the index has none of them yet. `UpdateIndexAsync` moves them.
 
 So the in-place diff compares desired root `Settings.Analysis` (from `ConfigureIndex`) against current
 `Settings.Index.Analysis` (from `GetSettingsAsync`). Reading the current set from the root `Settings.Analysis`
