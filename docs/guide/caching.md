@@ -109,6 +109,8 @@ var employee = await repository.GetByIdAsync(id,
     o => o.Cache().CacheExpiresIn(TimeSpan.FromMinutes(30)));
 ```
 
+Entries stored by document ID answer later reads of the complete document. Results of reads with `Include`, `Exclude`, `IncludeMask` or `ExcludeMask` are therefore only cached under a cache key, and never passed to an `AddDocumentsToCacheAsync` override. If your `ConfigureOptions` override adds a projection to every call, documents of that repository are not cached by ID. Use `AddDefaultExclude` for fields that every read should leave out.
+
 ### Cache Options
 
 ```csharp
@@ -473,7 +475,8 @@ protected virtual async Task AddDocumentsToCacheAsync(
     }
 
     // Don't add dirty read documents by ID - they may be out of sync
-    if (isDirtyRead)
+    // Don't add partial documents by ID - later reads expect complete ones
+    if (isDirtyRead || HasProjection(options))
         return;
 
     // Only cache by ID for real-time reads
