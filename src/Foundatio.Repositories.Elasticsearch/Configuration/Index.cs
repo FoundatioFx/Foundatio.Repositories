@@ -396,6 +396,19 @@ public class Index : IIndex, IHaveLogger
         return reindexer.ReindexAsync(reindexWorkItem, progressCallbackAsync);
     }
 
+    /// <summary>
+    /// Gets the Elasticsearch major version that created each physical index behind this index.
+    /// <see cref="IElasticConfiguration.GetIndexCompatibilityAsync" /> does the same for several indexes and describes what is included.
+    /// </summary>
+    public Task<IReadOnlyCollection<IndexCompatibilityInfo>> GetIndexCompatibilityAsync(CancellationToken cancellationToken = default)
+    {
+        return IndexCompatibilityReader.ReadAsync(Configuration.Client, [this], _logger, cancellationToken);
+    }
+
+    internal virtual string PhysicalIndexPattern => Name;
+
+    internal virtual bool IsPhysicalIndexName(string name) => String.Equals(name, Name, StringComparison.Ordinal);
+
     protected virtual string? GetTimeStampField()
     {
         return null;
