@@ -324,8 +324,8 @@ public sealed class CleanupJobTests : TestWithLoggingBase
     }
 
     /// <summary>
-    /// Lists three expired indexes, and the same expired snapshots in every repository. Like Elasticsearch, it deletes
-    /// no snapshot of a request if one of them is missing.
+    /// Lists three expired indexes, and the same expired snapshots and a current one in every repository. Like
+    /// Elasticsearch, it deletes no snapshot of a request if one of them is missing.
     /// </summary>
     private sealed class CleanupHandler : HttpMessageHandler
     {
@@ -372,8 +372,8 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             }
             else if (isSnapshotRequest)
             {
-                var snapshots = SnapshotNames.Select(s => $$"""{"snapshot":"{{s}}","uuid":"{{s}}","state":"SUCCESS","end_time":"{{SnapshotEndYear}}-01-01T00:00:00.000Z"}""");
-                content = $$"""{"snapshots":[{{String.Join(',', snapshots)}}],"total":{{SnapshotCount}},"remaining":0}""";
+                var snapshots = SnapshotNames.Select(s => ToJson(s, SnapshotEndYear)).Append(ToJson("snapshot-current", 2100));
+                content = $$"""{"snapshots":[{{String.Join(',', snapshots)}}],"total":{{SnapshotCount + 1}},"remaining":0}""";
             }
 
             // Without the error in the body the client takes a 404 for an answer.
@@ -387,6 +387,11 @@ public sealed class CleanupJobTests : TestWithLoggingBase
             };
             response.Headers.Add("X-Elastic-Product", "Elasticsearch");
             return response;
+        }
+
+        private static string ToJson(string snapshot, int endYear)
+        {
+            return $$"""{"snapshot":"{{snapshot}}","uuid":"{{snapshot}}","state":"SUCCESS","end_time":"{{endYear}}-01-01T00:00:00.000Z"}""";
         }
     }
 }
