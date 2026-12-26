@@ -555,6 +555,21 @@ Single-document `AddAsync`/`SaveAsync` aren't retried on 429/503 today. Patches 
 This resilience policy covers the initial reindex kickoff request. Once reindexing has started, progress is monitored by repeatedly polling the Elasticsearch task status API, which is a plain "did this succeed" response rather than a thrown exception — so it isn't covered by the policy above. That polling loop has its own dedicated exponential backoff (1 second, doubling up to a 30 second cap, with +/-25% jitter so concurrent reindex operations failing for the same reason don't retry in lockstep) on failure. See [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) for the scenario this protects against.
 :::
 
+### Writes Sent Twice
+
+When a write gets a 502, 503 or 504, or the connection drops before a response arrives, Elasticsearch may already have applied it. With several nodes, the Elasticsearch client still sends it again to the next one. The repository also repeats a `JsonPatch` or `ActionPatch` of a single document itself, even with one node. The second request can then:
+
+- **Apply a patch again.** A `ScriptPatch` like `ctx._source.count++` or an `ActionPatch` like `e => e.Count++` counts twice. No exception is thrown.
+- **Conflict with the first request.** `SaveAsync` of an `IVersioned` entity throws `VersionConflictDocumentException`, and `AddAsync` throws `DuplicateDocumentException`, although the document was written.
+- **Hide a change.** `PatchAsync` with a `PartialPatch` returns `false`, because the second request changes nothing. The repository then sends no change notification and keeps the old document in the cache.
+
+What you can do:
+
+- Write patches that can safely run twice: set a value instead of incrementing it, or store an ID of the operation in the document and [skip the update](/guide/patch-operations#script-noop-example) when it's already there.
+- After one of these exceptions, read the document again with `o.Cache(false)` before you repeat the write. It may already contain your change.
+
+Setting `MaximumRetries(0)` in `ConfigureSettings` doesn't prevent this with Elastic.Transport 1.1.0.
+
 ## Aggregation Warnings
 
 ### doc_count_error_upper_bound Warning
