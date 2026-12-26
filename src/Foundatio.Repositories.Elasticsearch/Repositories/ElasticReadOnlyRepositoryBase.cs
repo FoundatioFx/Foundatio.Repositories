@@ -137,7 +137,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         var findHit = response.Found ? response.ToFindHit() : null;
 
         if (IsCacheEnabled && options.ShouldUseCache())
-            await AddDocumentsToCacheAsync(findHit ?? new FindHit<T>(id, null, 0), options, false).AnyContext();
+            await CacheReadAsync([findHit ?? new FindHit<T>(id, null, 0)], options, HasProjection(options), false).AnyContext();
 
         var doc = findHit?.Document;
         return ShouldReturnDocument(doc, options) ? doc : null;
@@ -224,7 +224,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             foreach (var id in itemsToFind)
                 hits.Add(new FindHit<T>(id, null, 0));
 
-            await AddDocumentsToCacheAsync(hits, options, false).AnyContext();
+            await CacheReadAsync(hits, options, HasProjection(options), false).AnyContext();
         }
 
         return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
@@ -575,6 +575,9 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
 
+        // Creating the search adds the default excludes to the query, and those don't make a document partial.
+        bool isPartial = HasProjection(options) || HasProjection(query);
+
         await RefreshForConsistency(query, options).AnyContext();
 
         var searchDescriptor = await CreateSearchDescriptorAsync(query, options).AnyContext();
@@ -593,7 +596,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         result = response.Hits.Select(h => h.ToFindHit()).ToList();
 
         if (IsCacheEnabled && options.ShouldUseCache())
-            await AddDocumentsToCacheAsync(result, options, options.GetConsistency(DefaultConsistency) == Consistency.Eventual).AnyContext();
+            await CacheReadAsync(result, options, isPartial, options.GetConsistency(DefaultConsistency) == Consistency.Eventual).AnyContext();
 
         return result.FirstOrDefault() ?? FindHit<T>.Empty;
     }
@@ -1173,6 +1176,31 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
     }
 
+    /// <summary>
+    /// Caches the result of a read. Partial documents are only stored under the cache key of the read, because later reads expect complete
+    /// documents under their ID and under the keys that an <see cref="AddDocumentsToCacheAsync(ICollection{FindHit{T}}, ICommandOptions, bool)"/> override adds.
+    /// </summary>
+    private Task CacheReadAsync(ICollection<FindHit<T>> findHits, ICommandOptions options, bool isPartial, bool isDirtyRead)
+    {
+        if (!isPartial)
+            return AddDocumentsToCacheAsync(findHits, options, isDirtyRead);
+
+        _logger.LogDebug("Not caching partial documents by ID: type={EntityType}", EntityTypeName);
+        return options.HasCacheKey() ? Cache.SetAsync(options.GetCacheKey()!, findHits, options.GetExpiresIn()) : Task.CompletedTask;
+    }
+
+    private static bool HasProjection(ICommandOptions options)
+    {
+        return options.GetIncludes().Count > 0 || options.GetExcludes().Count > 0
+            || !String.IsNullOrEmpty(options.GetIncludeMask()) || !String.IsNullOrEmpty(options.GetExcludeMask());
+    }
+
+    private static bool HasProjection(IRepositoryQuery query)
+    {
+        return query.GetIncludes().Count > 0 || query.GetExcludes().Count > 0
+            || !String.IsNullOrEmpty(query.GetIncludeMask()) || !String.IsNullOrEmpty(query.GetExcludeMask());
+    }
+
     protected FindHit<T> ToFindHit(T document)
     {
         string? version = HasVersion ? ((IVersioned)document)?.Version : null;
@@ -1199,17 +1227,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     protected virtual async Task AddDocumentsToCacheAsync(ICollection<FindHit<T>> findHits, ICommandOptions options, bool isDirtyRead)
     {
         if (options.HasCacheKey())
-        {
             await Cache.SetAsync(options.GetCacheKey()!, findHits, options.GetExpiresIn()).AnyContext();
 
-            // NOTE: Custom cache keys store the complete filtered result, but ID-based caching is skipped when includes/excludes are present to avoid incomplete data.
-            // This method also doesn't take into account any query includes or excludes but GetById(s) requests don't specify a query.
-            if (options.GetIncludes().Count > 0 || options.GetExcludes().Count > 0)
-                return;
-        }
-
-        // don't add dirty read documents by id as they may be out of sync due to eventual consistency
-        if (isDirtyRead)
+        // don't add dirty read documents by id as they may be out of sync due to eventual consistency, or partial documents as later reads expect complete ones
+        if (isDirtyRead || HasProjection(options))
             return;
 
         var findHitsById = findHits
