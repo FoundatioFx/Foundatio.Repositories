@@ -1204,9 +1204,9 @@ Keep `DiscardIndexesOnReindex` at its default of `true` for daily and monthly in
 
 New indexes are created from `ConfigureIndex`. Settings that were changed directly on the old index are not carried over, and aliases that you added yourself lose their filter and routing.
 
-Use Elastic's [Upgrade Assistant](https://www.elastic.co/docs/deploy-manage/upgrade/prepare-to-upgrade) for indexes whose schema version you cannot raise: every `Index<T>`, including `MigrationIndex`, and the index created by `AddCustomFieldIndex`. Do this before step 6, because the Upgrade Assistant blocks writes to an index while it copies it. It renames `settings` to `reindexed-v9-settings` and keeps the original name as an alias. Foundatio finds the renamed index through that alias, so [don't remove it](#indexes-replaced-by-the-upgrade-assistant).
+Use Elastic's [Upgrade Assistant](https://www.elastic.co/docs/deploy-manage/upgrade/prepare-to-upgrade) for indexes whose schema version you cannot raise: every `Index<T>`, including `MigrationIndex`, and the index created by `AddCustomFieldIndex`. Do this before step 6, because the Upgrade Assistant blocks writes to an index while it copies it. It renames `settings` to `reindexed-v9-settings` and keeps the original name as an alias. Reads and writes keep working through that alias, so don't remove it. `DeleteAsync` no longer removes the index; delete it by its physical name.
 
-The Upgrade Assistant also works for your own versioned, daily, and monthly indexes: later schema upgrades, retention, and deletion include the renamed indexes. Raising the version is usually simpler, because the new indexes keep their normal names. The Upgrade Assistant is the better choice when aliases that you added yourself must keep their filter and routing.
+Do not use the Upgrade Assistant for your own versioned, daily, or monthly indexes. It renames `employees-v1` to `reindexed-v9-employees-v1`, and later schema upgrades and retention skip indexes with that name.
 
 ## Index Properties
 
