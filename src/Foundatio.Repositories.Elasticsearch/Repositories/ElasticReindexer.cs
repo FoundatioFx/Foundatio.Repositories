@@ -668,19 +668,19 @@ public class ElasticReindexer
     /// Computes the backoff delay before retrying a failed task status check, e.g. after Elasticsearch
     /// rejects the request due to indexing pressure (HTTP 429). Grows exponentially starting at 1 second,
     /// caps at 30 seconds so repeated failures don't hammer a struggling cluster, and applies +/-25% jitter
-    /// (matching <see cref="ResiliencePolicy"/>'s own jitter formula) so multiple reindex operations failing
-    /// at the same time due to a cluster-wide condition don't retry in lockstep.
+    /// within that cap so multiple reindex operations failing at the same time due to a cluster-wide condition
+    /// don't retry in lockstep.
     /// </summary>
     internal static TimeSpan GetStatusRetryDelay(int failedAttempts)
     {
         int clampedAttempts = Math.Clamp(failedAttempts, 1, MaxAttemptsForDelayCalculation);
-        var delay = _statusRetryExponentialDelay(clampedAttempts);
+        double maxMilliseconds = _maxStatusRetryDelay.TotalMilliseconds;
+        double milliseconds = Math.Min(_statusRetryExponentialDelay(clampedAttempts).TotalMilliseconds, maxMilliseconds);
 
-        double offset = delay.TotalMilliseconds * 0.25;
-        double jitteredMilliseconds = delay.TotalMilliseconds + (delay.TotalMilliseconds * 0.5 * Random.Shared.NextDouble() - offset);
-        delay = TimeSpan.FromMilliseconds(Math.Max(0, jitteredMilliseconds));
-
-        return delay > _maxStatusRetryDelay ? _maxStatusRetryDelay : delay;
+        // Capping the jittered delay instead would make every late delay the same.
+        double shortest = milliseconds * 0.75;
+        double longest = Math.Min(milliseconds * 1.25, maxMilliseconds);
+        return TimeSpan.FromMilliseconds(shortest + (longest - shortest) * Random.Shared.NextDouble());
     }
 
     private static readonly TimeSpan DefaultNoProgressTimeout = TimeSpan.FromMinutes(10);
