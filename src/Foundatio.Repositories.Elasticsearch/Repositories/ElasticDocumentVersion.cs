@@ -36,16 +36,22 @@ public struct ElasticDocumentVersion : IEquatable<ElasticDocumentVersion>, IComp
 
     public override int GetHashCode()
     {
+        if (IsEmpty)
+            return 0;
+
         unchecked
         {
             return (PrimaryTerm.GetHashCode() * 397) ^ SequenceNumber.GetHashCode();
         }
     }
 
+    /// <summary>
+    /// Two versions are equal when both parts match. All empty versions are equal.
+    /// </summary>
     public bool Equals(ElasticDocumentVersion v)
     {
         if (IsEmpty || v.IsEmpty)
-            return false;
+            return IsEmpty && v.IsEmpty;
 
         return PrimaryTerm == v.PrimaryTerm && SequenceNumber == v.SequenceNumber;
     }
@@ -78,8 +84,14 @@ public struct ElasticDocumentVersion : IEquatable<ElasticDocumentVersion>, IComp
     public static implicit operator ElasticDocumentVersion(string version) => Parse(version);
     public static implicit operator string(ElasticDocumentVersion version) => version.ToString();
 
+    /// <summary>
+    /// Compares the primary term, then the sequence number. All empty versions are equal and come before any other version.
+    /// </summary>
     public int CompareTo(ElasticDocumentVersion other)
     {
+        if (IsEmpty || other.IsEmpty)
+            return other.IsEmpty.CompareTo(IsEmpty);
+
         int result = PrimaryTerm.CompareTo(other.PrimaryTerm);
         if (result != 0)
             return result;
