@@ -49,6 +49,14 @@ public class CleanupSnapshotJob : IJob
         _repositories.Add(new RepositoryMaxAge { Name = name, MaxAge = maxAge });
     }
 
+    /// <summary>
+    /// Deletes the expired snapshots of every repository.
+    /// </summary>
+    /// <returns>
+    /// Success when every expired snapshot is gone or there was nothing to delete. Failed when a repository could not
+    /// be listed or a snapshot could not be deleted; the other repositories and snapshots are tried first. Cancelled
+    /// when a repository is not configured and nothing else failed.
+    /// </returns>
     public virtual async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
     {
         _logger.LogInformation("Starting snapshot cleanup...");
@@ -56,29 +64,35 @@ public class CleanupSnapshotJob : IJob
             _repositories.Add(new RepositoryMaxAge { Name = "data", MaxAge = TimeSpan.FromDays(3) });
 
         // need retries, need check for snapshot running, use cat for snapshot names
+        var failedRepositories = new List<string>();
+        var missingRepositories = new List<string>();
         foreach (var repo in _repositories)
-            await DeleteOldSnapshotsAsync(repo.Name, repo.MaxAge, cancellationToken).AnyContext();
+        {
+            var outcome = await DeleteOldSnapshotsAsync(repo.Name, repo.MaxAge, cancellationToken).AnyContext();
+            if (outcome is CleanupOutcome.Failed)
+                failedRepositories.Add(repo.Name);
+            else if (outcome is CleanupOutcome.RepositoryMissing)
+                missingRepositories.Add(repo.Name);
+        }
 
         _logger.LogInformation("Finished snapshot cleanup");
+        if (failedRepositories.Count > 0)
+            return JobResult.FailedWithMessage($"Failed to clean up snapshots in {String.Join(", ", failedRepositories)}.");
+
+        if (missingRepositories.Count > 0)
+            return JobResult.CancelledWithMessage($"Snapshot repository {String.Join(", ", missingRepositories)} has not been configured.");
+
         return JobResult.Success;
     }
 
-    private async Task DeleteOldSnapshotsAsync(string repo, TimeSpan maxAge, CancellationToken cancellationToken)
+    private async Task<CleanupOutcome> DeleteOldSnapshotsAsync(string repo, TimeSpan maxAge, CancellationToken cancellationToken)
     {
         var sw = Stopwatch.StartNew();
-        GetSnapshotResponse result;
-        try
-        {
-            result = await _client.Snapshot.GetAsync(
-                repo,
-                "_all",
-                d => d.RequestConfiguration(r =>
-                    r.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken).AnyContext();
-        }
-        catch (Exception) when (cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
+        var result = await _client.Snapshot.GetAsync(
+            repo,
+            "_all",
+            d => d.RequestConfiguration(r =>
+                r.RequestTimeout(TimeSpan.FromMinutes(5)).ThrowExceptions(false)), cancellationToken).AnyContext();
         sw.Stop();
         _logger.LogRequest(result);
 
@@ -97,16 +111,23 @@ public class CleanupSnapshotJob : IJob
         {
             // The client reports a request canceled by a shutdown as a failed response.
             cancellationToken.ThrowIfCancellationRequested();
+            if (result.ApiCallDetails.HttpStatusCode is 404)
+            {
+                _logger.LogWarning("Snapshot repository {Repo} has not been configured", repo);
+                return CleanupOutcome.RepositoryMissing;
+            }
+
             _logger.LogErrorRequest(result, "Failed to retrieve list of snapshots from {Repo} in {Duration:g}", repo, sw.Elapsed);
+            return CleanupOutcome.Failed;
         }
 
         if (snapshots.Count == 0)
-            return;
+            return CleanupOutcome.Completed;
 
         var oldestValidSnapshot = _timeProvider.GetUtcNow().UtcDateTime.Subtract(maxAge);
         var snapshotsToDelete = snapshots.Where(r => r.Date.IsBefore(oldestValidSnapshot)).OrderBy(s => s.Date).ToList();
         if (snapshotsToDelete.Count == 0)
-            return;
+            return CleanupOutcome.Completed;
 
         // log that we are seeing snapshots that should have been deleted already
         var oldSnapshots = snapshots.Where(s => s.Date < oldestValidSnapshot.AddDays(-1)).Select(s => s.Name).ToList();
@@ -115,10 +136,12 @@ public class CleanupSnapshotJob : IJob
 
         _logger.LogInformation("Selected {SnapshotCount} snapshots for deletion", snapshotsToDelete.Count);
 
+        bool success = true;
         bool shouldContinue = true;
         int batchSize = snapshotsToDelete.Count > 10 ? 25 : 1;
         int batch = 0;
-        foreach (var snapshotBatch in snapshotsToDelete.Chunk(batchSize))
+        var batches = new Queue<SnapshotDate[]>(snapshotsToDelete.Chunk(batchSize));
+        while (batches.TryDequeue(out var snapshotBatch))
         {
             if (!shouldContinue)
             {
@@ -138,12 +161,23 @@ public class CleanupSnapshotJob : IJob
                 {
                     _logger.LogInformation("Deleting {SnapshotCount} expired snapshot(s) from {Repo}: {SnapshotNames}", snapshotCount, repo, snapshotNames);
 
-                    var response = await _client.Snapshot.DeleteAsync(repo, snapshotNames, r => r.RequestConfiguration(c => c.RequestTimeout(TimeSpan.FromMinutes(5))), cancellationToken: pct).AnyContext();
+                    var response = await _client.Snapshot.DeleteAsync(repo, snapshotNames, r => r.RequestConfiguration(c => c.RequestTimeout(TimeSpan.FromMinutes(5)).ThrowExceptions(false)), cancellationToken: pct).AnyContext();
                     _logger.LogRequest(response);
 
                     if (response.IsValidResponse)
                     {
                         await OnSnapshotDeleted(snapshotNames, sw.Elapsed).AnyContext();
+                    }
+                    else if (response.ApiCallDetails.HttpStatusCode is 404 && snapshotCount is 1)
+                    {
+                        // Another instance or an earlier attempt can delete the snapshot first.
+                        _logger.LogInformation("Snapshot {SnapshotName} was already deleted from {Repo}", snapshotNames, repo);
+                    }
+                    else if (response.ApiCallDetails.HttpStatusCode is 404)
+                    {
+                        // Elasticsearch deletes nothing if one snapshot of the request is missing, so delete them one by one.
+                        foreach (var snapshot in snapshotBatch)
+                            batches.Enqueue([snapshot]);
                     }
                     else
                     {
@@ -152,6 +186,8 @@ public class CleanupSnapshotJob : IJob
                         shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, response, null).AnyContext();
                         if (shouldContinue)
                             throw response.OriginalException() ?? new ApplicationException($"Failed deleting snapshot(s) \"{snapshotNames}\"");
+
+                        success = false;
                     }
                 }, cancellationToken).AnyContext();
                 sw.Stop();
@@ -160,11 +196,13 @@ public class CleanupSnapshotJob : IJob
             {
                 sw.Stop();
                 cancellationToken.ThrowIfCancellationRequested();
+                success = false;
                 shouldContinue = await OnSnapshotDeleteFailure(snapshotNames, sw.Elapsed, null, ex).AnyContext();
             }
         }
 
         await OnCompleted().AnyContext();
+        return success ? CleanupOutcome.Completed : CleanupOutcome.Failed;
     }
 
     public virtual Task OnSnapshotDeleted(string snapshotName, TimeSpan duration)
@@ -182,6 +220,13 @@ public class CleanupSnapshotJob : IJob
     public virtual Task OnCompleted()
     {
         return Task.CompletedTask;
+    }
+
+    private enum CleanupOutcome
+    {
+        Completed,
+        Failed,
+        RepositoryMissing
     }
 
     [DebuggerDisplay("{Name}")]
