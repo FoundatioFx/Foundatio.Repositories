@@ -102,13 +102,6 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await OnBeforeGetAsync(new Ids(id), options, typeof(T)).AnyContext();
 
-        // we don't have the parent id so we have to do a query
-        if (HasParent && id.Routing == null)
-        {
-            var result = await FindOneAsync(NewQuery().Id(id), options).AnyContext();
-            return result?.Document;
-        }
-
         if (IsCacheEnabled && options.ShouldReadCache())
         {
             var value = await GetCachedFindHit(id, options.GetCacheKey()).AnyContext();
@@ -120,6 +113,17 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
                 return ShouldReturnDocument(cachedDoc, options) ? cachedDoc : null;
             }
+        }
+
+        // we don't have the parent id so we have to do a query
+        if (HasParent && id.Routing == null)
+        {
+            // This method handles the cache, because a query requires a cache key.
+            var result = await FindOneAsync(NewQuery().Id(id), options.Clone().Cache(false).ReadCache(false)).AnyContext();
+            if (result?.Document is not null && IsCacheEnabled && options.ShouldUseCache())
+                await AddDocumentsToCacheAsync(result, options, options.GetConsistency(DefaultConsistency) is Consistency.Eventual).AnyContext();
+
+            return result?.Document;
         }
 
         var request = new GetRequest(ElasticIndex.GetIndex(id), id.Value);
@@ -200,9 +204,11 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         // fallback to doing a find
+        int realTimeHitCount = hits.Count;
         if (itemsToFind.Count > 0 && (HasParent || ElasticIndex.HasMultipleIndexes))
         {
-            var findOptions = options.Clone();
+            // This method handles the cache, because a query requires a cache key.
+            var findOptions = options.Clone().Cache(false).ReadCache(false);
             findOptions.PageLimit(1000);
             var response = await FindAsync(NewQuery().Id(itemsToFind.Select(id => id.Value)!), findOptions).AnyContext();
             do
@@ -212,6 +218,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                     foreach (var hit in response.Hits.Where(h => h.Document != null))
                     {
                         hits.Add(hit);
+                        itemsToFind.Remove(new Id(hit.Id!));
                         itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
                     }
                 }
@@ -220,11 +227,15 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         if (IsCacheEnabled && options.ShouldUseCache())
         {
+            // An eventually consistent search can return outdated documents, so without a cache key only the other ones are cached.
+            bool isDirtySearch = hits.Count > realTimeHitCount && options.GetConsistency(DefaultConsistency) is Consistency.Eventual;
+            var hitsToCache = isDirtySearch && !options.HasCacheKey() ? hits.GetRange(0, realTimeHitCount) : hits;
+
             // Add null markers for IDs that were not found (to cache the "not found" result)
             foreach (var id in itemsToFind)
-                hits.Add(new FindHit<T>(id, null, 0));
+                hitsToCache.Add(new FindHit<T>(id, null, 0));
 
-            await AddDocumentsToCacheAsync(hits, options, false).AnyContext();
+            await AddDocumentsToCacheAsync(hitsToCache, options, false).AnyContext();
         }
 
         return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();

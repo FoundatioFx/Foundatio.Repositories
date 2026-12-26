@@ -476,6 +476,67 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(2, results.Count);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdsAsync_WithCacheAndMissingTimeSeriesDocument_ReturnsFoundDocuments(bool onlyReadCache)
+    {
+        // Arrange
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+        var ids = new Ids(log.Id, ObjectId.GenerateNewId().ToString());
+
+        // Act
+        var results = await _dailyRepository.GetByIdsAsync(ids, o => onlyReadCache ? o.ReadCache() : o.Cache());
+
+        // Assert
+        Assert.Equal(log, Assert.Single(results));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetByIdsAsync_WithCacheAndDocumentFoundBySearch_CachesItOnlyWhenConsistent(bool immediateConsistency)
+    {
+        // Arrange: the ID maps to today's index but the document lives in yesterday's, so only a search can find it.
+        var searched = await _dailyRepository.AddAsync(LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(),
+            date: DateTimeOffset.UtcNow.AddDays(-1)), o => o.ImmediateConsistency());
+        var read = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _dailyRepository.GetByIdsAsync(new Ids(searched.Id, read.Id),
+            o => o.Cache().Consistency(immediateConsistency ? Consistency.Immediate : Consistency.Eventual));
+        _cache.ResetStats();
+        await _dailyRepository.GetByIdsAsync(new Ids(read.Id), o => o.ReadCache());
+        bool isReadDocumentCached = _cache.Hits > 0;
+        _cache.ResetStats();
+        await _dailyRepository.GetByIdsAsync(new Ids(searched.Id), o => o.ReadCache());
+
+        // Assert
+        Assert.Equal(2, results.Count);
+        Assert.True(isReadDocumentCached);
+        Assert.Equal(immediateConsistency, _cache.Hits > 0);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithCacheReadDisabled_ReplacesOutdatedCachedDocument()
+    {
+        // Arrange: writes don't invalidate custom cache keys.
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Default, o => o.ImmediateConsistency());
+        await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache("custom"));
+        employee.Name = "Updated";
+        await _employeeRepository.SaveAsync(employee);
+
+        // Act
+        var outdated = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache("custom"));
+        var refreshed = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache("custom").ReadCache(false));
+        var cached = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache("custom"));
+
+        // Assert
+        Assert.NotEqual("Updated", outdated?.Name);
+        Assert.Equal("Updated", refreshed?.Name);
+        Assert.Equal("Updated", cached?.Name);
+    }
+
     [Fact]
     public async Task GetByIdsWithInvalidIdAndCachingAsync()
     {

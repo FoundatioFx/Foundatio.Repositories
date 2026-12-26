@@ -109,6 +109,8 @@ var employee = await repository.GetByIdAsync(id,
     o => o.Cache().CacheExpiresIn(TimeSpan.FromMinutes(30)));
 ```
 
+Some ID reads have to search: `GetByIdAsync` and `GetByIdsAsync` for a child document without routing, and `GetByIdsAsync` for a time-series document that isn't in the index its ID maps to. Search results can lag behind writes, so `Cache()` without a key only caches the documents that such a search finds with `ImmediateConsistency()`. Pass the routing of a child document to read and cache it in real time.
+
 ### Cache Options
 
 ```csharp
@@ -130,6 +132,9 @@ o.CacheExpiresAt(DateTime.UtcNow.AddHours(1))
 
 // Read from cache only (don't write)
 o.ReadCache()
+
+// Write to cache but don't read from it, to refresh a cached result
+o.Cache().ReadCache(false)
 
 // Disable caching for this operation
 o.Cache(false)
