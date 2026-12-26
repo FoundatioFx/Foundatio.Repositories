@@ -161,10 +161,6 @@ await repository.SaveAsync(employee, o => o.ImmediateConsistency());
 await repository.SaveAsync(employee, o => o.AddOriginals(originalEmployee));
 ```
 
-::: warning
-Don't use `o.VersionCheck(false)` to skip the check. It's currently inverted: `VersionCheck(false)` keeps the check on and `VersionCheck(true)` skips it. Use `SkipVersionCheck()`. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-:::
-
 ## Deleting Documents
 
 ### Remove by ID
