@@ -177,6 +177,7 @@ public class MigrationManager
         else
         {
             info.State.StartedUtc = _timeProvider.GetUtcNow().UtcDateTime;
+            info.State.CompletedUtc = null;
             info.State.Version = info.Migration.Version ?? 0;
             return _migrationStatusRepository.SaveAsync(info.State);
         }
@@ -248,8 +249,8 @@ public class MigrationManager
         var pendingMigrations = new List<MigrationInfo>();
         pendingMigrations.AddRange(versioned.Where(m => m.Migration.Version!.Value > currentVersion).OrderBy(m => m.Migration.Version!.Value));
 
-        // repeatable migrations that haven't run or have a newer version
-        pendingMigrations.AddRange(migrationInfos.Where(i => i.Migration.MigrationType == MigrationType.Repeatable && (i.State == null || i.State.Version < i.Migration.Version)));
+        // repeatable migrations that haven't completed or have a newer version
+        pendingMigrations.AddRange(migrationInfos.Where(i => i.Migration.MigrationType == MigrationType.Repeatable && (i.State?.CompletedUtc is null || i.State.Version < i.Migration.Version)));
 
         return new MigrationStatus(pendingMigrations, currentVersion);
     }
