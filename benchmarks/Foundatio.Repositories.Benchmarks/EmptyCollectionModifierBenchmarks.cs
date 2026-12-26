@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
@@ -29,6 +30,7 @@ public class EmptyCollectionModifierBenchmarks
     private CollectionDocument<HashSet<string>> _hashSetOfString = null!;
     private CollectionDocument<HashSet<int>> _hashSetOfInt = null!;
     private CollectionDocument<List<string>> _listOfString = null!;
+    private CollectionDocument<Sequence<string>> _sequenceOfString = null!;
 
     [Params(0, 3)]
     public int Items { get; set; }
@@ -43,6 +45,7 @@ public class EmptyCollectionModifierBenchmarks
         _hashSetOfString = new CollectionDocument<HashSet<string>> { Values = [.. names] };
         _hashSetOfInt = new CollectionDocument<HashSet<int>> { Values = [.. numbers] };
         _listOfString = new CollectionDocument<List<string>> { Values = names };
+        _sequenceOfString = new CollectionDocument<Sequence<string>> { Values = new Sequence<string>([.. names]) };
     }
 
     [GlobalCleanup]
@@ -69,6 +72,12 @@ public class EmptyCollectionModifierBenchmarks
         return Serialize(_listOfString);
     }
 
+    [Benchmark]
+    public long SequenceOfString()
+    {
+        return Serialize(_sequenceOfString);
+    }
+
     private long Serialize<T>(T document)
     {
         _buffer.ResetWrittenCount();
@@ -83,4 +92,18 @@ public sealed class CollectionDocument<TCollection>
 {
     public string Id { get; set; } = "6584a1f2c3d4e5f6a7b8c9d0";
     public TCollection Values { get; set; } = default!;
+}
+
+/// <summary>A sequence without a count: only its enumerator can tell whether it has items.</summary>
+public sealed class Sequence<T>(T[] items) : IEnumerable<T>
+{
+    public IEnumerator<T> GetEnumerator()
+    {
+        return ((IEnumerable<T>)items).GetEnumerator();
+    }
+
+    IEnumerator IEnumerable.GetEnumerator()
+    {
+        return GetEnumerator();
+    }
 }
