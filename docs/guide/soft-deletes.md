@@ -100,7 +100,7 @@ await repository.RemoveAsync(employee);
 |-----|----------|-------|
 | `AddAsync` | N/A | New documents typically have `IsDeleted = false` |
 | `SaveAsync` | Use for soft delete | Set `IsDeleted = true` and save |
-| `RemoveAsync` | **HARD DELETE** | Permanently removes document |
+| `RemoveAsync` | **HARD DELETE** | Permanently removes the document, including one that is soft-deleted |
 | `RemoveAllAsync` | **HARD DELETE** | Permanently removes matching documents |
 | `PatchAsync` | No filtering | Operates directly by ID |
 | `PatchAllAsync` | Filters deleted | Query respects `SoftDeleteMode` |
@@ -185,6 +185,13 @@ bool exists = await repository.ExistsAsync(id, o => o.IncludeSoftDeletes());
 await repository.RemoveAsync(id);
 await repository.RemoveAsync(employee);
 await repository.RemoveAsync(employees);
+```
+
+Removing by ID also removes documents that are already soft-deleted. To keep them, set the mode:
+
+```csharp
+// Permanently delete only if the document isn't soft-deleted
+await repository.RemoveAsync(id, o => o.SoftDeleteMode(SoftDeleteQueryMode.ActiveOnly));
 ```
 
 ### RemoveAllAsync (Hard Delete)
@@ -441,7 +448,7 @@ foreach (var id in selectedIds)
 | `CountAsync` | Filtered by default | Use `SoftDeleteMode()` to control |
 | `ExistsAsync` | Filtered by default | Use `IncludeSoftDeletes()` to include |
 | `SaveAsync` | Use to soft delete | Set `IsDeleted = true` |
-| `RemoveAsync` | **Hard deletes** | Permanently removes |
+| `RemoveAsync` | **Hard deletes** | By ID, a mode you set decides which documents are removed |
 | `RemoveAllAsync` | **Hard deletes** | Query respects mode |
 | `PatchAsync` | No filtering | Works on any document |
 | `PatchAllAsync` | Query filtered | Use `IncludeSoftDeletes()` |

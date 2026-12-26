@@ -255,6 +255,46 @@ public sealed class CustomFieldTests : ElasticRepositoryTestBase
         Assert.Equal(COUNT, usedSlots.Count);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAsync_WithSoftDeletedDefinitionWhoseNameIsReused_KeepsNameReserved(bool isByQuery)
+    {
+        // Arrange: another field keeps the cached list of names from becoming empty, which would reload it.
+        const string entityType = nameof(EmployeeWithCustomFields);
+        await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Other", "string");
+        var deleted = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+        deleted.IsDeleted = true;
+        await _customFieldDefinitionRepository.SaveAsync(deleted);
+        var active = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+
+        // Act
+        if (isByQuery)
+            Assert.Equal(1, await _customFieldDefinitionRepository.RemoveAllAsync(q => q.FieldEquals(d => d.IsDeleted, true), o => o.IncludeSoftDeletes()));
+        else
+            await _customFieldDefinitionRepository.RemoveAsync(deleted);
+
+        // Assert
+        var existing = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+        Assert.Equal(active.IndexSlot, existing.IndexSlot);
+    }
+
+    [Fact]
+    public async Task RemoveAsync_WithDefinitionAddedAsDeleted_LeavesNameAvailable()
+    {
+        // Arrange: another field keeps the cached list of names from becoming empty, which would reload it.
+        const string entityType = nameof(EmployeeWithCustomFields);
+        await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Other", "string");
+        var deleted = await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition { EntityType = entityType, TenantKey = "1", Name = "Region", IndexType = "string", IsDeleted = true });
+
+        // Act
+        await _customFieldDefinitionRepository.RemoveAsync(deleted.Id);
+
+        // Assert
+        var active = await _customFieldDefinitionRepository.AddFieldAsync(entityType, "1", "Region", "string");
+        Assert.False(active.IsDeleted);
+    }
+
     [Fact]
     public async Task CanAddNewFieldsAndReserveSlotsConcurrentlyAcrossTenantsAndFieldTypes()
     {
