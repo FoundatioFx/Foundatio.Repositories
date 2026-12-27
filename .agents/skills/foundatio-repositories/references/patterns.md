@@ -290,6 +290,8 @@ All index configurations use `.Dynamic(false)`, which disables Elasticsearch's a
 After adding a mapping for a previously unmapped field, only **newly saved/indexed documents** will be searchable on that field. To make existing documents searchable:
 
 - **Foundatio migration** -- create a `MigrationBase` subclass that uses `PatchAllAsync` or `BatchProcessAsync` to touch all affected documents (recommended for production).
+  - On a store with no migration history, `RunMigrationsAsync` records the highest version as completed without running any versioned migrations, and logs a warning that lists the skipped versions. An existing app's first versioned backfill is skipped this way too. Repeatable migrations still run.
+  - `GetMigrationStatus` never writes to the store. Check `NeedsMigration`, not `PendingMigrations`, to decide whether to run: it stays `true` until that version is recorded, even with nothing pending.
 - **`PatchAllAsync`** with a no-op `ScriptPatch` (e.g., `ctx.op = 'none'` -- still triggers re-index of `_source`).
 - **Elasticsearch Update By Query API** with no script: `POST /{index}/_update_by_query` re-indexes every document in place.
 
