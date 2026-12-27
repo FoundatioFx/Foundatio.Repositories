@@ -7,6 +7,7 @@ using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
+using Foundatio.Repositories.Models;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -314,6 +315,31 @@ public sealed class CustomFieldTests : ElasticRepositoryTestBase
         Assert.Equal(19, employees[0].Age);
         Assert.Single(employees[0].Data);
         Assert.Equal("hey", employees[0].Data["MyField1"]);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithActionPatch_KeepsCustomFieldsSearchable()
+    {
+        // Arrange
+        await _customFieldDefinitionRepository.AddAsync(new CustomFieldDefinition
+        {
+            EntityType = nameof(EmployeeWithCustomFields),
+            TenantKey = "1",
+            Name = "MyField1",
+            IndexType = "string"
+        });
+        var employee = EmployeeWithCustomFieldsGenerator.Generate(age: 19);
+        employee.CompanyId = "1";
+        employee.Data["MyField1"] = "hey";
+        await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+
+        // Act
+        long patched = await _employeeRepository.PatchAllAsync(q => q.Company("1"), new ActionPatch<EmployeeWithCustomFields>(e => e.Name = "Patched"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        var results = await _employeeRepository.FindAsync(q => q.Company("1").FilterExpression("myfield1:hey"));
+        Assert.Equal("Patched", Assert.Single(results.Documents).Name);
     }
 
     [Fact]

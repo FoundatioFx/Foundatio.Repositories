@@ -2538,6 +2538,33 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(0, modifiedCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAsync_MultipleDocumentsWithHiddenFields_KeepsThem(bool useJsonPatch)
+    {
+        // Arrange
+        var repository = new DailyLogEventWithCompanyDefaultExcludeRepository(_configuration);
+        var logs = new List<LogEvent> { LogEventGenerator.Generate(companyId: "1", message: "first"), LogEventGenerator.Generate(companyId: "1", message: "second") };
+        await repository.AddAsync(logs, o => o.ImmediateConsistency());
+        IPatchOperation patch = useJsonPatch
+            ? new JsonPatch(new PatchDocument(new ReplaceOperation { Path = "value", Value = 5 }))
+            : new ActionPatch<LogEvent>(l => l.Value = 5);
+
+        // Act
+        long patchedByIds = await repository.PatchAsync(new Ids(logs.Select(l => l.Id)), patch, o => o.ImmediateConsistency());
+        long patchedByQuery = await repository.PatchAllAsync(q => q.Include(l => l.Value), patch, o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(2, patchedByIds);
+        Assert.Equal(2, patchedByQuery);
+        var results = await _dailyRepositoryWithNoCaching.GetByIdsAsync(new Ids(logs.Select(l => l.Id)));
+        Assert.Equal(2, results.Count);
+        Assert.All(results, l => Assert.Equal(5, l.Value));
+        Assert.All(results, l => Assert.Equal("1", l.CompanyId));
+        Assert.Equal(["first", "second"], results.Select(l => l.Message).Order());
+    }
+
     [Fact]
     public async Task PatchAllAsync_ActionPatchMixed_ReturnsOnlyModifiedCount()
     {
