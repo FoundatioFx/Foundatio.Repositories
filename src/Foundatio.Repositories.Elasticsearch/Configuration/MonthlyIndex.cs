@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Exceptionless.DateTimeExtensions;
 using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Repositories.Elasticsearch.Extensions;
+using Foundatio.Repositories.Models;
 
 namespace Foundatio.Repositories.Elasticsearch.Configuration;
 
@@ -94,4 +96,17 @@ public class MonthlyIndex<T> : MonthlyIndex where T : class
     {
         settings.DefaultMappingFor<T>(d => d.IndexName(Name));
     }
+
+    protected override string? GetTimeStampField()
+    {
+        if (typeof(IHaveDates).IsAssignableFrom(typeof(T)))
+            return InferField(f => ((IHaveDates)f).UpdatedUtc);
+
+        if (typeof(IHaveCreatedDate).IsAssignableFrom(typeof(T)))
+            return InferField(f => ((IHaveCreatedDate)f).CreatedUtc);
+
+        return null;
+    }
+
+    private string InferField(Expression<Func<T, object?>> objectPath) => Configuration.Client.Infer.Field(objectPath);
 }

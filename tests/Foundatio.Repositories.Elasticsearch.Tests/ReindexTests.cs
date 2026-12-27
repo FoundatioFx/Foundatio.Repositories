@@ -13,6 +13,7 @@ using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
@@ -1362,6 +1363,42 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         stream.Position = 0;
         using var reader = new System.IO.StreamReader(stream);
         return reader.ReadToEnd();
+    }
+
+    [Fact]
+    public async Task ReindexAsync_MonthlyIndexWithUpdateDuringTheCopy_KeepsTheUpdate()
+    {
+        // Arrange
+        var version1Index = new MonthlyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new MonthlyEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction version1Scope = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        IEmployeeRepository repository = new EmployeeRepository(version1Index);
+
+        var createdUtc = DateTime.UtcNow.AddMinutes(-10);
+        var employee = await repository.AddAsync(EmployeeGenerator.Generate(id: ObjectId.GenerateNewId(createdUtc).ToString(), name: "Original", createdUtc: createdUtc, updatedUtc: createdUtc), o => o.ImmediateConsistency());
+
+        // Act
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        string version2IndexName = version2Index.GetVersionedIndex(createdUtc, 2);
+        bool isUpdated = false;
+        await version2Index.ReindexAsync(async (_, _) =>
+        {
+            if (isUpdated || !(await _client.GetAsync<Employee>(employee.Id, g => g.Index(version2IndexName))).Found)
+                return;
+
+            isUpdated = true;
+            await repository.PatchAsync(employee.Id, new PartialPatch(new { name = "Updated" }), o => o.ImmediateConsistency());
+        });
+
+        // Assert
+        Assert.True(isUpdated);
+        var response = await _client.GetAsync<Employee>(employee.Id, g => g.Index(version2IndexName), cancellationToken: TestCancellationToken);
+        Assert.Equal("Updated", response.Source?.Name);
     }
 
     [Fact]
