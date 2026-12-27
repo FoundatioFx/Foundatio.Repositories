@@ -295,6 +295,13 @@ public class DailyIndex : VersionedIndex
         }
     }
 
+    protected override async Task<IList<IndexInfo>> GetIndexesAsync(int version = -1)
+    {
+        // An index without a date isn't a partition, such as the one with the documents that a reindex could not copy.
+        var indexes = await base.GetIndexesAsync(version).AnyContext();
+        return indexes.Where(i => i.DateUtc < DateTime.MaxValue).ToList();
+    }
+
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
     {
         var indexes = await GetIndexesAsync().AnyContext();
@@ -322,7 +329,7 @@ public class DailyIndex : VersionedIndex
             if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate)
             {
                 var oldestIndex = indexGroup.First();
-                if (oldestIndex.CurrentVersion < 0)
+                if (indexGroup.All(i => i.CurrentVersion < 0))
                 {
                     try
                     {

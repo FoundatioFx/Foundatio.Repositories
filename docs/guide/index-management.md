@@ -781,6 +781,8 @@ foreach (var failure in failures.Documents)
 }
 ```
 
+A daily or monthly index has one error index per partition (`logs-v2-2024.01.15-error`). Maintenance and later reindexes leave it alone, and retention doesn't delete it, so delete it yourself once you have handled the failures.
+
 ## Mapping Lifecycle
 
 Understanding how and when Elasticsearch field mappings are applied is critical to avoiding silent query failures. The behavior differs significantly by index type, and `DailyIndex`/`MonthlyIndex` require special attention.
