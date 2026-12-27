@@ -559,7 +559,7 @@ Patches never compare against a version **you** read. They're applied to the lat
 - **JsonPatch/ActionPatch/pipeline PartialPatch (single id):** for `IVersioned` entities without `SkipVersionCheck()`, the write is checked against the version from the fetch inside the same attempt, so a concurrent change between that fetch and the write is detected and the attempt is retried. For entities that don't implement `IVersioned` there is no check, and a change made between the fetch and the write (including to unrelated fields) is silently overwritten.
 - **Batch JsonPatch/ActionPatch (`PatchAsync(ids)`, `PatchAllAsync`):** for `IVersioned` entities, each document is written with the version from the search hit, and conflicting documents are re-run one at a time through `PatchAsync(id)`. Non-versioned entities get no check.
 - **`PatchAsync(ids)` with a default pipeline (Script/Partial):** runs `PatchAsync(id)` for each id.
-- **`PatchAllAsync` PartialPatch / ScriptPatch with caching enabled:** sent as one bulk request per batch (pipeline PartialPatch as a bulk index with the hit's version for `IVersioned` entities). Conflicts aren't re-run; see the known gap below.
+- **`PatchAllAsync` PartialPatch / ScriptPatch with caching enabled:** sent as one bulk request per batch (pipeline PartialPatch as a bulk index of the whole merged document, with the hit's version for `IVersioned` entities). Conflicts aren't re-run; see the known gap below.
 
 Known gaps tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344):
 - the batch paths ignore `SkipVersionCheck()`;

@@ -1161,6 +1161,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (HasIdentity && !query.GetIncludes().Contains(_idField!.Value))
                     query.Include(_idField!.Value);
 
+                // With a pipeline, a partial patch is merged here and the result replaces the stored document.
+                var batchOptions = options.Clone();
+                if (operation is PartialPatch && !String.IsNullOrEmpty(DefaultPipeline))
+                    batchOptions.ReadWholeDocuments();
+
                 long modifiedInBatch = 0;
 
                 await BatchProcessAsync(query, async results =>
@@ -1275,7 +1280,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     }
 
                     return true;
-                }, options.Clone()).AnyContext();
+                }, batchOptions).AnyContext();
 
                 affectedRecords += modifiedInBatch;
             }

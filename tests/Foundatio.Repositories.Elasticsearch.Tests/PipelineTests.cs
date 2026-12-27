@@ -242,6 +242,26 @@ public sealed class PipelineTests : ElasticRepositoryTestBase
         Assert.Equal("OriginalCo", result.CompanyName);
     }
 
+    [Fact]
+    public async Task PatchAllAsync_WithPartialPatchAndPipeline_KeepsOtherFields()
+    {
+        // Arrange
+        var repository = new EmployeeWithPipelineAndDefaultExcludeRepository(_configuration.Employees, PipelineId);
+        var employee = await repository.AddAsync(EmployeeGenerator.Generate(name: "Original", companyId: "1", companyName: "OriginalCo", age: 42), o => o.ImmediateConsistency());
+
+        // Act
+        long patched = await repository.PatchAllAsync(q => q.Company("1"), new PartialPatch(new { name = "Updated" }), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        var result = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(result);
+        Assert.Equal("updated", result.Name);
+        Assert.Equal(42, result.Age);
+        Assert.Equal("1", result.CompanyId);
+        Assert.Equal("OriginalCo", result.CompanyName);
+    }
+
     public override async ValueTask DisposeAsync()
     {
         await _client.Ingest.DeletePipelineAsync(PipelineId);
@@ -254,5 +274,13 @@ internal class EmployeeWithPipelineRepository : ElasticRepositoryBase<Employee>
     public EmployeeWithPipelineRepository(IIndex index, string pipelineId) : base(index)
     {
         DefaultPipeline = pipelineId;
+    }
+}
+
+internal class EmployeeWithPipelineAndDefaultExcludeRepository : EmployeeWithPipelineRepository
+{
+    public EmployeeWithPipelineAndDefaultExcludeRepository(IIndex index, string pipelineId) : base(index, pipelineId)
+    {
+        AddDefaultExclude(e => e.CompanyName);
     }
 }
