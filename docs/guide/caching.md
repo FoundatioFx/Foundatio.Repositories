@@ -135,6 +135,8 @@ o.ReadCache()
 o.Cache(false)
 ```
 
+`FindAsync` caches every page on its own. The first page uses your key when you don't set a `PageLimit`. All other pages use `{key}:{page}:{limit}`, so remove those entries as well when you [invalidate by cache key](#invalidate-by-cache-key).
+
 ## Automatic Cache Invalidation
 
 The repository automatically invalidates cache in most scenarios.
