@@ -301,7 +301,7 @@ The query is still executed correctly in the fallback case — Elasticsearch sim
 ### ID Queries
 
 ```csharp
-// Find by IDs
+// Find by IDs. An empty list matches nothing, also in RemoveAllAsync and PatchAllAsync
 var results = await repository.FindAsync(q => q.Id("emp-1", "emp-2", "emp-3"));
 
 // Exclude IDs
