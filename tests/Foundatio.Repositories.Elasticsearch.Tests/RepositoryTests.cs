@@ -2130,6 +2130,23 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAsync_MultipleIdsDifferingOnlyByCase_PatchesAllDocuments()
+    {
+        // Arrange
+        string[] ids = ["aB1", "Ab1"];
+        await _employeeRepository.AddAsync(ids.Select(id => EmployeeGenerator.Generate(id)).ToList(), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await _employeeRepository.PatchAsync(ids, new ActionPatch<Employee>(e => e.CompanyName = "ActionPatched"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(2, modified);
+        var employees = await _employeeRepository.GetByIdsAsync(ids);
+        Assert.Equal(2, employees.Count);
+        Assert.All(employees, e => Assert.Equal("ActionPatched", e.CompanyName));
+    }
+
+    [Fact]
     public async Task PatchAsync_MultipleIdsWithSomeNotFound_ReportsPartialFailure()
     {
         // Arrange

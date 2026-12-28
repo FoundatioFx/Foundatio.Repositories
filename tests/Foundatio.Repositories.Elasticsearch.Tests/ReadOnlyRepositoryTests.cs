@@ -503,6 +503,23 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithIdsDifferingOnlyByCase_TreatsIdsAsDistinct()
+    {
+        // Arrange
+        await _identityRepository.AddAsync(
+            [IdentityGenerator.Generate("aB1"), IdentityGenerator.Generate("Ab1"), IdentityGenerator.Generate("other")],
+            o => o.ImmediateConsistency());
+
+        // Act
+        var included = await _identityRepository.FindAsync(q => q.Id("aB1", "Ab1"));
+        var excluded = await _identityRepository.FindAsync(q => q.ExcludedId("aB1", "Ab1"));
+
+        // Assert
+        Assert.Equal(["Ab1", "aB1"], included.Documents.Select(i => i.Id).Order(StringComparer.Ordinal));
+        Assert.Equal("other", Assert.Single(excluded.Documents).Id);
+    }
+
+    [Fact]
     public async Task GetByIdsWithTimeSeriesAsync()
     {
         var utcNow = DateTime.UtcNow;

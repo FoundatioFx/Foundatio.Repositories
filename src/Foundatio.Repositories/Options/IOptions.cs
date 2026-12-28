@@ -172,24 +172,40 @@ public static class OptionsExtensions
         return options.Values.Get(name, new HashSet<T>());
     }
 
+    /// <summary>
+    /// Adds a value to a set option. Values that differ only by case are treated as duplicates.
+    /// </summary>
     public static T AddSetOptionValue<T>(this T options, string name, string value) where T : IOptions
+    {
+        return options.AddSetOptionValue(name, value, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Adds values to a set option. Values that differ only by case are treated as duplicates.
+    /// </summary>
+    public static T AddSetOptionValue<T>(this T options, string name, IEnumerable<string> values) where T : IOptions
+    {
+        return options.AddSetOptionValue(name, values, StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static T AddSetOptionValue<T>(this T options, string name, string value, StringComparer comparer) where T : IOptions
     {
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.GetOwnCollection<HashSet<string>>(name) ?? new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
+        var setOption = options.GetOwnCollection<HashSet<string>>(name) ?? new HashSet<string>(options.SafeGetSet<string>(name), comparer);
         setOption.Add(value);
         options.SetOwnCollection(name, setOption);
 
         return options;
     }
 
-    public static T AddSetOptionValue<T>(this T options, string name, IEnumerable<string> values) where T : IOptions
+    internal static T AddSetOptionValue<T>(this T options, string name, IEnumerable<string> values, StringComparer comparer) where T : IOptions
     {
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.GetOwnCollection<HashSet<string>>(name) ?? new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
+        var setOption = options.GetOwnCollection<HashSet<string>>(name) ?? new HashSet<string>(options.SafeGetSet<string>(name), comparer);
         setOption.AddRange(values);
         options.SetOwnCollection(name, setOption);
 

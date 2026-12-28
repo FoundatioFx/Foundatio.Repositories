@@ -308,6 +308,8 @@ var results = await repository.FindAsync(q => q.Id("emp-1", "emp-2", "emp-3"));
 var results = await repository.FindAsync(q => q.ExcludedId("emp-1"));
 ```
 
+IDs are case-sensitive, as they are in Elasticsearch: `emp-1` and `EMP-1` are different documents.
+
 ### System Filter
 
 Use a system filter for rules that every query must follow, such as the tenant:
