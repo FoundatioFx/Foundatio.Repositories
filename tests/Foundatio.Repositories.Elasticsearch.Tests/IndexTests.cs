@@ -1919,6 +1919,24 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task DeleteAsync_WhenOtherIndexDoesNotDeriveFromIndex_KeepsItsPartitions()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, name);
+        configuration.AddIndex(index);
+        configuration.AddIndex(IndexCompatibilityReaderTests.IndexDecorator.Create(new DailyIndex(configuration, $"{name}-v2")));
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-v2-v1-2024.01.15");
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        Assert.Equal([$"{name}-v2-v1-2024.01.15"], await GetIndexNamesAsync(name));
+    }
+
+    [Fact]
     public async Task DeleteAsync_WithVersionedIndexAndNoAlias_KeepsRegisteredIndexNamedLikeAVersion()
     {
         // Arrange

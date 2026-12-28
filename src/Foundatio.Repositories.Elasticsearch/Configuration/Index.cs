@@ -438,7 +438,7 @@ public class Index : IIndex, IHaveLogger
     /// </param>
     internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
     {
-        var configuredIndexes = Configuration.Indexes.OfType<Index>().ToList();
+        var configuredIndexes = Configuration.Indexes.Select(GetNamingRules).ToList();
         bool isNameInUse = IsPhysicalIndexName(name) || configuredIndexes.Any(i => i.IsPhysicalIndexName(name));
         string[] aliasNames = [.. aliases ?? []];
         string[] names = isNameInUse ? [name] : aliasNames;
