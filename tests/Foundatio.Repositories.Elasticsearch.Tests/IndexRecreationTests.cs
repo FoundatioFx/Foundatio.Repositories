@@ -69,7 +69,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
             Assert.Equal(before[name].Definition, after[name].Definition);
         });
         Assert.Empty(await GetCopiesAsync());
-        foreach (var index in configuration.Indexes.OfType<Index>())
+        foreach (var index in configuration.Indexes.OfType<Configuration.Index>())
             Assert.DoesNotContain(await index.GetIndexCompatibilityAsync(TestCancellationToken), i => i.RequiresReindex);
     }
 
