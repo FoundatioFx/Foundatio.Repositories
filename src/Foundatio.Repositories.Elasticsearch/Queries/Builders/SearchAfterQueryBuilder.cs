@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -184,7 +185,8 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
 {
     /// <summary>
     /// Handles search_after paging by collecting sorts from context data,
-    /// adding the ID field for uniqueness, and reversing sorts for SearchBefore.
+    /// adding the ID field (and the index name for daily and monthly indexes) for uniqueness,
+    /// and reversing sorts for SearchBefore.
     /// This builder runs last (Int32.MaxValue priority) so it sees all accumulated sorts.
     /// </summary>
     /// <remarks>
@@ -282,6 +284,18 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                 if (!hasIdField)
                 {
                     sortFields.Add(new FieldSort { Field = idField });
+                }
+
+                // Daily and monthly indexes can contain the same id, and a Live cursor would skip the documents tied with it.
+                // Elasticsearch rejects a cursor without a value for each sort, so continue with the sorts the cursor was created with.
+                if (ctx.Options.GetElasticIndex()?.HasMultipleIndexes is true)
+                {
+                    var cursor = ctx.Options.GetSearchAfter() ?? ctx.Options.GetSearchBefore();
+                    bool sortByIndex = cursor is null
+                        ? ctx.Options.GetSearchAfterPagingMode() is SearchAfterPagingMode.Live
+                        : cursor.ElementAtOrDefault(sortFields.Count) is string or JsonElement { ValueKind: JsonValueKind.String };
+                    if (sortByIndex)
+                        sortFields.Add(new FieldSort { Field = "_index" });
                 }
 
                 // Reverse sort orders if searching before

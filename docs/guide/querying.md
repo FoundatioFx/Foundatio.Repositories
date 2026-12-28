@@ -408,7 +408,8 @@ var nextResults = await repository.FindAsync(
 > ```
 >
 > Note: the repository always appends the document id as a tiebreaker, so a query with no explicit
-> sort is safe. The danger is an explicit unstable sort key in `Live` mode.
+> sort is safe. For daily and monthly indexes, `Live` mode also appends the index name, because they can
+> contain the same id. The danger is an explicit unstable sort key in `Live` mode.
 
 ## Aggregations
 
