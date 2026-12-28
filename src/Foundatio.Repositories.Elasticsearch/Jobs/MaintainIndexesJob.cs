@@ -41,7 +41,7 @@ public class MaintainIndexesJob : IJob
             }, TimeSpan.FromMinutes(30), cancellationToken).AnyContext();
 
             if (!success)
-                _logger.LogInformation("Unable to acquire index maintenance lock.");
+                return JobResult.CancelledWithMessage("Unable to acquire index maintenance lock.");
         }
         catch (Exception ex)
         {
