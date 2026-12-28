@@ -1154,7 +1154,7 @@ Deleting a `DailyIndex` or `MonthlyIndex` removes the open partitions of every s
 - Indexes without a version number after `logs-v`, such as `logs-video-v1-2024.01.15`.
 - Indexes of another configured index with a longer name. If `logs-v2` is configured too, `logs-v2-v1-2024.01.15` belongs to it and is not version 2 of `logs`.
 
-Maintenance, reindexing, and mapping lookup leave the same indexes alone.
+Maintenance, reindexing, and mapping lookup leave the same indexes alone. Earlier versions added the aliases `logs` and `logs-9999.12.31` (`logs-9999.12` for a `MonthlyIndex`) to them, and upgrading doesn't remove these. If `GET logs-v*/_alias/logs` lists an index that isn't yours, remove both aliases from it, or queries on `logs` also return its documents.
 
 An index that is not configured but reads as a version, such as `logs-v2-backup`, still counts as part of a `DailyIndex` or `MonthlyIndex` named `logs` and is deleted with it. Don't use the `{name}-v{number}` prefix for anything else. A `VersionedIndex` only owns `{name}-v{number}` and its `-error` index. If you derive from `VersionedIndex` and add a suffix to the index names, set `HasMultipleIndexes = true`, or `DeleteIndexAsync($"{Name}-v*")` keeps them.
 
