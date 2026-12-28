@@ -212,9 +212,8 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
     /// <remarks>
     /// Also logs a warning when Live-mode search_after paging is combined with an unstable sort
     /// key (<c>_doc</c> or <c>_score</c>), since those keys are only stable within a Point-In-Time
-    /// and can otherwise cause paging to silently skip documents or stop early. Because the same
-    /// <see cref="ICommandOptions"/> instance is reused across <c>FindResults.NextPageAsync()</c>
-    /// calls, the warning is only logged once per paging session (i.e. on the first page).
+    /// and can otherwise cause paging to silently skip documents or stop early. The warning is only
+    /// logged once per paging session, because later pages use a copy of the first page's options.
     /// </remarks>
     public class SearchAfterQueryBuilder : IElasticQueryBuilder
     {
@@ -249,9 +248,8 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                 // mode, where a frozen view keeps these sort keys stable.
                 bool warnOnUnstableSort = ctx.Options.GetSearchAfterPagingMode() is SearchAfterPagingMode.Live;
 
-                // The same ICommandOptions instance is reused across FindResults.NextPageAsync() calls,
-                // so BuildAsync runs once per page. Only warn on the first page to avoid flooding logs
-                // with the same warning for every page of a long-running paging session.
+                // BuildAsync runs once per page with a copy of the first page's options. Only warn on the
+                // first page to avoid flooding logs with the same warning for a long-running paging session.
                 bool alreadyWarned = ctx.Options.SafeGetOption<bool>(SearchAfterQueryExtensions.UnstableSortWarnedKey, false);
 
                 // SortOptions is a discriminated union: _doc/_score can arrive either as a FieldSort

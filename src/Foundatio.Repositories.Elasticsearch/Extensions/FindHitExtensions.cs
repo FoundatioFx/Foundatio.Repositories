@@ -141,7 +141,9 @@ public static class FindHitExtensions
         }
         else if (sort.Script != null)
         {
-            sort.Script.Order = !sort.Script.Order.HasValue || sort.Script.Order == SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
+            var order = sort.Script.Order ?? SortOrder.Asc;
+            sort.Script.Mode ??= order is SortOrder.Asc ? SortMode.Min : SortMode.Max;
+            sort.Script.Order = order is SortOrder.Asc ? SortOrder.Desc : SortOrder.Asc;
         }
 
         return sort;

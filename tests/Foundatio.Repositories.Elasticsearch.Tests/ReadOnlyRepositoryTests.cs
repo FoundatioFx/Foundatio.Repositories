@@ -789,6 +789,22 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithAsyncQueryAndOneMissingIndex_ReturnsDocumentsFromOtherIndexes()
+    {
+        // Arrange
+        var utcDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await _dailyRepository.AddAsync(LogEventGenerator.Generate(createdUtc: utcDate), o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _dailyRepository.FindAsync(q => q.Index(utcDate, utcDate.AddDays(1)), o => o.AsyncQuery(TimeSpan.FromSeconds(10)));
+        var count = await _dailyRepository.CountAsync(q => q.Index(utcDate, utcDate.AddDays(1)), o => o.AsyncQuery(TimeSpan.FromSeconds(10)));
+
+        // Assert
+        Assert.Single(results.Documents);
+        Assert.Equal(1, count.Total);
+    }
+
+    [Fact]
     public async Task CountWithAsyncQueryAsync()
     {
         var identity1 = await _identityRepository.AddAsync(IdentityGenerator.Default, o => o.ImmediateConsistency());

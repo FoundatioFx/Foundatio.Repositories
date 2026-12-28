@@ -422,7 +422,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             result = await GetCachedQueryResultAsync<FindResults<TResult>>(options!, cacheSuffix: cacheSuffix).AnyContext();
             if (result != null)
             {
-                ((IFindResults<TResult>)result).GetNextPageFunc = async previousResults => await GetNextPageFunc(previousResults, query, options!).AnyContext();
+                result = CopyPage(result);
+                SetNextPageFunc(result, query, options);
                 return result;
             }
         }
@@ -511,10 +512,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (pagingStrategy is PagingStrategy.SearchAfterPointInTime && !result.HasMore && options.IsRepoOwnedPointInTime())
             await CloseRepoOwnedPointInTimeAsync(result.GetPointInTimeId()).AnyContext();
 
-        if (allowCaching && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
-            await SetCachedQueryResultAsync(options, result, cacheSuffix: cacheSuffix).AnyContext();
+        if (allowCaching && options.ShouldUseCache() && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
+            await SetCachedQueryResultAsync(options, CopyPage(result), cacheSuffix: cacheSuffix).AnyContext();
 
-        ((IFindResults<TResult>)result).GetNextPageFunc = previousResults => GetNextPageFunc(previousResults, query, options);
+        SetNextPageFunc(result, query, options);
 
         return result;
     }
@@ -523,6 +524,24 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     {
         var response = await _client.AsyncSearch.DeleteAsync(queryId).AnyContext();
         _logger.LogRequest(response);
+    }
+
+    /// <summary>
+    /// NextPageAsync replaces the page in place, which would also change the page in an in-memory cache.
+    /// </summary>
+    private static FindResults<TResult> CopyPage<TResult>(FindResults<TResult> results) where TResult : class, new()
+    {
+        var page = new FindResults<TResult>(results.Hits, results.Total, results.Aggregations, null, results.Data);
+        ((IFindResults<TResult>)page).Page = results.Page;
+        ((IFindResults<TResult>)page).HasMore = results.HasMore;
+        return page;
+    }
+
+    private void SetNextPageFunc<TResult>(FindResults<TResult> results, IRepositoryQuery query, ICommandOptions options) where TResult : class, new()
+    {
+        // The caller may change the options or use them for another search before reading the next page.
+        options = options.Clone();
+        ((IFindResults<TResult>)results).GetNextPageFunc = previousResults => GetNextPageFunc(previousResults, query, options);
     }
 
     private async Task<FindResults<TResult>> GetNextPageFunc<TResult>(FindResults<TResult> previousResults, IRepositoryQuery query, ICommandOptions options) where TResult : class, new()
@@ -538,7 +557,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return results;
         }
 
-        // Leave the options as they are, because the caller may retry this page or use them for another search.
+        // Leave the options as they are, because the caller may retry this page.
         options = options.Clone();
         if (options.HasSearchBefore())
             options.SearchBeforeToken(previousResults.GetSearchBeforeToken(), ElasticIndex.Configuration.Serializer);
