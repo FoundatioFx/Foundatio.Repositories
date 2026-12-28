@@ -3185,7 +3185,7 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
             return query.SortAscending(e => e.Age);
 
         SortOptions sort = sortType is "distance"
-            ? new GeoDistanceSort { Field = "location", Location = [GeoLocation.Text("0,0")] }
+            ? new GeoDistanceSort { Field = Infer.Field<Employee>(e => e.Location), Location = [GeoLocation.Text("0,0")] }
             : new ScriptSort { Type = ScriptSortType.Number, Script = new Script { Source = "doc['age'].value" } };
         return query.AddCollectionOptionValue<IRepositoryQuery<Employee>, SortOptions>(SortQueryExtensions.SortsKey, sort);
     }
