@@ -51,7 +51,7 @@ Query with specific questions, not single keywords. Both libraries are indexed w
 | Task | v8+ | v7 (NEST) |
 | --- | --- | --- |
 | Queries, patches, aggregations, pagination, mappings | Read [references/patterns.md](references/patterns.md) | Read [references/patterns-v7.md](references/patterns-v7.md) |
-| Index types, versioning, retention, reindex scripts | Read [references/index-lifecycle.md](references/index-lifecycle.md) | Read [references/index-lifecycle.md](references/index-lifecycle.md) |
+| Index types, versioning, retention, reindex scripts, Elasticsearch major upgrades | Read [references/index-lifecycle.md](references/index-lifecycle.md) | Read [references/index-lifecycle.md](references/index-lifecycle.md) |
 | Migrating from v7 to v8 | Read [references/upgrading-from-nest.md](references/upgrading-from-nest.md) | Read [references/upgrading-from-nest.md](references/upgrading-from-nest.md) |
 
 Do NOT read both patterns files. Read exactly one based on the detected version.
@@ -148,3 +148,4 @@ IReadOnlyRepository<T>
 - **Patches do not fire `DocumentsSaving`/`DocumentsSaved`**: Patch operations only fire `DocumentsChanged`.
 - **Patches do not detect soft-delete transitions**: Even if a patch sets `IsDeleted = true`, the `ChangeType` is always `Saved`. Soft-delete detection requires `SaveAsync` with `OriginalsEnabled = true`.
 - **Large documents can make `ReindexAsync` trip Elasticsearch's indexing pressure limit**: The default reindex batch size (1000 docs) can produce a bulk sub-request bigger than a node's `indexing_pressure.memory.limit` (10% of heap), causing `es_rejected_execution_exception` ("rejected execution of coordinating operation"). Set `ReindexBatchSize`/`ReindexRequestsPerSecond` (must be positive and finite, or `ReindexAsync` throws `ArgumentOutOfRangeException`; a `null` work item throws `ArgumentNullException`) on the index to throttle. Task-status polling backs off exponentially with jitter (1s → 30s cap, +/-25%) on failure. A low `ReindexRequestsPerSecond` also extends the reindex's stall-detection timeout (default 10 minutes) so a healthy but slow, throttled reindex isn't cancelled as falsely "stalled". See [index-lifecycle.md](references/index-lifecycle.md#reindexasync).
+- **Recreate old indexes before an Elasticsearch major upgrade**: The next major version rejects indexes created by an older one. Raise `version` by one and reindex with writers stopped, even when the mapping hasn't changed. Where the version can't be raised (`Index<T>` and the `AddCustomFieldIndex` index), use the Upgrade Assistant, and never remove the alias it leaves under the original name. See [references/index-lifecycle.md](references/index-lifecycle.md).

@@ -1183,6 +1183,34 @@ The credentials need the `monitor` cluster privilege and the `view_index_metadat
 
 A schema version (`employees-v2`) is unrelated to the Elasticsearch version that created the index. Use the Upgrade Assistant to check indexes that Foundatio does not manage.
 
+### Recreate Indexes Before an Elasticsearch Major Upgrade
+
+To recreate a `VersionedIndex`, `DailyIndex`, or `MonthlyIndex`, raise its schema `version` by one and reindex, even when the mapping has not changed. The data is copied into indexes created by the current server, which the next major version accepts. Plan downtime for writes and do this while still running the current major version:
+
+1. Take a snapshot. Each old index is deleted once its copy is complete, so the snapshot is your way back.
+2. Stop everything that writes to the indexes, including jobs and queue processors.
+3. Raise `version` by one on each of these indexes that the [check](#check-indexes-before-an-elasticsearch-major-upgrade) reports, then run:
+
+   ```csharp
+   await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+   await configuration.ReindexAsync();
+   ```
+
+4. Run the check again, and do not treat `ReindexAsync` returning as proof that every index moved. If daily or monthly partitions have different schema versions, each run moves only the oldest version, so repeat while the list gets shorter.
+5. Deal with what the check still reports. `GET employees/_alias` lists the indexes in use:
+   - **The old index still has the alias.** Don't delete it. A rejected document or an interruption stopped the copy, so the new index is incomplete. The index ending in `-error` contains only rejected documents, not those that were never copied. Delete the new index and its `-error` index, fix the mapping or the reindex script, and repeat step 3.
+   - **The new index has the alias.** The run stopped after the switch, or the new index has fewer documents. Compare both and copy what is missing before you delete the old index.
+   - **The partition is past `MaxIndexAge`.** It is never copied; delete it.
+6. Clear the repository cache, then start the application. Cached documents still have their old version, and saving one throws `VersionConflictDocumentException`.
+
+Keep `DiscardIndexesOnReindex` at its default of `true` for daily and monthly indexes, and finish step 5 before starting the application. Maintenance, which also runs in `ConfigureIndexesAsync`, can move the aliases back to an old partition that still exists. While another partition still has the old schema version, the next `ReindexAsync` also copies a kept old partition again and overwrites documents that were changed or deleted since.
+
+New indexes are created from `ConfigureIndex`. Settings that were changed directly on the old index are not carried over, and aliases that you added yourself lose their filter and routing.
+
+Use Elastic's [Upgrade Assistant](https://www.elastic.co/docs/deploy-manage/upgrade/prepare-to-upgrade) for indexes whose schema version you cannot raise: every `Index<T>`, including `MigrationIndex`, and the index created by `AddCustomFieldIndex`. Do this before step 6, because the Upgrade Assistant blocks writes to an index while it copies it. It renames `settings` to `reindexed-v9-settings` and keeps the original name as an alias. Reads and writes keep working through that alias, so don't remove it. `DeleteAsync` no longer removes the index; delete it by its physical name.
+
+Do not use the Upgrade Assistant for your own versioned, daily, or monthly indexes. It renames `employees-v1` to `reindexed-v9-employees-v1`, and later schema upgrades and retention skip indexes with that name.
+
 ## Index Properties
 
 ### IIndex Interface
