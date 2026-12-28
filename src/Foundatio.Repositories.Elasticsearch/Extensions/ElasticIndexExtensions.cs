@@ -9,6 +9,7 @@ using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Elastic.Transport;
+using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Exceptions;
@@ -127,7 +128,7 @@ public static class ElasticIndexExtensions
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
 
-        if (IsFailedSubmit(response))
+        if (IsFailedAsyncSearch(response))
         {
             if (IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
@@ -184,7 +185,7 @@ public static class ElasticIndexExtensions
     /// <summary>
     /// The client reports a 404 as valid unless the body repeats the status, which a failed async search doesn't do.
     /// </summary>
-    private static bool IsFailedSubmit<T>(SubmitAsyncSearchResponse<T> response)
+    private static bool IsFailedAsyncSearch(ElasticsearchResponse response)
     {
         return !response.IsValidResponse || response.ApiCallDetails is { HttpStatusCode: 404 };
     }
@@ -221,7 +222,7 @@ public static class ElasticIndexExtensions
 
     public static CountResult ToCountResult<T>(this SubmitAsyncSearchResponse<T> response, ICommandOptions options, ITextSerializer serializer, ILogger? logger = null) where T : class, new()
     {
-        if (IsFailedSubmit(response))
+        if (IsFailedAsyncSearch(response))
         {
             if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
                 return new FindResults<T>();
@@ -248,9 +249,10 @@ public static class ElasticIndexExtensions
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
 
-        if (!response.IsValidResponse)
+        if (IsFailedAsyncSearch(response))
         {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+            // The options may not say that the query used a point in time, but an expired one leaves a search response.
+            if (response.Response is null && IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while searching"), response.OriginalException());
@@ -268,6 +270,8 @@ public static class ElasticIndexExtensions
 
         if (options.ShouldAutoDeleteAsyncQuery() && !response.IsRunning)
             data.Remove(AsyncQueryDataKeys.AsyncQueryId);
+        if (response.Response.PitId is not null)
+            data.Add(ElasticDataKeys.PointInTimeId, response.Response.PitId);
 
         var results = new FindResults<T>(docs, response.Response.Total, response.ToAggregations(serializer, logger), null, data);
         var protectedResults = (IFindResults<T>)results;
@@ -301,9 +305,10 @@ public static class ElasticIndexExtensions
 
     public static CountResult ToCountResult<T>(this GetAsyncSearchResponse<T> response, ICommandOptions options, ITextSerializer serializer, ILogger? logger = null) where T : class, new()
     {
-        if (!response.IsValidResponse)
+        if (IsFailedAsyncSearch(response))
         {
-            if (response.ApiCallDetails.HttpStatusCode.GetValueOrDefault() == 404)
+            // The options may not say that the query used a point in time, but an expired one leaves a search response.
+            if (response.Response is null && IsMissingIndex(response.ApiCallDetails, options))
                 return new FindResults<T>();
 
             throw new DocumentException(response.GetErrorMessage("Error while counting"), response.OriginalException());
