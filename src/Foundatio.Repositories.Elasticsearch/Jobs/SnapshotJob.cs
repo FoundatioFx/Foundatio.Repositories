@@ -65,6 +65,7 @@ public class SnapshotJob : IJob
         string? state = null;
         using var lockCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         lockCancellationTokenSource.CancelAfter(TimeSpan.FromMinutes(30));
+        // The token passed to the callback is the one that limits the wait for the lock, so it must not stop a running snapshot.
         bool gotLock = await _lockProvider.TryUsingAsync("es-snapshot", async _ =>
         {
             var sw = Stopwatch.StartNew();
