@@ -257,6 +257,7 @@ public class DailyIndex : VersionedIndex
         if (indexes.Count == 0)
             return;
 
+        var failures = new List<Exception>();
         var reindexer = new ElasticReindexer(Configuration.Client, Configuration.Serializer, _logger);
         foreach (var index in indexes)
         {
@@ -283,16 +284,28 @@ public class DailyIndex : VersionedIndex
             await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
 
             await reindexLock.RenewAsync().AnyContext();
-            await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
+            try
             {
-                await reindexLock.RenewAsync().AnyContext();
+                await reindexer.ReindexAsync(reindexWorkItem, async (progress, message) =>
+                {
+                    await reindexLock.RenewAsync().AnyContext();
 
-                if (progressCallbackAsync is not null)
-                    await progressCallbackAsync(progress, message).AnyContext();
-                else
-                    _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
-            }).AnyContext();
+                    if (progressCallbackAsync is not null)
+                        await progressCallbackAsync(progress, message).AnyContext();
+                    else
+                        _logger.LogInformation("Reindex Progress {Progress:F1}%: {Message}", progress, message);
+                }).AnyContext();
+            }
+            catch (RepositoryException ex)
+            {
+                // The other partitions don't depend on this one.
+                _logger.LogError(ex, "Failed to reindex {OldIndex}: {Message}", index.Index, ex.Message);
+                failures.Add(ex);
+            }
         }
+
+        if (failures.Count > 0)
+            throw new AggregateException($"Failed to reindex {failures.Count} partitions of {Name}", failures);
     }
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)

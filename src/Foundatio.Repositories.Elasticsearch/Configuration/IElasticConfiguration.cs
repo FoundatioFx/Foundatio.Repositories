@@ -68,5 +68,6 @@ public interface IElasticConfiguration : IDisposable
     Task DeleteIndexesAsync(IEnumerable<IIndex>? indexes = null);
 
     /// <summary>Reindexes outdated versioned indexes to their latest version.</summary>
+    /// <exception cref="AggregateException">One or more indexes could not be reindexed. The others were.</exception>
     Task ReindexAsync(IEnumerable<IIndex>? indexes = null, Func<int, string?, Task>? progressCallbackAsync = null);
 }
