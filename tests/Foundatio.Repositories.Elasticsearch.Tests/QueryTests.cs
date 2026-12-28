@@ -1966,7 +1966,7 @@ public sealed class QueryTests : ElasticRepositoryTestBase
             .FilterExpression("filter_age:19").SystemFilter((ISystemFilter)systemFilter));
 
         // Assert
-        Assert.Contains(results.Documents, e => e.Id == both.Id);
+        Assert.Contains(results.Documents, e => String.Equals(e.Id, both.Id));
         Assert.All(results.Documents, e => Assert.Equal(19, e.Age));
     }
 
