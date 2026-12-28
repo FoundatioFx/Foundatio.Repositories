@@ -349,7 +349,7 @@ public sealed class SearchAfterPagingTests : ElasticRepositoryTestBase
         // The query hands the same sort to every page.
         SortOptions sort = scriptSort
             ? new ScriptSort { Type = ScriptSortType.Number, Script = new Script { Source = "doc['age'].value" } }
-            : new GeoDistanceSort { Field = "location", Location = [GeoLocation.Text("0,0")] };
+            : new GeoDistanceSort { Field = Infer.Field<Employee>(e => e.Location), Location = [GeoLocation.Text("0,0")] };
         IRepositoryQuery<Employee> CreateQuery() => new RepositoryQuery<Employee>().AddCollectionOptionValue<IRepositoryQuery<Employee>, SortOptions>(SortQueryExtensions.SortsKey, sort);
 
         await _employeeRepository.AddAsync(Enumerable.Range(1, 8).Select(i => EmployeeGenerator.Generate(name: $"Employee {i}", age: i, location: $"0,{i}")), o => o.ImmediateConsistency());

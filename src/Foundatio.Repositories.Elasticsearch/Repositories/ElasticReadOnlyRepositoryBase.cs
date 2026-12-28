@@ -962,7 +962,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to close repository-owned point in time; it will expire after its keep-alive window");
+            _logger.LogWarning(ex, "Failed to close repository-owned point in time; it will expire after its keep-alive window: {Message}", ex.Message);
         }
     }
 
@@ -983,7 +983,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to clear scroll; it will expire after its keep-alive window");
+            _logger.LogWarning(ex, "Failed to clear scroll; it will expire after its keep-alive window: {Message}", ex.Message);
         }
     }
 
