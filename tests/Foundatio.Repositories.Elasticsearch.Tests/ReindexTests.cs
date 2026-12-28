@@ -398,6 +398,35 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheNewVersionExists_StillUpdatesItsMappingOnTheNextWrite()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2, null, map => map
+            .Dynamic(DynamicMapping.False)
+            .Properties(p => p.SetupDefaults().Keyword(e => e.CompanyId)));
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction version1Scope = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        var createResponse = await _client.Indices.CreateAsync(version2Index.VersionedName, d => d.Mappings(m => m.Dynamic(DynamicMapping.False)), TestCancellationToken);
+        Assert.True(createResponse.IsValidResponse, createResponse.DebugInformation);
+
+        // Act
+        await version2Index.ReindexAsync();
+        await new EmployeeRepository(version2Index).AddAsync(EmployeeGenerator.Generate(companyId: "ACME-1"), o => o.ImmediateConsistency());
+
+        // Assert
+        var response = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        Assert.IsType<KeywordProperty>(response.Mappings[version2Index.VersionedName].Mappings.Properties?["companyId"]);
+    }
+
+    [Fact]
     public async Task CanReindexVersionedIndexWithReindexScriptAsync()
     {
         var version1Index = new VersionedEmployeeIndex(_configuration, 1);
