@@ -1378,7 +1378,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
         public override Task RemoveAsync(IEnumerable<LogEvent> documents, ICommandOptions? options = null)
         {
-            documents = documents.Where(d => d.Id != ProtectedId).ToList();
+            documents = documents.Where(d => !String.Equals(d.Id, ProtectedId)).ToList();
             RemovedCounts.Add(documents.Count());
             return base.RemoveAsync(documents, options);
         }

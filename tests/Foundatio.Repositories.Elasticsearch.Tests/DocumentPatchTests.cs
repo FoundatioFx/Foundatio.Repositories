@@ -1605,7 +1605,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
 
         // Assert
         var stored = await _employeeRepository.GetAllAsync(o => o.ImmediateConsistency());
-        Assert.Equal(2, stored.Documents.Count(e => e.Name == "patched"));
+        Assert.Equal(2, stored.Documents.Count(e => String.Equals(e.Name, "patched")));
     }
 
     [Fact]

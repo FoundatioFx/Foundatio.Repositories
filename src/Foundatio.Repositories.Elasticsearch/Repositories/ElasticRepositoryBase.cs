@@ -492,7 +492,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     {
         var failed = failures.ToList();
         if (failed.Count > 0)
-            _logger.LogError(exception, "Stopped {Action} after {Failed} of {Total} documents had failed: {Failures}", action, failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")));
+            _logger.LogError(exception, "Stopped {Action} after {Failed} of {Total} documents had failed: {Failures}: {Message}", action, failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")), exception.Message);
     }
 
     /// <summary>Patches the documents in one request, and repeats it for the ones that are safe to send again.</summary>
