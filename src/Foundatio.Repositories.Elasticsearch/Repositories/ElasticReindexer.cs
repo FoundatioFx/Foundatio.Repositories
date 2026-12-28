@@ -10,6 +10,8 @@ using Elastic.Clients.Elasticsearch.Core.Search;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Elastic.Clients.Elasticsearch.QueryDsl;
+using Elastic.Clients.Elasticsearch.Tasks;
+using Elastic.Transport;
 using Elastic.Transport.Products.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
@@ -27,13 +29,15 @@ namespace Foundatio.Repositories.Elasticsearch;
 public class ElasticReindexer
 {
     private readonly ElasticsearchClient _client;
-    private readonly ITextSerializer _serializer;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger _logger;
     private readonly IResiliencePolicyProvider _resiliencePolicyProvider;
     private readonly IResiliencePolicy _resiliencePolicy;
     private const string ID_FIELD = "id";
     private const int MAX_STATUS_FAILS = 10;
+
+    // Not the application's serializer, because its naming policy doesn't have to match the names Elasticsearch uses.
+    private static readonly JsonSerializerOptions _taskSerializerOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
     /// <summary>
     /// Returns the distributed lock resource name for serializing reindex operations on the given alias.
@@ -55,8 +59,10 @@ public class ElasticReindexer
 
     public ElasticReindexer(ElasticsearchClient client, ITextSerializer serializer, TimeProvider timeProvider, IResiliencePolicyProvider resiliencePolicyProvider, ILogger? logger = null)
     {
+        // The serializer isn't used anymore. It stays a parameter so that existing calls still compile.
+        ArgumentNullException.ThrowIfNull(serializer);
+
         _client = client;
-        _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _resiliencePolicyProvider = resiliencePolicyProvider ?? new ResiliencePolicyProvider();
         _logger = logger ?? NullLogger.Instance;
@@ -64,6 +70,10 @@ public class ElasticReindexer
         _resiliencePolicy = _resiliencePolicyProvider.GetPolicy<ElasticReindexer>(fallback => fallback.WithMaxAttempts(5).WithDelay(TimeSpan.FromSeconds(10)), _logger, _timeProvider);
     }
 
+    /// <summary>
+    /// Copies the old index to the new one, moves the aliases and, if requested, deletes the old index.
+    /// </summary>
+    /// <exception cref="RepositoryException">Not every document was copied, or the aliases could not be moved. The old index is kept.</exception>
     public async Task ReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task>? progressCallbackAsync = null)
     {
         ArgumentNullException.ThrowIfNull(workItem);
@@ -112,10 +122,6 @@ public class ElasticReindexer
         var startTime = _timeProvider.GetUtcNow().UtcDateTime.AddSeconds(-1);
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 90, workItem.StartUtc).AnyContext();
-
-        if (!firstPassResult.Succeeded)
-            return;
-
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
 
         // TODO: Check to make sure the docs have been added to the new index before changing alias
@@ -143,7 +149,7 @@ public class ElasticReindexer
                 if (!bulkResponse.IsValidResponse)
                 {
                     _logger.LogErrorRequest(bulkResponse, "Error updating aliases during reindex");
-                    return;
+                    throw new RepositoryException(bulkResponse.GetErrorMessage($"Error moving aliases from {workItem.OldIndex} to {workItem.NewIndex}"), bulkResponse.OriginalException());
                 }
 
                 _logger.LogRequest(bulkResponse);
@@ -157,13 +163,9 @@ public class ElasticReindexer
         if (!refreshResponse.IsValidResponse)
             _logger.LogWarning("Failed to refresh indices before second reindex pass for {OldIndex} -> {NewIndex}: {Error}", workItem.OldIndex, workItem.NewIndex, refreshResponse.ElasticsearchServerError);
 
-        ReindexResult? secondPassResult = null;
         if (!String.IsNullOrEmpty(workItem.TimestampField))
         {
-            secondPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 92, 96, startTime).AnyContext();
-            if (!secondPassResult.Succeeded)
-                return;
-
+            var secondPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 92, 96, startTime).AnyContext();
             await progressCallbackAsync(97, $"Total: {secondPassResult.Total:N0} Completed: {secondPassResult.Completed:N0}").AnyContext();
         }
         else
@@ -172,10 +174,7 @@ public class ElasticReindexer
 
             async Task RunObjectIdSecondPassAsync()
             {
-                secondPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 92, 96, startTime).AnyContext();
-                if (!secondPassResult.Succeeded)
-                    return;
-
+                var secondPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 92, 96, startTime).AnyContext();
                 await progressCallbackAsync(97, $"Total: {secondPassResult.Total:N0} Completed: {secondPassResult.Completed:N0}").AnyContext();
             }
 
@@ -203,17 +202,9 @@ public class ElasticReindexer
                     await RunObjectIdSecondPassAsync().AnyContext();
                     break;
             }
-
-            if (secondPassResult is { Succeeded: false })
-                return;
         }
 
-        long totalFailures = firstPassResult.Failures;
-        if (secondPassResult != null)
-            totalFailures += secondPassResult.Failures;
-
-        bool hasFailures = totalFailures > 0;
-        if (!hasFailures && workItem.DeleteOld && workItem.OldIndex != workItem.NewIndex)
+        if (workItem.DeleteOld && workItem.OldIndex != workItem.NewIndex)
         {
             refreshResponse = await _client.Indices.RefreshAsync(Indices.All).AnyContext();
             _logger.LogRequest(refreshResponse);
@@ -248,6 +239,9 @@ public class ElasticReindexer
         await progressCallbackAsync(100, "Reindex complete").AnyContext();
     }
 
+    /// <summary>
+    /// Copies the documents and returns once Elasticsearch has confirmed that it processed every one of them. Throws otherwise.
+    /// </summary>
     private async Task<ReindexResult> InternalReindexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress = 0, int endProgress = 100, DateTime? startTime = null, CancellationToken cancellationToken = default)
     {
         var query = startTime.HasValue ? CreateRangeQuery(workItem.TimestampField, startTime.Value) : null;
@@ -284,14 +278,17 @@ public class ElasticReindexer
             _logger.LogError("Reindex failed to start - no task returned. Response valid: {IsValid}, Reason: {Reason}",
                 result.IsValidResponse, result.ElasticsearchServerError?.Error?.Reason ?? "Unknown");
             _logger.LogErrorRequest(result, "Reindex failed");
-            return new ReindexResult { Total = 0, Completed = 0 };
+            throw new RepositoryException(result.GetErrorMessage($"Reindex {workItem.OldIndex} -> {workItem.NewIndex} did not start"), result.OriginalException());
         }
 
         _logger.LogInformation("Reindex Task Id: {ReindexTaskId}", result.Task.FullyQualifiedId);
         _logger.LogRequest(result);
         long totalDocs = result.Total ?? 0;
 
+        // The result and the failed documents are only in the raw response, which the client discards by default.
+        var statusRequest = new GetTasksRequest(result.Task.FullyQualifiedId) { RequestConfiguration = new RequestConfiguration { DisableDirectStreaming = true } };
         bool taskSuccess = false;
+        string error = "it was canceled";
         TaskReindexResult? lastReindexResponse = null;
         int statusGetFails = 0;
         long lastProgress = 0;
@@ -299,7 +296,7 @@ public class ElasticReindexer
         var sw = Stopwatch.StartNew();
         do
         {
-            var status = await _client.Tasks.GetAsync(result.Task.FullyQualifiedId, cancellationToken).AnyContext();
+            var status = await _client.Tasks.GetAsync(statusRequest, cancellationToken).AnyContext();
             if (status.IsValidResponse)
             {
                 _logger.LogRequest(status);
@@ -313,6 +310,7 @@ public class ElasticReindexer
                 {
                     _logger.LogError("Failed to get the status {FailureCount} times in a row for reindex task {ReindexTaskId} reindexing {OldIndex} -> {NewIndex}",
                         statusGetFails, result.Task.FullyQualifiedId, workItem.OldIndex, workItem.NewIndex);
+                    error = $"the status of task {result.Task.FullyQualifiedId} could not be read";
                     break;
                 }
 
@@ -324,10 +322,11 @@ public class ElasticReindexer
 
             statusGetFails = 0;
 
-            var response = status.DeserializeRaw<TaskWithReindexResponse>(_serializer);
+            var response = JsonSerializer.Deserialize<TaskWithReindexResponse>(status.ApiCallDetails.ResponseBodyInBytes, _taskSerializerOptions);
             if (response?.Error != null)
             {
-                _logger.LogError("Error reindex: {Type}, {Reason}, Cause: {CausedBy} Stack: {Stack}", response.Error.Type, response.Error.Reason, response.Error.Caused_By?.Reason, String.Join("\r\n", response.Error.Script_Stack ?? new List<string>()));
+                _logger.LogError("Error reindex: {Type}, {Reason}, Cause: {CausedBy} Stack: {Stack}", response.Error.Type, response.Error.Reason, response.Error.CausedBy?.Reason, String.Join("\r\n", response.Error.ScriptStack ?? new List<string>()));
+                error = $"{response.Error.Type}: {response.Error.Reason} {response.Error.CausedBy?.Reason}".TrimEnd();
                 break;
             }
 
@@ -343,6 +342,7 @@ public class ElasticReindexer
                     Total = jsonElement.TryGetProperty("total", out var totalProp) ? totalProp.GetInt64() : 0,
                     Created = jsonElement.TryGetProperty("created", out var createdProp) ? createdProp.GetInt64() : 0,
                     Updated = jsonElement.TryGetProperty("updated", out var updatedProp) ? updatedProp.GetInt64() : 0,
+                    Deleted = jsonElement.TryGetProperty("deleted", out var deletedProp) ? deletedProp.GetInt64() : 0,
                     Noops = jsonElement.TryGetProperty("noops", out var noopsProp) ? noopsProp.GetInt64() : 0,
                     VersionConflicts = jsonElement.TryGetProperty("version_conflicts", out var conflictsProp) ? conflictsProp.GetInt64() : 0
                 };
@@ -354,6 +354,7 @@ public class ElasticReindexer
                     Total = dict.TryGetValue("total", out var totalVal) ? Convert.ToInt64(totalVal) : 0,
                     Created = dict.TryGetValue("created", out var createdVal) ? Convert.ToInt64(createdVal) : 0,
                     Updated = dict.TryGetValue("updated", out var updatedVal) ? Convert.ToInt64(updatedVal) : 0,
+                    Deleted = dict.TryGetValue("deleted", out var deletedVal) ? Convert.ToInt64(deletedVal) : 0,
                     Noops = dict.TryGetValue("noops", out var noopsVal) ? Convert.ToInt64(noopsVal) : 0,
                     VersionConflicts = dict.TryGetValue("version_conflicts", out var conflictsVal) ? Convert.ToInt64(conflictsVal) : 0
                 };
@@ -363,7 +364,7 @@ public class ElasticReindexer
                 _logger.LogWarning("Unexpected task status type {StatusType}: {Status}", status.Task.Status.GetType().Name, status.Task.Status);
             }
 
-            long lastCompleted = (taskStatus?.Created ?? 0) + (taskStatus?.Updated ?? 0) + (taskStatus?.Noops ?? 0);
+            long lastCompleted = (taskStatus?.Created ?? 0) + (taskStatus?.Updated ?? 0) + (taskStatus?.Deleted ?? 0) + (taskStatus?.Noops ?? 0);
 
             // restart the stop watch if there was progress made
             if (lastCompleted > lastProgress)
@@ -373,9 +374,10 @@ public class ElasticReindexer
             string lastMessage = $"[{workItem.NewIndex}] Total: {taskStatus?.Total:N0} Completed: {lastCompleted:N0} VersionConflicts: {taskStatus?.VersionConflicts:N0}";
             await progressCallbackAsync(CalculateProgress(taskStatus?.Total ?? 0, lastCompleted, startProgress, endProgress), lastMessage).AnyContext();
 
-            if (status.Completed && response?.Error == null)
+            if (status.Completed)
             {
-                taskSuccess = true;
+                taskSuccess = lastReindexResponse is not null;
+                error = "Elasticsearch did not return the result";
                 break;
             }
 
@@ -385,6 +387,7 @@ public class ElasticReindexer
             if (sw.Elapsed > noProgressTimeout)
             {
                 _logger.LogError("Timed out waiting for reindex {OldIndex} -> {NewIndex}. NoProgressTimeout: {NoProgressTimeout}", workItem.OldIndex, workItem.NewIndex, noProgressTimeout);
+                error = $"it made no progress for {noProgressTimeout}";
                 break;
             }
 
@@ -412,28 +415,37 @@ public class ElasticReindexer
             await TryCancelTaskAsync(result.Task, workItem.OldIndex, workItem.NewIndex).AnyContext();
         }
 
-        long failures = 0;
-        if (lastReindexResponse?.Failures != null && lastReindexResponse.Failures.Count > 0)
+        if (lastReindexResponse?.Failures is { Count: > 0 } failures)
         {
             _logger.LogError("Error while reindexing result");
 
             if (await CreateFailureIndexAsync(workItem).AnyContext())
             {
-                foreach (var failure in lastReindexResponse.Failures)
-                {
+                foreach (var failure in failures)
                     await HandleFailureAsync(workItem, failure).AnyContext();
-                    failures++;
-                }
             }
+
             taskSuccess = false;
+            error = $"{failures.Count:N0} document(s) could not be copied, see {workItem.NewIndex}-error. The first error is: {failures.First().Cause?.Reason}";
         }
 
         long total = lastReindexResponse?.Total ?? 0;
         long versionConflicts = lastReindexResponse?.VersionConflicts ?? 0;
-        long completed = (lastReindexResponse?.Created ?? 0) + (lastReindexResponse?.Updated ?? 0) + (lastReindexResponse?.Noops ?? 0);
+        long completed = (lastReindexResponse?.Created ?? 0) + (lastReindexResponse?.Updated ?? 0) + (lastReindexResponse?.Deleted ?? 0) + (lastReindexResponse?.Noops ?? 0);
         string message = $"Total: {total:N0} Completed: {completed:N0} VersionConflicts: {versionConflicts:N0}";
         await progressCallbackAsync(CalculateProgress(total, completed, startProgress, endProgress), message).AnyContext();
-        return new ReindexResult { Total = total, Completed = completed, Failures = failures, Succeeded = taskSuccess };
+
+        // Elasticsearch reports a task that was canceled or timed out as completed, without an error.
+        if (taskSuccess && (lastReindexResponse?.Canceled is not null || completed + versionConflicts < total))
+        {
+            taskSuccess = false;
+            error = $"only {completed:N0} of {total:N0} documents were processed";
+        }
+
+        if (!taskSuccess)
+            throw new RepositoryException($"Reindex {workItem.OldIndex} -> {workItem.NewIndex} is incomplete: {error}");
+
+        return new ReindexResult { Total = total, Completed = completed };
     }
 
     private async Task<bool> CreateFailureIndexAsync(ReindexWorkItem workItem)
@@ -694,8 +706,6 @@ public class ElasticReindexer
     {
         public long Total { get; init; }
         public long Completed { get; init; }
-        public long Failures { get; init; }
-        public bool Succeeded { get; init; }
     }
 
     private record TaskWithReindexResponse
@@ -708,9 +718,9 @@ public class ElasticReindexer
     {
         public string? Type { get; init; }
         public string? Reason { get; init; }
-        public List<string>? Script_Stack { get; init; }
+        public List<string>? ScriptStack { get; init; }
 
-        public TaskCause? Caused_By { get; init; }
+        public TaskCause? CausedBy { get; init; }
     }
 
     private record TaskCause
@@ -724,8 +734,10 @@ public class ElasticReindexer
         public long Total { get; init; }
         public long Created { get; init; }
         public long Updated { get; init; }
+        public long Deleted { get; init; }
         public long Noops { get; init; }
         public long VersionConflicts { get; init; }
+        public string? Canceled { get; init; }
 
         public IReadOnlyCollection<BulkIndexByScrollFailure>? Failures { get; init; }
     }
@@ -735,6 +747,7 @@ public class ElasticReindexer
         public long Total { get; init; }
         public long Created { get; init; }
         public long Updated { get; init; }
+        public long Deleted { get; init; }
         public long Noops { get; init; }
         public long VersionConflicts { get; init; }
     }
