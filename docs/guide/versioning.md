@@ -110,10 +110,10 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | `PatchAsync(ids)` ScriptPatch / PartialPatch with a default pipeline | runs `PatchAsync(id)` for each id | As for `PatchAsync(id)` | As for `PatchAsync(id)` |
 | `PatchAsync(ids)` ScriptPatch / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. Throws after processing the successes if any item still fails |
 | `PatchAllAsync` PartialPatch with a default pipeline | bulk index; `if_seq_no` from the search hits only for `IVersioned` entities | No | None. **Known gap:** a conflict aborts processing, as in the next row |
-| `PatchAllAsync` ScriptPatch (caching enabled) / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. **Known gap:** if any item in a batch still fails, the error is logged and processing stops: no exception, the batch's successes aren't counted or notified, and later batches aren't processed |
-| `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | **Known gap:** conflicting documents are skipped and only logged |
+| `PatchAllAsync` ScriptPatch (caching enabled, or with a cursor) / PartialPatch | bulk update with `retry_on_conflict` | No | Server-side. **Known gap:** if any item in a batch still fails, the error is logged and processing stops: no exception, the batch's successes aren't counted or notified, and later batches aren't processed |
+| `PatchAllAsync` ScriptPatch with caching disabled and no cursor | update-by-query, `conflicts=proceed` | No | **Known gap:** conflicting documents are skipped and only logged |
 | `RemoveAsync` | delete | **No** | Bulk only: 429/503 |
-| `RemoveAllAsync` (no listeners, no cache) | delete-by-query, `conflicts=proceed` | No | Re-runs up to `Retry(n) + 1` passes while conflicts remain. Leftovers are only logged |
+| `RemoveAllAsync` (no listeners, no cache, no cursor) | delete-by-query, `conflicts=proceed` | No | Re-runs up to `Retry(n) + 1` passes while conflicts remain. Leftovers are only logged |
 
 Patches are **last-write-wins by default** for your copy of the document. There's no option today to patch only if the document is still at a version you read. Use a read-modify-`SaveAsync` cycle when you need that.
 

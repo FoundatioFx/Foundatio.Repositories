@@ -3164,6 +3164,90 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(0, count);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RemoveAllAsync_WithCursor_KeepsDocumentsOnOtherSide(bool disableCache, bool searchBefore)
+    {
+        // Arrange
+        var repository = disableCache ? _identityRepositoryWithNoCaching : _identityRepository;
+        var identities = IdentityGenerator.GenerateIdentities(5);
+        await repository.AddAsync(identities, o => o.ImmediateConsistency());
+        string[] ids = identities.Select(i => i.Id).Order(StringComparer.Ordinal).ToArray();
+
+        // Act
+        long removed = await repository.RemoveAllAsync(q => q, o =>
+        {
+            o.Cache(false).ImmediateConsistency().PageLimit(1);
+            return searchBefore ? o.SearchBefore(ids[2]) : o.SearchAfter(ids[2]);
+        });
+
+        // Assert
+        Assert.Equal(2, removed);
+        var remaining = await repository.FindAsync(q => q);
+        Assert.Equal(searchBefore ? ids[2..] : ids[..3], remaining.Documents.Select(i => i.Id).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithPointInTime_KeepsLaterDocuments()
+    {
+        // Arrange
+        await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.GenerateIdentities(2), o => o.ImmediateConsistency());
+        var pointInTime = await _client.OpenPointInTimeAsync(_configuration.Identities.Name, p => p.KeepAlive("1m"), TestCancellationToken);
+        var later = await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+
+        // Act
+        long removed = await _identityRepositoryWithNoCaching.RemoveAllAsync(q => q, o => o.ImmediateConsistency().SearchAfterPaging(SearchAfterPagingMode.PointInTime).PointInTimeId(pointInTime.Id));
+
+        // Assert
+        Assert.Equal(2, removed);
+        var remaining = await _identityRepositoryWithNoCaching.FindAsync(q => q);
+        Assert.Equal(later.Id, Assert.Single(remaining.Documents).Id);
+        await _client.ClosePointInTimeAsync(p => p.Id(pointInTime.Id), TestCancellationToken);
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WithScrollId_KeepsDocumentsOfEarlierPages()
+    {
+        // Arrange
+        await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.GenerateIdentities(3), o => o.ImmediateConsistency());
+        var firstPage = await _identityRepositoryWithNoCaching.FindAsync(q => q, o => o.PageLimit(1).SnapshotPaging());
+
+        // Act
+        long removed = await _identityRepositoryWithNoCaching.RemoveAllAsync(q => q, o => o.ImmediateConsistency().PageLimit(1).SnapshotPagingScrollId(firstPage));
+
+        // Assert
+        Assert.Equal(2, removed);
+        var remaining = await _identityRepositoryWithNoCaching.FindAsync(q => q);
+        Assert.Equal(Assert.Single(firstPage.Documents).Id, Assert.Single(remaining.Documents).Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsync_WithScriptPatchAndCursor_KeepsDocumentsOnOtherSide(bool searchBefore)
+    {
+        // Arrange
+        var utcNow = DateTime.UtcNow;
+        var logs = Enumerable.Range(0, 5).Select(_ => LogEventGenerator.Generate(createdUtc: utcNow)).ToList();
+        await _dailyRepositoryWithNoCaching.AddAsync(logs, o => o.ImmediateConsistency());
+        string[] ids = logs.Select(l => l.Id).Order(StringComparer.Ordinal).ToArray();
+
+        // Act
+        long patched = await _dailyRepositoryWithNoCaching.PatchAllAsync(q => q, new ScriptPatch("ctx._source.value = 1;"), o =>
+        {
+            o.ImmediateConsistency().PageLimit(1);
+            return searchBefore ? o.SearchBefore(ids[2]) : o.SearchAfter(ids[2]);
+        });
+
+        // Assert
+        Assert.Equal(2, patched);
+        var results = await _dailyRepositoryWithNoCaching.FindAsync(q => q);
+        Assert.Equal(searchBefore ? ids[..2] : ids[3..], results.Documents.Where(l => l.Value is 1).Select(l => l.Id).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public async Task RemoveAllAsync_DeleteByQuery_AccumulatesDeletedCountAcrossConflictRetries()
     {

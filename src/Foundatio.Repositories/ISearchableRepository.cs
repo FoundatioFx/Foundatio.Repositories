@@ -28,6 +28,8 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and <see cref="JsonPatch"/> use
     /// document-based cache invalidation per batch. <see cref="ScriptPatch"/> and <see cref="PartialPatch"/>
     /// use ID-based invalidation only (the modified document is not available client-side).</para>
+    /// <para>If the options contain a cursor, a scroll id or a point in time, only the documents it selects are
+    /// patched. A page limit sets the batch size, not the number of documents.</para>
     /// </remarks>
     Task<long> PatchAllAsync(RepositoryQueryDescriptor<T> query, IPatchOperation operation, CommandOptionsDescriptor<T>? options = null);
 
@@ -49,6 +51,9 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// across all passes.</para>
     /// <para>If conflicts persist after the retry budget is exhausted, a warning is logged and the partial
     /// count is returned; no exception is thrown.</para>
+    /// <para>If the options contain a cursor, a scroll id or a point in time, only the documents it selects are
+    /// removed. They are read and removed in batches instead of with delete-by-query. A page limit sets the
+    /// batch size, not the number of documents.</para>
     /// </remarks>
     Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null);
 

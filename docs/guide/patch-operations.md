@@ -563,7 +563,7 @@ Patches never compare against a version **you** read. They're applied to the lat
 
 Known gaps tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344):
 - the batch paths ignore `SkipVersionCheck()`;
-- `PatchAllAsync` with a `ScriptPatch` and caching disabled uses update-by-query with `conflicts=proceed`, which **skips** conflicting documents and only logs a warning;
+- `PatchAllAsync` with a `ScriptPatch`, caching disabled and no cursor uses update-by-query with `conflicts=proceed`, which **skips** conflicting documents and only logs a warning;
 - in the `PatchAllAsync` PartialPatch / ScriptPatch-with-cache branch, any failed item (including a version conflict) makes the batch log an error and stop: no exception, no retry, the batch's successful documents aren't counted or notified, and the remaining batches aren't processed.
 
 See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full table.
