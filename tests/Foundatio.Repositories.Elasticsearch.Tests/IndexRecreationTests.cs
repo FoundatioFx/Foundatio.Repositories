@@ -69,8 +69,27 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
             Assert.Equal(before[name].Definition, after[name].Definition);
         });
         Assert.Empty(await GetCopiesAsync());
-        foreach (var index in configuration.Indexes.OfType<IIndexCompatibility>())
+        foreach (var index in configuration.Indexes.OfType<Index>())
             Assert.DoesNotContain(await index.GetIndexCompatibilityAsync(TestCancellationToken), i => i.RequiresReindex);
+    }
+
+    [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhenAliasStartsLikeCopy_KeepsAlias()
+    {
+        // Arrange
+        using var configuration = CreateConfiguration();
+        await configuration.Plain.ConfigureAsync();
+        await SendAsync(HttpMethod.Put, $"{PlainName}/_alias/foundatio-upgrade-{_name}-reader");
+        await SendAsync(HttpMethod.Put, $"{PlainName}/_alias/foundatio-upgrade-{PlainName}-reader");
+        await SeedAsync(PlainName);
+        var before = await GetIndexesAsync(PlainName);
+        await ReportAsOldAsync(PlainName);
+
+        // Act
+        await configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken);
+
+        // Assert
+        await AssertRecreatedAsync(before);
     }
 
     [Fact]
@@ -138,6 +157,22 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         Assert.Contains(VersionedName, exception.Message);
         Assert.Contains(expectedReason, exception.Message);
         Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+    }
+
+    [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhenConfiguredNameStartsLikeCopy_RefusesBeforeChangingAnything()
+    {
+        // Arrange
+        using var configuration = new TestConfiguration($"foundatio-upgrade-{_name}", _http.BaseAddress!, _cluster, Log);
+        await configuration.Plain.ConfigureAsync();
+        await ReportAsOldAsync(configuration.Plain.Name);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+
+        // Assert
+        Assert.Contains("reserved for copies", exception.Message);
+        Assert.Empty(_cluster.Requests);
     }
 
     [Fact]
@@ -355,6 +390,70 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         await AssertUnchangedAndWritableAsync(before);
         var tasks = await SendAsync(HttpMethod.Get, "_tasks?actions=indices:data/write/reindex&detailed=true&group_by=none");
         Assert.DoesNotContain(PlainName, tasks.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("node_failures")]
+    [InlineData("task_failures")]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhenTaskListIsIncomplete_KeepsCopyAndWriteBlock(string failures)
+    {
+        // Arrange
+        using var configuration = CreateConfiguration();
+        await configuration.Plain.ConfigureAsync();
+        await SeedAsync(PlainName);
+        var before = await GetIndexesAsync(PlainName);
+        await ReportAsOldAsync(PlainName);
+        _cluster.Responses["/_tasks"] = $$"""{"{{failures}}":[{"reason":"Failed node"}],"tasks":[]}""";
+        _cluster.OnRequest = request => request.StartsWith($"PUT /foundatio-upgrade-{PlainName}/_block", StringComparison.Ordinal) ? Fault.NotSent : Fault.None;
+
+        // Act
+        var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+
+        // Assert
+        Assert.Contains($"do not delete foundatio-upgrade-{PlainName}", exception.Message);
+        Assert.Single(await GetCopiesAsync());
+        Assert.DoesNotContain(_cluster.Requests, request => request.StartsWith($"PUT /{PlainName}/_settings", StringComparison.Ordinal));
+
+        _cluster.Responses.Clear();
+        _cluster.OnRequest = null;
+        await RunUntilRecreatedAsync(PlainName);
+        await AssertRecreatedAsync(before);
+    }
+
+    [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhenReindexCannotBeCanceled_KeepsCopy()
+    {
+        // Arrange
+        using var configuration = CreateConfiguration();
+        configuration.Plain.ReindexBatchSize = 1;
+        configuration.Plain.ReindexRequestsPerSecond = 1;
+        await configuration.Plain.ConfigureAsync();
+        await SeedAsync(PlainName);
+        await ReportAsOldAsync(PlainName);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        string? cancelRequest = null;
+        _cluster.OnRequest = request =>
+        {
+            if (request.StartsWith("GET /_tasks/", StringComparison.Ordinal))
+                cancellation.Cancel();
+
+            if (request.Contains("/_cancel?", StringComparison.Ordinal))
+            {
+                cancelRequest = request["POST /".Length..];
+                _cluster.Responses[$"/{cancelRequest[..cancelRequest.IndexOf('?')]}"] = """{"node_failures":[{"reason":"Failed node"}],"nodes":{}}""";
+            }
+
+            return Fault.None;
+        };
+
+        // Act
+        var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(cancellation.Token));
+
+        // Assert
+        Assert.Contains("is not finished", exception.Message);
+        Assert.Single(await GetCopiesAsync());
+        Assert.NotNull(cancelRequest);
+        await SendAsync(HttpMethod.Post, cancelRequest);
     }
 
     [Theory]
@@ -616,6 +715,33 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
 
         // The clone has the setting of the copy.
         await SendAsync(HttpMethod.Put, $"{PlainName}/_settings", """{"index.routing.allocation.enable":null}""");
+        await configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken);
+        await AssertRecreatedAsync(before);
+    }
+
+    [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhenCloneStopsRecovering_KeepsCopyAndExplains()
+    {
+        // Arrange
+        using var configuration = CreateConfiguration();
+        configuration.TimeProvider = new FastTimeProvider();
+        await configuration.Plain.ConfigureAsync();
+        await SeedAsync(PlainName);
+        var before = await GetIndexesAsync(PlainName);
+        await ReportAsOldAsync(PlainName);
+        string copy = $"foundatio-upgrade-{PlainName}";
+        const string starting = """{"status":"yellow","number_of_shards":1,"active_primary_shards":0,"initializing_shards":1}""";
+        _cluster.Responses[$"/_cluster/health/{copy},{PlainName}"] = $$$"""{"indices":{"{{{copy}}}":{{{starting}}},"{{{PlainName}}}":{{{starting}}}}}""";
+        _cluster.Responses[$"/{PlainName}/_recovery"] = $$$"""{"{{{PlainName}}}":{"shards":[{"id":0,"stage":"INDEX","index":{"size":{"recovered_in_bytes":1}},"translog":{"recovered":0}}]}}""";
+
+        // Act
+        var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+
+        // Assert
+        Assert.Contains("_cluster/allocation/explain", exception.Message);
+        Assert.Equal(copy, Assert.Single(await GetCopiesAsync()));
+
+        _cluster.Responses.Clear();
         await configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken);
         await AssertRecreatedAsync(before);
     }

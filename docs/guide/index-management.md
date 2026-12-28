@@ -1215,6 +1215,7 @@ Indexes are recreated one after another. Each one is copied to `foundatio-upgrad
 
 **What it refuses**, before it changes anything:
 
+- a configuration with an index whose name starts with `foundatio-upgrade-`, which is reserved for the copies
 - closed indexes, indexes with a block (which includes searchable snapshots), indexes that Elasticsearch 7 froze, and indexes with unavailable shards
 - indexes with a `final_pipeline` or a lifecycle policy, backing indexes of a data stream, and cross-cluster replication followers
 - indexes with a `_source` mapping, synthetic `_source`, or another index mode than `standard`
@@ -1227,7 +1228,7 @@ These are only found when an index gets its turn. The index stays as it was, but
 - credentials that can only see some of the documents or fields; this leaves an empty copy, and the next call with other credentials says how to remove it
 - documents that no longer fit the mapping, or that have fields that Elasticsearch would only map now; add such fields to the mapping first
 - a document, mapping or setting that something else changes during the copy
-- a copy that Elasticsearch does not allocate for 15 minutes
+- a copy whose shards make no progress for 15 minutes
 
 ## Index Properties
 

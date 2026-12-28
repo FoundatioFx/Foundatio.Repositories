@@ -47,6 +47,10 @@ internal sealed class IndexRecreator
 
     public async Task RecreateOldIndexesAsync(CancellationToken cancellationToken)
     {
+        // An index with such a name could not be told apart from a copy.
+        if (_configuration.Indexes.FirstOrDefault(i => i.Name.StartsWith(CopyPrefix, StringComparison.Ordinal)) is { } reserved)
+            throw new RepositoryException($"Cannot recreate indexes while {reserved.Name} is configured, because names that start with {CopyPrefix} are reserved for copies.");
+
         var oldIndexes = await GetOldIndexesAsync(cancellationToken).AnyContext();
         await EnsureHasPrivilegesAsync(oldIndexes.Keys, cancellationToken).AnyContext();
 
@@ -241,7 +245,7 @@ internal sealed class IndexRecreator
             if (!await HasSameDefinitionAsync(name, copy, cancellationToken).AnyContext())
                 throw new RepositoryException($"The documents of {name} have fields that its mappings do not have, and Elasticsearch added them to {copy}. Add these fields to the mappings of {name}, or set dynamic to false there, and run this again.");
 
-            await ReplaceIndexAsync(name, copy, original["aliases"]!.AsObject(), [RemoveAlias(copy, runAlias), AddAlias(copy, GetCompleteAlias(name))]).AnyContext();
+            await ReplaceIndexAsync(name, copy, copy, original["aliases"]!.AsObject(), [RemoveAlias(copy, runAlias), AddAlias(copy, GetCompleteAlias(name))]).AnyContext();
         }
         catch (Exception ex)
         {
@@ -319,10 +323,28 @@ internal sealed class IndexRecreator
 
     private async Task CancelReindexAsync(string copy)
     {
+        string[] running = await GetReindexTasksAsync(copy).AnyContext();
+        if (running.Length is 0)
+            return;
+
+        foreach (string task in running)
+            await SendAsync(HttpMethod.POST, $"_tasks/{task}/_cancel?wait_for_completion=true", null, CancellationToken.None).AnyContext();
+
+        // The response is the same when the task just finished and when its node did not answer, so only the list tells whether it stopped.
+        if ((await GetReindexTasksAsync(copy).AnyContext()).Length > 0)
+            throw new RepositoryException($"A reindex task still writes to {copy}.");
+    }
+
+    private async Task<string[]> GetReindexTasksAsync(string copy)
+    {
         var response = await SendAsync(HttpMethod.GET, "_tasks?actions=indices:data/write/reindex&detailed=true&group_by=none", null, CancellationToken.None).AnyContext();
-        var running = response["tasks"]!.AsArray().Where(t => t!["parent_task_id"] is null && t["description"]!.ToString().Contains($"[{copy}]", StringComparison.Ordinal));
-        foreach (var task in running)
-            await SendAsync(HttpMethod.POST, $"_tasks/{task!["node"]}:{task["id"]}/_cancel?wait_for_completion=true", null, CancellationToken.None).AnyContext();
+
+        // The request succeeds even when some nodes did not answer.
+        if ((response["node_failures"] ?? response["task_failures"]) is { } failures)
+            throw new RepositoryException($"Elasticsearch could not list every reindex task: {failures.ToJsonString()}");
+
+        var tasks = response["tasks"]!.AsArray().Where(t => t!["parent_task_id"] is null && t["description"]!.ToString().Contains($"[{copy}]", StringComparison.Ordinal));
+        return tasks.Select(t => $"{t!["node"]}:{t["id"]}").ToArray();
     }
 
     /// <summary>
@@ -337,7 +359,7 @@ internal sealed class IndexRecreator
             var indexes = await SendAsync(HttpMethod.GET, $"{copy},{name}?ignore_unavailable=true&expand_wildcards=all", null, CancellationToken.None).AnyContext();
             var copyState = indexes[copy] ?? throw new RepositoryException($"{copy} was removed by something else.");
             var clone = indexes[name] ?? await CloneAsync(copy, name, copyState["settings"]!["index"]!).AnyContext();
-            string cloneAlias = clone["aliases"]!.AsObject().Select(a => a.Key).FirstOrDefault(a => a.StartsWith($"{copy}-", StringComparison.Ordinal))
+            string cloneAlias = clone["aliases"]!.AsObject().Select(a => a.Key).FirstOrDefault(a => IsRunAlias(copy, a))
                 ?? throw new RepositoryException($"Another {name} was created since the original was removed, probably by an application that was still running. Stop the application, save anything you need from {name}, delete {name} and run this again.");
 
             await WaitUntilAllocatedAsync(name, copy, schemaLock, CancellationToken.None).AnyContext();
@@ -349,7 +371,7 @@ internal sealed class IndexRecreator
                 await AllowWritesAsync(name).AnyContext();
             }
 
-            await ReplaceIndexAsync(copy, name, copyState["aliases"]!.AsObject(), [RemoveAlias(name, cloneAlias)]).AnyContext();
+            await ReplaceIndexAsync(copy, name, copy, copyState["aliases"]!.AsObject(), [RemoveAlias(name, cloneAlias)]).AnyContext();
             _logger.LogInformation("Recreated {Index}", name);
         }
         catch (Exception ex)
@@ -380,10 +402,10 @@ internal sealed class IndexRecreator
     /// <summary>
     /// Moves the aliases to the replacement and removes the old index in one atomic request.
     /// </summary>
-    private Task ReplaceIndexAsync(string oldIndex, string newIndex, JsonObject aliases, IEnumerable<JsonObject> runAliasActions)
+    private Task ReplaceIndexAsync(string oldIndex, string newIndex, string copy, JsonObject aliases, IEnumerable<JsonObject> runAliasActions)
     {
-        // Aliases with the prefix belong to a run and not to the application.
-        var moves = aliases.Where(a => !a.Key.StartsWith(CopyPrefix, StringComparison.Ordinal)).Select(a =>
+        // The aliases of a run do not belong to the application.
+        var moves = aliases.Where(a => !IsRunAlias(copy, a.Key)).Select(a =>
         {
             var add = a.Value!.DeepClone().AsObject();
             add["index"] = newIndex;
@@ -425,6 +447,7 @@ internal sealed class IndexRecreator
     private async Task WaitUntilAllocatedAsync(string target, string source, ILock schemaLock, CancellationToken cancellationToken)
     {
         long lastProgress = _configuration.TimeProvider.GetTimestamp();
+        string? lastRecovery = null;
         await PollAsync($"allocate {target}", schemaLock, async () =>
         {
             var health = await SendAsync(HttpMethod.GET, $"_cluster/health/{source},{target}?level=indices", null, cancellationToken).AnyContext();
@@ -439,13 +462,29 @@ internal sealed class IndexRecreator
             if (hasPrimaries && !isStarting && health["indices"]![source]!["status"]!.ToString() is "yellow")
                 return true;
 
-            if (isStarting)
+            // A shard that is starting can hang, so only a recovery that moves on counts as progress.
+            string? recovery = isStarting ? await GetRecoveryAsync(target, cancellationToken).AnyContext() : lastRecovery;
+            if (recovery != lastRecovery)
+            {
+                lastRecovery = recovery;
                 lastProgress = _configuration.TimeProvider.GetTimestamp();
-            else if (_configuration.TimeProvider.GetElapsedTime(lastProgress) > _maxAllocationDelay)
+            }
+
+            if (_configuration.TimeProvider.GetElapsedTime(lastProgress) > _maxAllocationDelay)
                 throw new RepositoryException($"Elasticsearch does not allocate every shard of {target}. Every document is still in {source}. Fix the cause that GET _cluster/allocation/explain shows, call POST _cluster/reroute?retry_failed=true and run this again.");
 
             return false;
         }, cancellationToken).AnyContext();
+    }
+
+    /// <summary>
+    /// Gets how far the recovery of every shard is.
+    /// </summary>
+    private async Task<string> GetRecoveryAsync(string name, CancellationToken cancellationToken)
+    {
+        var response = await SendAsync(HttpMethod.GET, $"{name}/_recovery", null, cancellationToken).AnyContext();
+        var shards = response[name]?["shards"]?.AsArray().Select(s => $"{s!["id"]}:{s["stage"]}:{s["index"]!["size"]!["recovered_in_bytes"]}:{s["translog"]!["recovered"]}") ?? [];
+        return String.Join(',', shards.Order(StringComparer.Ordinal));
     }
 
     private async Task EnsureSameCountAsync(string target, string source, CancellationToken cancellationToken)
@@ -504,4 +543,12 @@ internal sealed class IndexRecreator
     private static string GetCompleteAlias(string name) => $"{GetCopyName(name)}-complete";
 
     private static string CreateRunAlias(string copy) => $"{copy}-{Guid.NewGuid():N}";
+
+    /// <summary>
+    /// Checks the whole name, because an application can have its own aliases that start like a copy.
+    /// </summary>
+    private static bool IsRunAlias(string copy, string alias)
+    {
+        return alias.StartsWith($"{copy}-", StringComparison.Ordinal) && (alias == $"{copy}-complete" || Guid.TryParseExact(alias[(copy.Length + 1)..], "N", out _));
+    }
 }
