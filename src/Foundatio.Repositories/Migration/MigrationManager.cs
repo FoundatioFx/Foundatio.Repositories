@@ -213,7 +213,7 @@ public class MigrationManager
         var versioned = migrationInfos.Where(i => i.Migration.MigrationType != MigrationType.Repeatable && i.Migration.Version.HasValue).ToArray();
 
         // if migrations have never run before, mark highest version as completed
-        if (migrationStates.Count == 0 && versioned.Length > 0)
+        if (migrationStates.Count is 0 && versioned.Length > 0)
         {
             var now = _timeProvider.GetUtcNow().UtcDateTime;
             int max = versioned.Max(v => v.Migration.Version!.Value);
