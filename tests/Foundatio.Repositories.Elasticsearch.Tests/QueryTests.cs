@@ -2041,6 +2041,37 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.Equal(new[] { identities[0].Id, identities[1].Id }.Order(), notifiedIds.Order());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WhenQueryAndSystemFilterSetIds_NotifyOnlyForIdsInBoth(bool remove)
+    {
+        // Arrange
+        var repository = new IdentityWithNoCachingRepository(_configuration);
+        var identities = IdentityGenerator.GenerateIdentities(3);
+        await repository.AddAsync(identities, o => o.ImmediateConsistency());
+
+        var notifiedIds = new ConcurrentBag<string>();
+        using var handler = repository.BeforePublishEntityChanged.AddHandler((_, args) =>
+        {
+            // A delete by query also sends a message without an ID.
+            if (args.Message.Id is { } id)
+                notifiedIds.Add(id);
+            return Task.CompletedTask;
+        });
+        RepositoryQueryDescriptor<Identity> query = q => q.Id(identities[0].Id, identities[1].Id)
+            .SystemFilter((ISystemFilter)new RepositoryQuery<Identity>().Id(identities[1].Id, identities[2].Id));
+
+        // Act
+        long changed = remove
+            ? await repository.RemoveAllAsync(query, o => o.ImmediateConsistency())
+            : await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, changed);
+        Assert.Equal(identities[1].Id, Assert.Single(notifiedIds));
+    }
+
     [Fact]
     public async Task FindAsync_WithSystemFilterAndReusedQuery_AppliesTheNewCondition()
     {

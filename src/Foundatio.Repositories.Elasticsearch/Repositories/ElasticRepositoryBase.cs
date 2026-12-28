@@ -2208,6 +2208,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         var delay = NotificationDeliveryDelay;
         var ids = query.GetIds();
+
+        // If the system filter also sets IDs, only documents in both lists can have changed.
+        if (query.GetCallerQuery()?.GetIds() is { Count: > 0 } callerIds)
+            ids = ids.Intersect(callerIds).ToHashSet();
+
         if (ids.Count > 0)
         {
             var tasks = new List<Task>(ids.Count);
