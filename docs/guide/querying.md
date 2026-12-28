@@ -390,6 +390,10 @@ var nextResults = await repository.FindAsync(
     o => o.SearchAfterToken(results.GetSearchAfterToken()));
 ```
 
+To page backward, start with `SearchBefore` or `SearchBeforeToken`. `NextPageAsync()` and `BatchProcessAsync` then continue with the documents before the previous page, without overlap. Each page keeps the original sort order: backward from 6 in an ascending sort, with a page limit of 2, the pages are `[4, 5]`, `[2, 3]` and `[1]`.
+
+Earlier versions repeated documents and returned later pages in reverse order. Remove code that skips the repeated documents or reverses those pages.
+
 > [!WARNING]
 > **Avoid unstable sort keys (`_doc`, `_score`) with search after paging.** These keys are only
 > stable *within* a point-in-time. In the default `Live` mode the underlying `search_after` cursor
