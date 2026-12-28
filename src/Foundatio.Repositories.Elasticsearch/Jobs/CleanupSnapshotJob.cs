@@ -79,6 +79,7 @@ public class CleanupSnapshotJob : IJob
         {
             throw new OperationCanceledException(cancellationToken);
         }
+
         sw.Stop();
         _logger.LogRequest(result);
 
