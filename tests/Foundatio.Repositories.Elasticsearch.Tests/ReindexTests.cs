@@ -643,11 +643,11 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         var version1Index = new DailyEmployeeIndex(_configuration, 1);
         var version2Index = new DailyEmployeeIndex(_configuration, 2);
         await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
-        var today = DateTime.UtcNow;
-        var yesterday = today.AddDays(-1);
+        var utcToday = DateTime.UtcNow;
+        var yesterday = utcToday.AddDays(-1);
         var repository = new EmployeeRepository(version1Index);
         await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: yesterday), o => o.ImmediateConsistency());
-        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: today), o => o.ImmediateConsistency());
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcToday), o => o.ImmediateConsistency());
         await _client.Indices.CreateAsync(version2Index.GetVersionedIndex(yesterday), d => d.Mappings<Employee>(m => m.Dynamic(DynamicMapping.False).Properties(p => p.IntegerNumber(e => e.Id))), TestCancellationToken);
 
         // Act
@@ -656,8 +656,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         // Assert
         Assert.Contains(version2Index.GetVersionedIndex(yesterday), Assert.IsType<RepositoryException>(Assert.Single(ex.InnerExceptions)).Message);
         Assert.True((await _client.Indices.ExistsAsync(version1Index.GetVersionedIndex(yesterday), cancellationToken: TestCancellationToken)).Exists);
-        Assert.False((await _client.Indices.ExistsAsync(version1Index.GetVersionedIndex(today), cancellationToken: TestCancellationToken)).Exists);
-        Assert.True((await _client.Indices.ExistsAsync(version2Index.GetVersionedIndex(today), cancellationToken: TestCancellationToken)).Exists);
+        Assert.False((await _client.Indices.ExistsAsync(version1Index.GetVersionedIndex(utcToday), cancellationToken: TestCancellationToken)).Exists);
+        Assert.True((await _client.Indices.ExistsAsync(version2Index.GetVersionedIndex(utcToday), cancellationToken: TestCancellationToken)).Exists);
     }
 
     [Fact]
