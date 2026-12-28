@@ -112,6 +112,10 @@ public class CustomFieldDefinitionRepository : ElasticRepositoryBase<CustomField
     /// Hard-deletes all custom field definitions for the specified entity type and tenant, including soft-deleted ones,
     /// freeing both names and slots for reuse. This is not on the <see cref="ICustomFieldDefinitionRepository"/> interface.
     /// </summary>
+    /// <remarks>
+    /// Only call this when the tenant's documents are removed too. Remaining documents keep their indexed values in the freed slots
+    /// until they are saved again, so filters on a new field that reuses a slot match the old values.
+    /// </remarks>
     /// <param name="entityType">The entity type name (e.g., <c>nameof(Employee)</c>).</param>
     /// <param name="tenantKey">The tenant key returned by <see cref="IHaveCustomFields.GetTenantKey"/>.</param>
     /// <returns>The number of definitions removed.</returns>

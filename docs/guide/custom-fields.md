@@ -320,7 +320,7 @@ public interface ICustomFieldDefinitionRepository : ISearchableRepository<Custom
 | `FindByTenantAsync` | Returns paginated results of all definitions for an entity type + tenant (up to 1000 per page). |
 | `AddFieldAsync` | Convenience method to create a `CustomFieldDefinition` with auto-assigned slot. |
 
-The concrete `CustomFieldDefinitionRepository` class also exposes `RemoveByTenantAsync(entityType, tenantKey)` for bulk tenant removal (not on the interface). It also removes soft-deleted definitions.
+The concrete `CustomFieldDefinitionRepository` class also exposes `RemoveByTenantAsync(entityType, tenantKey)` for bulk tenant removal (not on the interface). It also removes soft-deleted definitions. Only call it when the tenant's documents are removed too: remaining documents keep their indexed values in the freed slots until they are saved again, so filters on a new field that reuses a slot match the old values.
 
 Since the interface extends `ISearchableRepository<CustomFieldDefinition>`, all standard repository methods are available: `AddAsync`, `SaveAsync`, `RemoveAsync`, `RemoveAllAsync`, `GetByIdAsync`, `GetByIdsAsync`, `FindAsync`, etc.
 
