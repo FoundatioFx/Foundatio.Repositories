@@ -638,6 +638,10 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
         // Act
         await CreateIndex().ConfigureAsync();
+
+        // Assert
+        var response = await _client.Indices.ExistsAsync("employees-without-settings", cancellationToken: TestCancellationToken);
+        Assert.True(response.Exists);
     }
 
     [Fact]
