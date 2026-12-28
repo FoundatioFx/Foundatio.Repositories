@@ -1929,10 +1929,12 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         var deleted = await _employeeRepository.FindOneAsync(q => projected ? q.Id(employee.Id).Include(e => e.Name) : q.Id(employee.Id),
             o => o.Cache("employee").IncludeSoftDeletes());
         var active = await _employeeRepository.FindOneAsync(q => q.Id(employee.Id), o => o.Cache("employee"));
+        var deletedAgain = await _employeeRepository.FindOneAsync(q => q.Id(employee.Id), o => o.Cache("employee").IncludeSoftDeletes());
 
         // Assert
         Assert.Equal(employee.Name, deleted.Document?.Name);
         Assert.Null(active.Document);
+        Assert.Equal(employee.Name, deletedAgain.Document?.Name);
     }
 
     [Fact]

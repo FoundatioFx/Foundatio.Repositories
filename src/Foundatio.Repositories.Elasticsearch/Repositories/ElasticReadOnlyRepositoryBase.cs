@@ -573,11 +573,14 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             throw new ArgumentException("Cache key is required when enabling cache.", nameof(options));
 
         var result = IsCacheEnabled && options.ShouldReadCache() && options.HasCacheKey() ? await GetCachedFindHit(options).AnyContext() : null;
+        bool isCachedHitHidden = false;
         if (result != null)
         {
             var cachedHit = result.FirstOrDefault() ?? FindHit<T>.Empty;
             if (cachedHit.Document is null || ShouldReturnDocument(cachedHit.Document, options))
                 return cachedHit;
+
+            isCachedHitHidden = true;
         }
 
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
@@ -598,6 +601,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         result = response.Hits.Select(h => h.ToFindHit()).ToList();
+
+        // Keep the cached document that this soft delete mode hides, because reads with another mode use the same key.
+        if (result.Count is 0 && isCachedHitHidden)
+            return FindHit<T>.Empty;
 
         if (IsCacheEnabled && options.ShouldUseCache())
             await AddDocumentsToCacheAsync(result, options, options.GetConsistency(DefaultConsistency) == Consistency.Eventual).AnyContext();
