@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.Loader;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Caching;
@@ -58,6 +60,37 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
 
         // Assert
         Assert.Contains(migrationType.Name, exception.Message);
+    }
+
+    [Fact]
+    public async Task GetMigrationStatus_WhenTheAssemblyOfABaseClassIsNotLoadedYet_Throws()
+    {
+        // Arrange: the assembly only references Foundatio.Repositories through a base class in an assembly that isn't loaded
+        var baseAssembly = new PersistedAssemblyBuilder(new AssemblyName("NotLoadedYet"), typeof(object).Assembly);
+        var baseType = baseAssembly.DefineDynamicModule("Main").DefineType("CompanyMigration", TypeAttributes.Public, typeof(FirstMigration));
+        baseType.CreateType();
+        var assembly = new PersistedAssemblyBuilder(new AssemblyName("Loaded"), typeof(object).Assembly);
+        assembly.DefineDynamicModule("Main").DefineType("ForgottenMigration", TypeAttributes.Public, baseType).CreateType();
+
+        var context = new AssemblyLoadContext(null, isCollectible: true);
+        context.Resolving += (_, name) => name.Name == "NotLoadedYet" ? Load(baseAssembly) : null;
+        Load(assembly);
+        var manager = CreateManager(new ServiceCollection().AddSingleton<IMigration, SecondMigration>());
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.GetMigrationStatus());
+        context.Unload();
+
+        // Assert
+        Assert.Contains("ForgottenMigration", exception.Message);
+
+        Assembly Load(PersistedAssemblyBuilder builder)
+        {
+            using var stream = new MemoryStream();
+            builder.Save(stream);
+            stream.Position = 0;
+            return context.LoadFromStream(stream);
+        }
     }
 
     [Fact]
@@ -133,9 +166,10 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
     }
 
     [Theory]
-    [InlineData(typeof(SecondMigration), typeof(ReflectionTypeLoadException))]
-    [InlineData(typeof(MigrationDependency), typeof(ArgumentException))]
-    public async Task RunMigrationsAsync_WhenALoadedAssemblyIsPartiallyLoadable_ThrowsOnlyIfItHasMigrations(Type baseType, Type expectedException)
+    [InlineData(typeof(SecondMigration), typeof(ReflectionTypeLoadException), true)]
+    [InlineData(typeof(MigrationState), typeof(ArgumentException), true)]
+    [InlineData(typeof(object), typeof(ArgumentException), false)]
+    public async Task RunMigrationsAsync_WhenALoadedAssemblyIsPartiallyLoadable_ThrowsOnlyIfItHasMigrations(Type baseType, Type expectedException, bool warns)
     {
         // Arrange: an unfinished type makes GetTypes throw, and the migrations in this assembly aren't registered
         var module = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("PartiallyLoadable"), AssemblyBuilderAccess.RunAndCollect).DefineDynamicModule("Main");
@@ -150,7 +184,7 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
         // Assert
         Assert.IsType(expectedException, exception);
         Assert.Empty(manager.Migrations);
-        Assert.Contains(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains("PartiallyLoadable"));
+        Assert.Equal(warns, Log.LogEntries.Any(e => e.LogLevel is LogLevel.Warning && e.Message.Contains("PartiallyLoadable")));
     }
 
     [Fact]
@@ -205,7 +239,6 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
     [Theory]
     [InlineData(typeof(GenericMigration<>))]
     [InlineData(typeof(InternalMigration))]
-    [InlineData(typeof(NestedInternalMigration))]
     public void AddMigrationsFromAssembly_WithTypeThatIsNotAPublicMigration_IgnoresIt(Type ignoredType)
     {
         // Arrange
@@ -220,6 +253,24 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
         // Assert
         Assert.Equal(typeof(FirstMigration), Assert.Single(services).ImplementationType);
         Assert.IsType<FirstMigration>(Assert.Single(manager.Migrations));
+    }
+
+    [Fact]
+    public void AddMigrationsFromAssembly_WithNestedInternalMigration_OnlyTheManagerAddsIt()
+    {
+        // Arrange
+        var assembly = new StubAssembly(typeof(NestedInternalMigration));
+        var services = new ServiceCollection();
+        var manager = CreateManager(new ServiceCollection().AddSingleton<NestedInternalMigration>());
+
+        // Act
+        services.AddMigrationsFromAssembly(assembly);
+        manager.AddMigrationsFromAssembly(assembly);
+
+        // Assert
+        Assert.Empty(services);
+        Assert.IsType<NestedInternalMigration>(Assert.Single(manager.Migrations));
+        Assert.Throws<ArgumentException>(() => CreateManager(services).AddMigrationsFromAssembly(assembly));
     }
 
     [Fact]
@@ -285,5 +336,3 @@ public class GenericMigration<T> : MigrationBase
 {
     public override int? Version => 3;
 }
-
-public class MigrationDependency;

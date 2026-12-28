@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Lock;
@@ -44,24 +43,30 @@ public class MigrationManager
     }
 
     /// <summary>
-    /// Adds every public migration in the loaded assemblies. Each one must be registered in dependency injection by its own type.
+    /// Adds every migration in the loaded assemblies that is public or nested in another type. Each one must be registered in
+    /// dependency injection by its own type. A warning names the internal ones, which are not added.
     /// </summary>
     /// <exception cref="ReflectionTypeLoadException">Some types can't be loaded in an assembly that has migrations, so one could be missed.</exception>
     public void AddMigrationsFromLoadedAssemblies()
     {
-        var assemblies = GetCandidateAssemblies().Where(a => GetLoadableMigrationTypes(a).Any(t => t.IsVisible));
-        AddMigration(assemblies.SelectMany(GetPublicMigrationTypes).ToList());
+        var types = AppDomain.CurrentDomain.GetAssemblies().SelectMany(GetLoadableMigrationTypes).ToLookup(t => t.IsNotPublic);
+        foreach (var type in types[true])
+            LogNotPublic(type);
+
+        // reads the types again, because one that can't be loaded has to throw here
+        AddMigration(types[false].Select(t => t.Assembly).Distinct().SelectMany(GetMigrationTypes).ToList());
     }
 
     /// <summary>
-    /// Adds every public migration in the assembly. Each one must be registered in dependency injection by its own type.
+    /// Adds every migration in the assembly that is public or nested in another type. Each one must be registered in dependency
+    /// injection by its own type.
     /// </summary>
     /// <exception cref="ReflectionTypeLoadException">Some types in the assembly can't be loaded, so a migration could be missed.</exception>
     public void AddMigrationsFromAssembly(Assembly assembly)
     {
         ArgumentNullException.ThrowIfNull(assembly);
 
-        AddMigration(GetPublicMigrationTypes(assembly));
+        AddMigration(GetMigrationTypes(assembly));
     }
 
     public void AddMigrationsFromAssembly<T>() where T : IMigration
@@ -146,7 +151,7 @@ public class MigrationManager
             var migrations = GetMigrations();
             if (migrations.Count == 0)
             {
-                _logger.LogWarning("No migrations were added or registered as IMigration, so the loaded assemblies are scanned for public ones. A migration in an assembly that isn't loaded yet will not run. Register migrations with services.AddMigrationsFromAssembly(...) instead.");
+                _logger.LogWarning("No migrations were added or registered as IMigration, so the loaded assemblies are scanned for them. A migration in an assembly that isn't loaded yet will not run. Register migrations with services.AddMigrationsFromAssembly(...) instead.");
                 AddMigrationsFromLoadedAssemblies();
                 migrations = GetMigrations();
             }
@@ -403,12 +408,12 @@ public class MigrationManager
     private void CheckForSkippedMigrations(IEnumerable<IMigration> migrations)
     {
         var skipped = new List<Type>();
-        foreach (var type in GetCandidateAssemblies().SelectMany(GetLoadableMigrationTypes).Except(migrations.Select(m => m.GetType())))
+        foreach (var type in AppDomain.CurrentDomain.GetAssemblies().SelectMany(GetLoadableMigrationTypes).Except(migrations.Select(m => m.GetType())))
         {
             if (_serviceProvider.GetService(type) is IMigration migration ? IsEnabled(migration) : type.IsVisible)
                 skipped.Add(type);
             else if (!type.IsVisible)
-                _logger.LogWarning("Migration {Migration} is not public and not registered as IMigration, so it will not run", type.Name);
+                LogNotPublic(type);
         }
 
         if (skipped.Count > 0)
@@ -438,32 +443,17 @@ public class MigrationManager
         }
     }
 
-    /// <summary>
-    /// Gets the loaded assemblies that reference this one, directly or through another assembly. No other assembly can
-    /// contain a migration, and loading every type in every assembly is slow.
-    /// </summary>
-    private static IReadOnlyCollection<Assembly> GetCandidateAssemblies()
+    private void LogNotPublic(Type migrationType)
     {
-        var assemblies = AppDomain.CurrentDomain.GetAssemblies();
-
-        // Native AOT can't read assembly references
-        if (!RuntimeFeature.IsDynamicCodeSupported)
-            return assemblies;
-
-        var referencedBy = assemblies
-            .SelectMany(a => a.GetReferencedAssemblies(), (assembly, reference) => (assembly, reference.Name))
-            .ToLookup(r => r.Name, r => r.assembly);
-
-        var found = new List<Assembly> { typeof(IMigration).Assembly };
-        for (int i = 0; i < found.Count; i++)
-            found.AddRange(referencedBy[found[i].GetName().Name].Except(found).ToList());
-
-        return found;
+        _logger.LogWarning("Migration {Migration} is not public and not registered as IMigration, so it will not run", migrationType.Name);
     }
 
-    internal static IEnumerable<Type> GetPublicMigrationTypes(Assembly assembly)
+    /// <remarks>
+    /// Includes nested types that aren't public, because existing apps have migrations that were always found that way.
+    /// </remarks>
+    internal static IEnumerable<Type> GetMigrationTypes(Assembly assembly)
     {
-        return assembly.GetTypes().Where(t => t.IsVisible && IsMigration(t));
+        return assembly.GetTypes().Where(t => !t.IsNotPublic && IsMigration(t));
     }
 
     private IEnumerable<Type> GetLoadableMigrationTypes(Assembly assembly)
@@ -474,8 +464,12 @@ public class MigrationManager
         }
         catch (ReflectionTypeLoadException ex)
         {
-            _logger.LogWarning(ex, "Unable to load all types from assembly {Assembly}. A migration that can't be loaded will not run: {Message}", assembly.FullName, ex.Message);
-            return ex.Types.OfType<Type>().Where(IsMigration);
+            var migrationTypes = ex.Types.OfType<Type>().Where(IsMigration).ToList();
+
+            // unrelated assemblies often have types that can't be loaded
+            bool mayHaveMigrations = migrationTypes.Count > 0 || assembly.GetReferencedAssemblies().Any(r => r.Name == typeof(IMigration).Assembly.GetName().Name);
+            _logger.Log(mayHaveMigrations ? LogLevel.Warning : LogLevel.Debug, ex, "Unable to load all types from assembly {Assembly}. A migration that can't be loaded will not run: {Message}", assembly.FullName, ex.Message);
+            return migrationTypes;
         }
     }
 

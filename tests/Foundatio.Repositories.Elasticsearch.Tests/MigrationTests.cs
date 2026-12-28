@@ -487,18 +487,25 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task RunMigrationsAsync_WithMigrationRegisteredByItsOwnType_FindsIt()
+    public async Task RunMigrationsAsync_WithMigrationsRegisteredByTheirOwnType_FindsPublicAndNestedOnes()
     {
-        // Arrange: this is the only public migration in this assembly
-        var manager = CreateManager(services => services.AddSingleton<Version1Migration>());
+        // Arrange: a scan needs all public and nested migrations in this assembly to be registered
+        await AddCompletedStateAsync("1", MigrationType.Versioned);
+        var nested = new CallbackMigration(MigrationType.Versioned, 3, () => Task.CompletedTask);
+        var manager = CreateManager(services => services
+            .AddSingleton<Version1Migration>()
+            .AddSingleton(new ScopedMigration(new ScopedDependency()))
+            .AddSingleton(nested));
 
         // Act
         var result = await manager.RunMigrationsAsync(TestCancellationToken);
 
         // Assert
         Assert.Equal(MigrationResult.Success, result);
-        Assert.IsType<Version1Migration>(Assert.Single(manager.Migrations));
-        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("1"))?.CompletedUtc);
+        Assert.Equal(3, manager.Migrations.Count);
+        Assert.Equal(1, nested.Runs);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("3"))?.CompletedUtc);
+        Assert.Single(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains(nameof(Version2Migration)));
     }
 
     [Fact]

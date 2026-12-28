@@ -233,8 +233,8 @@ services.AddScoped<MigrationManager>();
 `MigrationManager` uses the first of these that has any migrations:
 
 1. Migrations added to the manager, for example with `manager.AddMigration<T>()` or in `ElasticMigrationJobBase.Configure`. These must be registered by their own type, not as `IMigration`. Registered migrations that weren't added don't run, and a warning names them.
-2. `IMigration` services. `GetMigrationStatus` and `RunMigrationsAsync` throw if a loaded assembly has a public migration that isn't registered as `IMigration`, because it would never run once a higher version completes. A migration that isn't public also throws if it is registered only by its own type; otherwise a warning names it. A versioned migration without a `Version` is disabled, so registering it only by its own type is fine. Two registered migrations with the same version also throw. `manager.Migrations` doesn't list registered services.
-3. Public migrations found by scanning the loaded assemblies. This is a fallback for existing apps and logs a warning, because a migration in an assembly that isn't loaded yet will not run. Each one must be registered by its own type. Only `RunMigrationsAsync` does this scan, so `GetMigrationStatus` reports no migrations before the first run. The scan throws if it finds migrations in an assembly that has types that can't be loaded. If none of the types that did load is a public migration, it logs a warning and skips the assembly.
+2. `IMigration` services. `GetMigrationStatus` and `RunMigrationsAsync` throw if a loaded assembly has a public migration that isn't registered as `IMigration`, because it would never run once a higher version completes. A migration that isn't public also throws if it is registered only by its own type; otherwise a warning names it. A versioned migration without a `Version` is disabled, so registering it only by its own type is fine. Two registered migrations with the same version also throw. A decorator hides the type of the migration in it, so decorate only a migration that isn't public and isn't registered by its own type, and ignore the warning that names it. `manager.Migrations` doesn't list registered services.
+3. Migrations found by scanning the loaded assemblies: public ones, and those nested in another type even if they aren't public. This is a fallback for existing apps and logs a warning, because a migration in an assembly that isn't loaded yet will not run. Each one must be registered by its own type. Other internal migrations don't run, and a warning names them. Only `RunMigrationsAsync` does this scan, so `GetMigrationStatus` reports no migrations before the first run. The scan throws if it finds migrations in an assembly that has types that can't be loaded. If none of the types that did load is a public or nested migration, it skips the assembly, and logs a warning if that assembly references Foundatio.Repositories.
 
 Versions never run out of order. If a version never completed although a lower and a higher one did, for example because it was registered too late, a warning names it. Give that migration a higher version to run it.
 
@@ -257,6 +257,13 @@ await migrationStateRepository.AddAsync(new MigrationState
     CompletedUtc = DateTime.UtcNow
 });
 ```
+
+### Upgrading from 8.0.1 or Earlier
+
+- **Run the migrations once after the first deployment on a new store.** `GetMigrationStatus` used to record the highest version there, and now only `RunMigrationsAsync` does. If an app only reads the status, or runs migrations only when `PendingMigrations` isn't empty, versions added later are recorded as completed without running. See [New Stores](#new-stores).
+- **Migrations registered as `IMigration` are now used instead of the scan.** If there are any, every public migration has to be registered as `IMigration`, each type once. Otherwise reading the status and running the migrations throw. Migrations registered only by their own type are still found by the scan.
+- **An assembly that has migrations and types that can't be loaded now throws.** The scan used to skip all of its migrations.
+- On a new store, repeatable migrations run in the first `RunMigrationsAsync` call instead of the second.
 
 ### Running on Startup
 
