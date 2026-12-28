@@ -41,6 +41,7 @@ public static class ElasticIndexExtensions
             Explain = searchRequest.Explain,
             From = searchRequest.From,
             Highlight = searchRequest.Highlight,
+            IgnoreUnavailable = searchRequest.IgnoreUnavailable,
             IndicesBoost = searchRequest.IndicesBoost,
             MinScore = searchRequest.MinScore,
             PostFilter = searchRequest.PostFilter,

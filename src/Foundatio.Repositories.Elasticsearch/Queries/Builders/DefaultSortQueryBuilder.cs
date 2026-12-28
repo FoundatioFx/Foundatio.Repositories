@@ -38,10 +38,11 @@ public class DefaultSortQueryBuilder : IElasticQueryBuilder
     internal static void EnsureIdSort<T>(QueryBuilderContext<T> ctx, List<SortOptions> sortFields) where T : class, new()
     {
         var resolver = ctx.GetMappingResolver();
-        string idField = resolver.GetNonAnalyzedFieldName(resolver.GetResolvedField(Id), ElasticMapping.KeywordFieldName) ?? "_id";
+        string idField = resolver.GetResolvedField(Id) ?? "_id";
+        var idType = resolver.GetFieldType(idField);
 
         // Elasticsearch rejects a sort on text, but a missing keyword sub-field is handled like an unmapped id below.
-        if (resolver.GetMappingProperty(idField, followAlias: true) is TextProperty { Fielddata: not true })
+        if (idType is FieldType.Text && resolver.GetMappingProperty(idField, followAlias: true) is TextProperty { Fielddata: not true })
             idField += ".keyword";
 
         // Indexes created outside this library (e.g. by Logstash) may not map id. The code mapping can't reveal that, so
@@ -51,7 +52,11 @@ public class DefaultSortQueryBuilder : IElasticQueryBuilder
 
         var idSort = sortFields.Find(s => s?.Field?.Field is { } field && String.Equals(resolver.GetSortFieldName(field), idField, StringComparison.Ordinal))?.Field;
         if (idSort is null)
-            sortFields.Add(new FieldSort { Field = idField, UnmappedType = requiresUniqueId ? null : FieldType.Keyword });
+        {
+            // Elasticsearch can't merge sort values of different types, so unmapped shards must use the type of the mapped ones.
+            var unmappedType = idType is FieldType.None or FieldType.Text ? FieldType.Keyword : idType;
+            sortFields.Add(new FieldSort { Field = idField, UnmappedType = requiresUniqueId ? null : unmappedType });
+        }
         else if (requiresUniqueId)
             idSort.UnmappedType = null;
     }

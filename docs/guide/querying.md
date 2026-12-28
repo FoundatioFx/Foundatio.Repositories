@@ -435,6 +435,9 @@ early, or when the query that opened it fails. If you stop paging early yourself
 one minute after the last page by default. You can close a point-in-time sooner with
 `ISupportPointInTime.ClosePointInTimeAsync`. The repository never closes one that you pass to `PointInTimeId()`.
 
+`CountAsync`, `FindOneAsync` and `ExistsAsync` search the current documents, even if the options contain a point-in-time. They
+throw a `DocumentException` for a cursor that comes from a point-in-time page.
+
 If a point-in-time or snapshot expires before paging finishes, `NextPageAsync` throws a `DocumentException`. Increase the
 keep-alive with `SnapshotPagingLifetime()` if processing a page takes longer. After any failed page, start a new snapshot
 instead of calling `NextPageAsync` again.
@@ -459,7 +462,7 @@ var results = await repository.FindAsync(
 
 The same rules apply if `id` is mapped as `text`. The repository sorts by its `keyword` sub-field, or treats `id` as unmapped
 if there isn't one. `DailyIndex` and `MonthlyIndex` only read the server mapping of indexes that the library created, so
-declare a `text` id in `ConfigureIndexMapping` when an external writer creates daily or monthly indexes.
+declare an `id` that isn't a `keyword` in `ConfigureIndexMapping` when an external writer creates daily or monthly indexes.
 
 ## Aggregations
 
