@@ -775,6 +775,35 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Equal("changed", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WhenAWriteDuringTheCopyIsOlderThanStartUtc_CopiesItOnlyBeforeTheAliasMoves(bool hasAliasMoved)
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-10));
+        await IndexAsync(version1Index.VersionedName, employee);
+        var workItem = version2Index.CreateReindexWorkItem(1) with { StartUtc = DateTime.UtcNow.AddDays(-1) };
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        if (hasAliasMoved)
+        {
+            await reindexer.ReindexAsync(workItem with { StartUtc = null, DeleteOld = false });
+            await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(version1Index.VersionedName, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), TestCancellationToken);
+            await IndexAsync(version2Index.Name, EmployeeGenerator.Generate(employee.Id, "in use", updatedUtc: DateTime.UtcNow));
+        }
+
+        // Act
+        await reindexer.ReindexAsync(workItem, async (progress, _) =>
+        {
+            if (progress is 91)
+                await IndexAsync(version1Index.VersionedName, EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow.AddDays(-10)));
+        });
+
+        // Assert
+        Assert.Equal(hasAliasMoved ? "in use" : "changed", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
     [Fact]
     public async Task ReindexAsync_WhileItCatchesUp_AcceptsWrites()
     {
