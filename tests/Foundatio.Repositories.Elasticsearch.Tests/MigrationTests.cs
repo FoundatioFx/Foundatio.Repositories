@@ -881,6 +881,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         public ScopedMigration(ScopedDependency dependency)
         {
             ArgumentNullException.ThrowIfNull(dependency);
+
             Version = 2;
         }
     }

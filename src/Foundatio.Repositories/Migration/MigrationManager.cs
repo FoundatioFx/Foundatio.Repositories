@@ -467,7 +467,7 @@ public class MigrationManager
             var migrationTypes = ex.Types.OfType<Type>().Where(IsMigration).ToList();
 
             // unrelated assemblies often have types that can't be loaded
-            bool mayHaveMigrations = migrationTypes.Count > 0 || assembly.GetReferencedAssemblies().Any(r => r.Name == typeof(IMigration).Assembly.GetName().Name);
+            bool mayHaveMigrations = migrationTypes.Count > 0 || assembly.GetReferencedAssemblies().Any(r => String.Equals(r.Name, typeof(IMigration).Assembly.GetName().Name));
             _logger.Log(mayHaveMigrations ? LogLevel.Warning : LogLevel.Debug, ex, "Unable to load all types from assembly {Assembly}. A migration that can't be loaded will not run: {Message}", assembly.FullName, ex.Message);
             return migrationTypes;
         }

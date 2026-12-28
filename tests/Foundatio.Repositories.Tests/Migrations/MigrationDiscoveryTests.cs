@@ -73,7 +73,7 @@ public sealed class MigrationDiscoveryTests : TestWithLoggingBase
         assembly.DefineDynamicModule("Main").DefineType("ForgottenMigration", TypeAttributes.Public, baseType).CreateType();
 
         var context = new AssemblyLoadContext(null, isCollectible: true);
-        context.Resolving += (_, name) => name.Name == "NotLoadedYet" ? Load(baseAssembly) : null;
+        context.Resolving += (_, name) => String.Equals(name.Name, "NotLoadedYet") ? Load(baseAssembly) : null;
         Load(assembly);
         var manager = CreateManager(new ServiceCollection().AddSingleton<IMigration, SecondMigration>());
 
