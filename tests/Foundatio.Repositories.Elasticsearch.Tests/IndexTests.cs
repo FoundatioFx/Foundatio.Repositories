@@ -1911,7 +1911,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     {
         public override void ConfigureIndexAliases(FluentDictionaryOfNameAlias aliases)
         {
-            aliases.Add(alias, a => a.Filter(f => f.Range(r => r.Number(n => n.Field("age").Gte(18)))));
+            aliases.Add(alias, a => a.Filter(f => f.Range(r => r.Number(n => n.Field(InferField(e => e.Age)).Gte(18)))));
         }
     }
 }
