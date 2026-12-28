@@ -345,12 +345,7 @@ public class Index : IIndexCompatibility, IHaveLogger
             else
             {
                 // The delete request below ignores aliases and still reports success.
-                var (index, aliases) = await Configuration.Client.ResolveIndexAsync(name, _logger).AnyContext();
-                var owner = index != name ? Configuration.Indexes.OfType<Index>().FirstOrDefault(other => other.Name != Name && other.OwnsIndex(index, aliases)) : null;
-                if (owner is not null)
-                    throw new RepositoryException($"{name} is an alias of {index}, which belongs to the configured index {owner.Name}. Delete {owner.Name} instead, or remove the alias and try again.");
-
-                indexNames.Add(index);
+                indexNames.Add(await Configuration.Client.ResolveIndexAsync(name, _logger).AnyContext());
             }
         }
 
@@ -435,13 +430,18 @@ public class Index : IIndexCompatibility, IHaveLogger
     internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
     {
         var configuredIndexes = Configuration.Indexes.OfType<Index>().ToList();
-        bool isNameInUse = IsPhysicalIndexName(name) || configuredIndexes.Any(i => i.IsPhysicalIndexName(name));
-        string[] names = isNameInUse ? [name] : [.. aliases ?? []];
-        string[] ownNames = names.Where(IsPhysicalIndexName).ToArray();
+        string originalName = configuredIndexes.Any(i => i.IsPhysicalIndexName(name)) ? name : GetOriginalName(name, aliases);
 
-        // Another configured index can have the same name as an alias, such as "logs-today". That alone doesn't mean that it owns the index.
-        return ownNames.Length > 0 && !configuredIndexes.Any(other =>
-            other.Name.Length > Name.Length && ownNames.Any(n => n.StartsWith(other.Name, StringComparison.Ordinal)) && names.Any(n => n == other.Name || other.IsPhysicalIndexName(n)));
+        return IsPhysicalIndexName(originalName) && !configuredIndexes.Any(other =>
+            other.Name.Length > Name.Length && (originalName == other.Name || other.IsPhysicalIndexName(originalName)));
+    }
+
+    /// <summary>
+    /// Returns the name that tells the version and date of an index: its own or, if it is a renamed copy, the alias with the original name.
+    /// </summary>
+    private protected string GetOriginalName(string index, IEnumerable<string>? aliases)
+    {
+        return IsPhysicalIndexName(index) ? index : aliases?.FirstOrDefault(a => ElasticIndexExtensions.IsRenamedCopy(index, a)) ?? index;
     }
 
     protected virtual string? GetTimeStampField()

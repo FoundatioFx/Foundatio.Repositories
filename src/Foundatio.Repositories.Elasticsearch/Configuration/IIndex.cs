@@ -26,8 +26,11 @@ public interface IIndex : IDisposable
     Task EnsureIndexAsync(object? target);
     Task MaintainAsync(bool includeOptionalTasks = true);
 
-    /// <summary>Deletes the index from Elasticsearch. An index that does not exist is not an error.</summary>
-    /// <exception cref="RepositoryException">Elasticsearch failed, or the name is an alias of several indexes or of an index that belongs to another configured index.</exception>
+    /// <summary>
+    /// Deletes the index from Elasticsearch, or the renamed copy that Elastic's Upgrade Assistant replaced it with. An index that does
+    /// not exist is not an error. If the name is an alias of any other index, that index is kept and a warning is logged.
+    /// </summary>
+    /// <exception cref="RepositoryException">Elasticsearch failed, or the original name of a renamed copy is an alias of several indexes.</exception>
     Task DeleteAsync();
     Task ReindexAsync(Func<int, string?, Task>? progressCallbackAsync = null);
     string CreateDocumentId(object document);

@@ -86,8 +86,8 @@ public class ElasticReindexer
         string originalName = workItem.OldIndex;
         workItem = workItem with
         {
-            OldIndex = (await _client.ResolveIndexAsync(workItem.OldIndex, _logger).AnyContext()).Index,
-            NewIndex = (await _client.ResolveIndexAsync(workItem.NewIndex, _logger).AnyContext()).Index
+            OldIndex = await _client.ResolveIndexAsync(workItem.OldIndex, _logger).AnyContext(),
+            NewIndex = await _client.ResolveIndexAsync(workItem.NewIndex, _logger).AnyContext()
         };
 
         if (progressCallbackAsync == null)

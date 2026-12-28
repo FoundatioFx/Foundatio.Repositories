@@ -8,6 +8,7 @@ using Elastic.Clients.Elasticsearch.Mapping;
 using Elastic.Transport;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Utility;
@@ -113,8 +114,8 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         await using var _ = DeleteIndexesOnDispose();
         using var configuration = CreateConfiguration();
         string partition = GetPartition(kind, new DateTime(2024, 1, 15));
-        await CreateIndexAsync($"copy1-{_name}", _name, $"{_name}{partition}", $"{_name}-v1{partition}");
-        await CreateIndexAsync($"copy2-{_name}", _name, $"{_name}{partition}", $"{_name}-v1{partition}");
+        await CreateIndexAsync($"reindexed-v9-{_name}-v1{partition}", _name, $"{_name}{partition}", $"{_name}-v1{partition}");
+        await CreateIndexAsync($"reindexed-v10-{_name}-v1{partition}", _name, $"{_name}{partition}", $"{_name}-v1{partition}");
         var index = (VersionedIndex)CreateIndex(configuration, kind, 2);
         var aliases = await GetAliasesAsync();
 
@@ -122,10 +123,32 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         var ex = await Assert.ThrowsAnyAsync<RepositoryException>(() => index.ReindexAsync());
 
         // Assert
-        Assert.Contains($"copy1-{_name}", ex.Message);
-        Assert.Contains($"copy2-{_name}", ex.Message);
+        Assert.Contains($"reindexed-v9-{_name}-v1{partition}", ex.Message);
+        Assert.Contains($"reindexed-v10-{_name}-v1{partition}", ex.Message);
         var newAliases = await GetAliasesAsync();
         Assert.All(aliases, i => Assert.Equal(i.Value, newAliases[i.Key]));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheOldNameIsAnAliasOfAnotherIndex_CopiesTheAliasAndKeepsThatIndex()
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        string otherIndex = $"people-{_name}";
+        await CreateIndexAsync(otherIndex);
+        await CreateIndexAsync($"{_name}-v2");
+        await AddDocumentsAsync(otherIndex, 2);
+        await SendAsync(HttpMethod.PUT, $"/{otherIndex}/_doc/employee?refresh=true", """{ "kind": "employee" }""");
+        await SendAsync(HttpMethod.PUT, $"/{otherIndex}/_alias/{_name}-v1", """{ "filter": { "exists": { "field": "kind" } } }""");
+        var reindexer = new ElasticReindexer(_client, _configuration.Serializer, _logger);
+
+        // Act
+        await reindexer.ReindexAsync(new ReindexWorkItem { OldIndex = $"{_name}-v1", NewIndex = $"{_name}-v2", Alias = _name, DeleteOld = true });
+
+        // Assert
+        Assert.Equal(1, await CountAsync($"{_name}-v2"));
+        Assert.Equal(3, await CountAsync(otherIndex));
+        Assert.Equal([$"{_name}-v1"], (await GetAliasesAsync())[otherIndex]);
     }
 
     [Theory]
@@ -222,6 +245,51 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(IndexKind.Daily, "-9999.12.31")]
+    [InlineData(IndexKind.Monthly, "-9999.12")]
+    public async Task ReindexAsync_WhenEarlierVersionsAddedAliasesToAnotherIndex_LeavesItAlone(IndexKind kind, string undatedSuffix)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string partition = GetPartition(kind, new DateTime(2024, 1, 15));
+        string otherIndex = $"{_name}-video-v1-2024.01.15";
+        await CreateIndexAsync(otherIndex, _name, $"{_name}{undatedSuffix}");
+        await CreateIndexAsync($"{_name}-v1{partition}", _name, $"{_name}{partition}");
+        var index = (VersionedIndex)CreateIndex(configuration, kind, 2);
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        Assert.Equal(2, await index.GetCurrentVersionAsync());
+        var aliases = await GetAliasesAsync();
+        Assert.Equal([$"{_name}-v2{partition}", otherIndex], aliases.Keys);
+        Assert.Equal([_name, $"{_name}{undatedSuffix}"], aliases[otherIndex]);
+    }
+
+    [Theory]
+    [InlineData(IndexKind.Versioned)]
+    [InlineData(IndexKind.Daily)]
+    public async Task ReindexAsync_WhenTheVersionIsUnknownButNoOlderVersionExists_ChangesNothing(IndexKind kind)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string partition = GetPartition(kind, new DateTime(2024, 1, 15));
+        await CreateIndexAsync($"{_name}-restored", _name, $"{_name}{partition}");
+        var index = (VersionedIndex)CreateIndex(configuration, kind, 1);
+        await configuration.ConfigureIndexesAsync([index], false);
+        var aliases = await GetAliasesAsync();
+
+        // Act
+        await index.ReindexAsync();
+
+        // Assert
+        Assert.Equal(aliases, await GetAliasesAsync());
+    }
+
+    [Theory]
     [InlineData(IndexKind.Daily)]
     [InlineData(IndexKind.Monthly)]
     public async Task MaintainAsync_WithRenamedPartitions_AppliesRetentionToOwnPartitions(IndexKind kind)
@@ -266,14 +334,15 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         // Arrange
         await using var _ = DeleteIndexesOnDispose();
         using var configuration = CreateConfiguration();
-        await CreateIndexAsync($"copy1-{_name}", $"{_name}-v1-2024.01.15");
-        await CreateIndexAsync($"copy2-{_name}", $"{_name}-v1-2024.01.15");
+        string[] copies = [$"reindexed-v10-{_name}-v1-2024.01.15", $"reindexed-v9-{_name}-v1-2024.01.15"];
+        await CreateIndexAsync(copies[0], $"{_name}-v1-2024.01.15");
+        await CreateIndexAsync(copies[1], $"{_name}-v1-2024.01.15");
 
         // Act
         await new DailyIndex(configuration, _name) { MaxIndexAge = TimeSpan.FromDays(1) }.MaintainAsync();
 
         // Assert
-        Assert.Equal([$"copy1-{_name}", $"copy2-{_name}"], (await GetAliasesAsync()).Keys);
+        Assert.Equal(copies, (await GetAliasesAsync()).Keys);
         Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Error && l.Exception?.Message.Contains("alias of several indexes") is true);
     }
 
@@ -353,100 +422,152 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         await using var _ = DeleteIndexesOnDispose();
         using var configuration = CreateConfiguration();
         string originalName = kind is IndexKind.Plain ? _name : $"{_name}-v1";
-        await CreateIndexAsync($"copy1-{_name}", originalName);
-        await CreateIndexAsync($"copy2-{_name}", originalName);
+        await CreateIndexAsync($"reindexed-v9-{originalName}", originalName);
+        await CreateIndexAsync($"copy-{_name}", originalName);
 
         // Act
         var ex = await Assert.ThrowsAsync<RepositoryException>(() => CreateIndex(configuration, kind, 1).DeleteAsync());
 
         // Assert
-        Assert.Contains($"copy1-{_name}", ex.Message);
-        Assert.Contains($"copy2-{_name}", ex.Message);
+        Assert.Contains($"reindexed-v9-{originalName}", ex.Message);
+        Assert.Contains($"copy-{_name}", ex.Message);
         Assert.Equal(2, (await GetAliasesAsync()).Count);
     }
 
-    [Fact]
-    public async Task DeleteAsync_WhenTheNameIsAnAliasOfAnotherConfiguredIndex_ThrowsAndDeletesNothing()
+    [Theory]
+    [InlineData(IndexKind.Plain, "people")]
+    [InlineData(IndexKind.Plain, "people-{0}")]
+    [InlineData(IndexKind.Plain, "reindexed-v9-people-{0}")]
+    [InlineData(IndexKind.Plain, "reindexed-v9-{0}-v1-2024.01.15")]
+    [InlineData(IndexKind.Versioned, "people-{0}")]
+    public async Task DeleteAsync_WhenTheNameIsAnAliasOfAnIndexThatIsNotARenamedCopy_DeletesNothing(IndexKind kind, string nameFormat)
     {
         // Arrange
         await using var _ = DeleteIndexesOnDispose();
         using var configuration = CreateConfiguration();
-        configuration.AddIndex(new DailyIndex(configuration, _name));
-        var view = new Index(configuration, $"{_name}-today");
-        configuration.AddIndex(view);
-        await CreateIndexAsync($"{_name}-v1-2024.01.15", _name, view.Name);
-        string renamedIndex = await RunUpgradeAssistantAsync($"{_name}-v1-2024.01.15");
+        string originalName = kind is IndexKind.Plain ? _name : $"{_name}-v1";
+        string otherIndex = String.Format(nameFormat, originalName).Replace("people", $"people-{_name[^8..]}");
+        await using var __ = new AsyncDisposableAction(() => DeleteWildcardIndicesAsync(otherIndex));
+        await CreateIndexAsync(otherIndex, originalName);
 
         // Act
-        var ex = await Assert.ThrowsAsync<RepositoryException>(() => view.DeleteAsync());
+        await CreateIndex(configuration, kind, 1).DeleteAsync();
 
         // Assert
-        Assert.Contains($"{view.Name} is an alias of {renamedIndex}, which belongs to the configured index {_name}.", ex.Message);
-        Assert.Equal([renamedIndex], (await GetAliasesAsync()).Keys);
+        await SendAsync(HttpMethod.GET, $"/{otherIndex}");
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Warning && l.Message.Contains(otherIndex));
     }
 
     [Theory]
-    [InlineData(1, true)]
-    [InlineData(1, false)]
-    [InlineData(2, true)]
-    [InlineData(2, false)]
-    public async Task DeleteIndexesAsync_WhenAnIndexIsAViewOverAnother_DeletesTheIndexesOfTheOwner(int partitions, bool isOwnerFirst)
+    [InlineData(IndexKind.Versioned, 1, true)]
+    [InlineData(IndexKind.Daily, 1, false)]
+    [InlineData(IndexKind.Daily, 2, false)]
+    [InlineData(IndexKind.Daily, 2, true)]
+    public async Task DeleteIndexesAsync_WhenAnIndexIsAViewOverAnother_DeletesTheIndexesOfTheOwner(IndexKind kind, int partitions, bool isRenamed)
     {
         // Arrange
         await using var _ = DeleteIndexesOnDispose();
         using var configuration = CreateConfiguration();
-        var firstAttempt = new TaskCompletionSource();
-        async Task DeleteFirst(Func<Task> deleteAsync)
-        {
-            try
-            {
-                await deleteAsync();
-            }
-            finally
-            {
-                firstAttempt.TrySetResult();
-            }
-        }
-
-        async Task DeleteSecond(Func<Task> deleteAsync)
-        {
-            await firstAttempt.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
-            await deleteAsync();
-        }
-
-        var owner = new OrderedDailyIndex(configuration, _name, isOwnerFirst ? DeleteFirst : DeleteSecond);
-        var view = new OrderedIndex(configuration, $"{_name}-recent", isOwnerFirst ? DeleteSecond : DeleteFirst);
-        configuration.AddIndex(view);
+        var owner = CreateIndex(configuration, kind, 1);
+        var view = new Index(configuration, $"{_name}-recent");
         configuration.AddIndex(owner);
-        for (int i = 1; i <= partitions; i++)
-            await CreateIndexAsync($"{_name}-v1-2024.01.0{i}", _name, view.Name);
+        configuration.AddIndex(view);
+        await CreatePartitionsAsync(kind, partitions, isRenamed, view.Name);
 
         // Act
-        await configuration.DeleteIndexesAsync([view, owner]);
+        await configuration.DeleteIndexesAsync([owner, view]);
 
         // Assert
         Assert.Empty(await GetAliasesAsync());
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task DeleteIndexesAsync_WhenTheOwnerOfAViewIsNotIncluded_ThrowsAndDeletesNothing(int partitions)
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public async Task DeleteIndexesAsync_WhenTheOwnerOfAViewIsNotIncluded_DeletesNothing(int partitions, bool isRenamed)
     {
         // Arrange
         await using var _ = DeleteIndexesOnDispose();
         using var configuration = CreateConfiguration();
-        configuration.AddIndex(new DailyIndex(configuration, _name));
         var view = new Index(configuration, $"{_name}-recent");
         configuration.AddIndex(view);
-        for (int i = 1; i <= partitions; i++)
-            await CreateIndexAsync($"{_name}-v1-2024.01.0{i}", _name, view.Name);
+        await CreatePartitionsAsync(IndexKind.Daily, partitions, isRenamed, view.Name);
 
         // Act
-        await Assert.ThrowsAsync<RepositoryException>(() => configuration.DeleteIndexesAsync([view]));
+        await configuration.DeleteIndexesAsync([view]);
 
         // Assert
         Assert.Equal(partitions, (await GetAliasesAsync()).Count);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Warning && l.Message.Contains(view.Name));
+    }
+
+    [Theory]
+    [InlineData(IndexKind.Plain)]
+    [InlineData(IndexKind.Versioned)]
+    public async Task DeleteAsync_WithDotPrefixedIndexRenamedTwice_DeletesIt(IndexKind kind)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string name = $".{_name}";
+        Index index = kind is IndexKind.Plain ? new Index(configuration, name) : new VersionedIndex(configuration, name);
+        await index.ConfigureAsync();
+        string renamedIndex = await RunUpgradeAssistantAsync(Assert.Single((await GetAliasesAsync()).Keys));
+        renamedIndex = await RunUpgradeAssistantAsync(renamedIndex, 10);
+        Assert.StartsWith($".reindexed-v10-{_name}", renamedIndex);
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        Assert.Empty(await GetAliasesAsync());
+    }
+
+    [Theory]
+    [InlineData("reindex")]
+    [InlineData("maintain")]
+    [InlineData("delete")]
+    public async Task DailyIndex_WhenAnotherIndexHasTheNameOfAPartitionAsAlias_LeavesItAlone(string operation)
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        string otherIndex = $"audit-{_name}";
+        string partition = GetPartition(IndexKind.Daily, DateTime.UtcNow);
+        await CreateIndexAsync($"{_name}-v1{partition}", _name, $"{_name}{partition}");
+        await CreateIndexAsync(otherIndex, $"{_name}-v1-2024.01.15");
+        var index = new DailyIndex(configuration, _name, 2) { MaxIndexAge = operation is "maintain" ? TimeSpan.FromDays(30) : null };
+
+        // Act
+        await (operation switch
+        {
+            "reindex" => index.ReindexAsync(),
+            "maintain" => index.MaintainAsync(),
+            _ => index.DeleteAsync()
+        });
+
+        // Assert
+        Assert.Equal([$"{_name}-v1-2024.01.15"], (await GetAliasesAsync())[otherIndex]);
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Warning && l.Message.Contains(otherIndex));
+    }
+
+    [Fact]
+    public async Task MaintainAsync_WhenAnExpiredRenamedPartitionHasAView_DeletesIt()
+    {
+        // Arrange
+        await using var _ = DeleteIndexesOnDispose();
+        using var configuration = CreateConfiguration();
+        var index = new DailyIndex(configuration, _name) { MaxIndexAge = TimeSpan.FromDays(30) };
+        configuration.AddIndex(index);
+        configuration.AddIndex(new Index(configuration, $"{_name}-2024"));
+        await CreatePartitionsAsync(IndexKind.Daily, 1, true, $"{_name}-2024");
+
+        // Act
+        await index.MaintainAsync();
+
+        // Assert
+        Assert.Empty(await GetAliasesAsync());
     }
 
     [Fact]
@@ -533,12 +654,24 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         _ => ""
     };
 
+    private async Task CreatePartitionsAsync(IndexKind kind, int count, bool isRenamed, string view)
+    {
+        for (int i = 1; i <= count; i++)
+        {
+            string partition = GetPartition(kind, new DateTime(2024, 1, i));
+            await CreateIndexAsync($"{_name}-v1{partition}", _name, $"{_name}{partition}", view);
+            if (isRenamed)
+                await RunUpgradeAssistantAsync($"{_name}-v1{partition}");
+        }
+    }
+
     /// <summary>
     /// Sends the requests of Kibana 8.19 and 9.5 (reindex_service.ts) and returns the name of the new index.
     /// </summary>
-    private async Task<string> RunUpgradeAssistantAsync(string index)
+    private async Task<string> RunUpgradeAssistantAsync(string index, int major = 9)
     {
-        string newIndex = $"reindexed-v9-{index}";
+        string dot = index.StartsWith('.') ? "." : "";
+        string newIndex = $"{dot}reindexed-v{major}-{index[dot.Length..].Replace($"reindexed-v{major - 1}-", "")}";
         await SendAsync(HttpMethod.PUT, $"/{index}/_settings", """{ "blocks": { "write": true } }""");
         await SendAsync(HttpMethod.POST, $"/_create_from/{index}/{newIndex}", """{ "settings_override": { "index.number_of_replicas": 0, "index.refresh_interval": -1 } }""");
         await SendAsync(HttpMethod.POST, "/_reindex?refresh=true&wait_for_completion=true", $$"""{ "source": { "index": "{{index}}" }, "dest": { "index": "{{newIndex}}" } }""");
@@ -592,16 +725,6 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
     private sealed class MappedDailyIndex(IElasticConfiguration configuration, string name) : DailyIndex(configuration, name)
     {
         public TypeMapping? GetLatestMapping() => GetLatestIndexMapping();
-    }
-
-    private sealed class OrderedDailyIndex(IElasticConfiguration configuration, string name, Func<Func<Task>, Task> runInOrder) : DailyIndex(configuration, name)
-    {
-        public override Task DeleteAsync() => runInOrder(base.DeleteAsync);
-    }
-
-    private sealed class OrderedIndex(IElasticConfiguration configuration, string name, Func<Func<Task>, Task> runInOrder) : Index(configuration, name)
-    {
-        public override Task DeleteAsync() => runInOrder(base.DeleteAsync);
     }
 
     private sealed class AnalyzedIndex(IElasticConfiguration configuration, string name) : Index(configuration, name)

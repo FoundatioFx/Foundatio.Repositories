@@ -1898,14 +1898,15 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         configuration.AddIndex(new Configuration.Index(configuration, $"{name}-v3"));
         configuration.AddIndex(new DailyIndex(configuration, $"audit-{name}"));
 
-        string[] owned = [$"{name}-v1-2024.01.15", $"{name}-v2-2024.01.15", $"{name}-v2-2024.01.15-error", $"{name}-copy1"];
-        string[] registered = [$"audit-{name}-v1-2024.01.15", $"{name}-copy2", $"{name}-copy3", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
-        string[] unregistered = [$"{name}-other", $"{name}-vault", $"{name}-video-v1-2024.01.15"];
+        string[] owned = [$"{name}-v1-2024.01.15", $"{name}-v2-2024.01.15", $"{name}-v2-2024.01.15-error", $"reindexed-v9-{name}-v1-2024.01.14"];
+        string[] registered = [$"audit-{name}-v1-2024.01.15", $"reindexed-v9-{name}-v2-v1-2024.01.14", $"reindexed-v9-{name}-v2-v1-2024.01.13", $"{name}-v2-v1-2024.01.15", $"{name}-v3"];
+        string[] unregistered = [$"{name}-copy1", $"{name}-other", $"{name}-vault", $"{name}-video-v1-2024.01.15"];
         await using var _ = await CreateIndexesAsync([.. owned, .. registered, .. unregistered]);
         await AddAliasesAsync($"audit-{name}-v1-2024.01.15", $"{name}-v1-2024.01.13");
-        await AddAliasesAsync($"{name}-copy1", $"{name}-v1-2024.01.14");
-        await AddAliasesAsync($"{name}-copy2", $"{name}-v2", $"{name}-v2-v1-2024.01.14");
-        await AddAliasesAsync($"{name}-copy3", $"{name}-v2", $"{name}-v2-2024.01.13");
+        await AddAliasesAsync($"reindexed-v9-{name}-v1-2024.01.14", $"{name}-v1-2024.01.14");
+        await AddAliasesAsync($"{name}-copy1", $"{name}-v1-2024.01.12");
+        await AddAliasesAsync($"reindexed-v9-{name}-v2-v1-2024.01.14", $"{name}-v2", $"{name}-v2-v1-2024.01.14");
+        await AddAliasesAsync($"reindexed-v9-{name}-v2-v1-2024.01.13", $"{name}-v2", $"{name}-v2-2024.01.13");
         await AddAliasesAsync($"{name}-other", $"{name}-viewers");
 
         // Act

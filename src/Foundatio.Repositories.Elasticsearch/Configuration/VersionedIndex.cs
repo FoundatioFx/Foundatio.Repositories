@@ -182,7 +182,7 @@ public class VersionedIndex : Index, IVersionedIndex
         if (await AliasExistsAsync(name).AnyContext())
             return;
 
-        index = (await Configuration.Client.ResolveIndexAsync(index, _logger).AnyContext()).Index;
+        index = await Configuration.Client.ResolveIndexAsync(index, _logger).AnyContext();
         var response = await Configuration.Client.Indices.UpdateAliasesAsync(a => a.Actions(actions => actions.Add(s => s.Index(index).Alias(name)))).AnyContext();
         if (response.IsValidResponse)
         {
@@ -299,14 +299,17 @@ public class VersionedIndex : Index, IVersionedIndex
         await reindexer.ReindexAsync(reindexWorkItem, wrappedCallback).AnyContext();
     }
 
-    /// <exception cref="RepositoryException">The current version is unknown, so a reindex would leave documents on it without an error.</exception>
+    /// <exception cref="RepositoryException">The current version is unknown, so skipping the reindex could leave documents on an older version without an error.</exception>
     private protected async Task<int> GetKnownVersionAsync()
     {
         int version = await GetCurrentVersionAsync().AnyContext();
-        if (version < 0)
-            throw new RepositoryException($"Unable to reindex {Name} to version {Version} because the alias {Name} points to an index whose version is unknown. Add an alias with its original name, which starts with {Name}-v, to that index and try again.");
+        if (version >= 0)
+            return version;
 
-        return version;
+        if (Version <= 1)
+            return Version; // There is no older version to reindex.
+
+        throw new RepositoryException($"""Unable to reindex {Name} to version {Version} because the alias {Name} points to an index whose version is unknown. If that index is named like "reindexed-v9-{Name}-v1", add an alias to it with the part of the name that starts with "{Name}-v". If it doesn't belong to {Name}, remove the alias {Name} from it. Otherwise copy its documents into an index of version {Version} and move the alias.""");
     }
 
     public override async Task MaintainAsync(bool includeOptionalTasks = true)
@@ -410,6 +413,8 @@ public class VersionedIndex : Index, IVersionedIndex
             throw new RepositoryException(response.GetErrorMessage($"Error getting indices {filter}"), response.OriginalException());
         }
 
+        LogSkippedIndexes(filter, response.Indices);
+
         var indices = GetOwnedIndexes(response)
             .Where(i => version < 0 || i.Version == version)
             .OrderBy(i => i.DateUtc)
@@ -417,6 +422,19 @@ public class VersionedIndex : Index, IVersionedIndex
 
         _logger.LogInformation("Retrieved list of {IndexCount} indexes in {Duration:g}", indices.Count, sw.Elapsed);
         return indices;
+    }
+
+    private void LogSkippedIndexes(string filter, IReadOnlyDictionary<string, IndexState> indexes)
+    {
+        var skippedIndexes = indexes
+            .Where(i => !OwnsIndex(i.Key, i.Value.Aliases?.Keys))
+            .ToLookup(i => i.Value.Aliases?.Keys.Any(a => OwnsIndex(a)) is true, i => i.Key);
+
+        if (skippedIndexes[true].Any())
+            _logger.LogWarning("Skipping indexes that have an index name of {Name} as an alias but are not a renamed copy of that index. They are not maintained or reindexed: {Indexes}", Name, String.Join(", ", skippedIndexes[true]));
+
+        if (skippedIndexes[false].Any())
+            _logger.LogDebug("Skipping indexes that match {Filter} but do not belong to {Name}: {Indexes}", filter, Name, String.Join(", ", skippedIndexes[false]));
     }
 
     private protected IEnumerable<IndexInfo> GetOwnedIndexes(GetIndexResponse response)
@@ -433,18 +451,6 @@ public class VersionedIndex : Index, IVersionedIndex
             bool isCurrent = aliases.Contains(GetIndexByDate(date));
             yield return new IndexInfo { Index = index, OriginalName = originalName, DateUtc = date, Version = version, CurrentVersion = isCurrent ? version : -1 };
         }
-    }
-
-    /// <summary>
-    /// Returns the name that tells the version and date of an index: its own or, if it is a renamed copy, the alias with the original name.
-    /// </summary>
-    private string GetOriginalName(string index, IEnumerable<string> aliases)
-    {
-        if (IsPhysicalIndexName(index))
-            return index;
-
-        // The latest date wins, so that retention never deletes an index too early.
-        return aliases.Where(IsPhysicalIndexName).OrderBy(n => GetIndexDate(n) == DateTime.MaxValue).ThenByDescending(GetIndexDate).FirstOrDefault() ?? index;
     }
 
     protected virtual DateTime GetIndexDate(string name)

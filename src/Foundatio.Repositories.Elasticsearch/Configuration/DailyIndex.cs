@@ -233,7 +233,9 @@ public class DailyIndex : VersionedIndex
 
     private bool IsUnexpiredPartitionAlias(string name)
     {
-        return DateTime.TryParseExact(name, $"\'{Name}-\'{DateFormat}", EnUs, DateTimeStyles.AdjustToUniversal, out var date)
+        // Earlier versions added an alias such as "logs-9999.12.31" to indexes without a date.
+        return name != GetIndexByDate(DateTime.MaxValue)
+            && DateTime.TryParseExact(name, $"\'{Name}-\'{DateFormat}", EnUs, DateTimeStyles.AdjustToUniversal, out var date)
             && Configuration.TimeProvider.GetUtcNow().UtcDateTime <= GetIndexExpirationDate(date);
     }
 

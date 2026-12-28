@@ -16,7 +16,6 @@ using Foundatio.Parsers.ElasticQueries;
 using Foundatio.Queues;
 using Foundatio.Repositories.Elasticsearch.CustomFields;
 using Foundatio.Repositories.Elasticsearch.Queries.Builders;
-using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Serialization;
 using Foundatio.Resilience;
@@ -233,16 +232,13 @@ public class ElasticConfiguration : IElasticConfiguration
         if (indexes is null)
             indexes = Indexes;
 
-        var deletes = indexes.Select(i => (Index: i, Task: i.DeleteAsync())).ToList();
+        var tasks = new List<Task>();
+        foreach (var idx in indexes)
+            tasks.Add(idx.DeleteAsync());
 
         try
         {
-            await Task.WhenAll(deletes.Select(d => d.Task)).AnyContext();
-        }
-        catch (RepositoryException)
-        {
-            // An index whose name is an alias of another index can't be deleted until that index is gone.
-            await Task.WhenAll(deletes.Where(d => d.Task.IsFaulted).Select(d => d.Index.DeleteAsync())).AnyContext();
+            await Task.WhenAll(tasks).AnyContext();
         }
         finally
         {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
@@ -45,7 +46,8 @@ internal static class IndexCompatibilityReader
         foreach (var (name, state) in response.Indices)
         {
             bool isInUse = name == index.Name || state.Aliases?.ContainsKey(index.Name) is true;
-            if (!isInUse && !index.OwnsIndex(name, state.Aliases?.Keys))
+            // Unlike a delete, a report can include a copy with any name, as long as it has the original name as an alias.
+            if (!isInUse && !index.OwnsIndex(name) && state.Aliases?.Keys.Any(a => index.OwnsIndex(a)) is not true)
                 continue;
 
             if (!Int32.TryParse(state.Settings?.Index?.Version?.Created, out int createdVersion))
