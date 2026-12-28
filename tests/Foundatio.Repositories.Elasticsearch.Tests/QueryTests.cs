@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Exceptionless.DateTimeExtensions;
+using Foundatio.AsyncEx;
 using Foundatio.Parsers;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
@@ -1963,7 +1966,7 @@ public sealed class QueryTests : ElasticRepositoryTestBase
             .FilterExpression("filter_age:19").SystemFilter((ISystemFilter)systemFilter));
 
         // Assert
-        Assert.Contains(results.Documents, e => e.Id == both.Id);
+        Assert.Contains(results.Documents, e => String.Equals(e.Id, both.Id));
         Assert.All(results.Documents, e => Assert.Equal(19, e.Age));
     }
 
@@ -1996,6 +1999,77 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.Equal(1, removed);
         var remaining = await new IdentityWithNoCachingRepository(_configuration).GetAllAsync();
         Assert.Equal(identities.Skip(1).Select(i => i.Id).Order(), remaining.Documents.Select(i => i.Id).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WhenBeforeQueryHandlerAddsAnId_NotifyForEveryChangedDocument(bool remove)
+    {
+        // Arrange
+        var repository = new IdentityWithNoCachingRepository(_configuration);
+        var identities = IdentityGenerator.GenerateIdentities(3);
+        await repository.AddAsync(identities, o => o.ImmediateConsistency());
+        using var handler = repository.BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.Id(identities[1].Id);
+            return Task.CompletedTask;
+        });
+
+        var notifiedIds = new ConcurrentBag<string?>();
+        var countdownEvent = new AsyncCountdownEvent(2);
+        await _messageBus.SubscribeAsync<EntityChanged>((message, _) =>
+        {
+            // A delete by query also sends a message without an ID.
+            if (message.Id is null || message.ChangeType != (remove ? ChangeType.Removed : ChangeType.Saved))
+                return Task.CompletedTask;
+
+            notifiedIds.Add(message.Id);
+            countdownEvent.Signal();
+            return Task.CompletedTask;
+        }, TestCancellationToken);
+
+        // Act
+        long changed = remove
+            ? await repository.RemoveAllAsync(q => q.Id(identities[0].Id), o => o.ImmediateConsistency())
+            : await repository.PatchAllAsync(q => q.Id(identities[0].Id), new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+
+        // Assert
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await countdownEvent.WaitAsync(cts.Token);
+        Assert.Equal(2, changed);
+        Assert.Equal(new[] { identities[0].Id, identities[1].Id }.Order(), notifiedIds.Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WhenQueryAndSystemFilterSetIds_NotifyOnlyForIdsInBoth(bool remove)
+    {
+        // Arrange
+        var repository = new IdentityWithNoCachingRepository(_configuration);
+        var identities = IdentityGenerator.GenerateIdentities(3);
+        await repository.AddAsync(identities, o => o.ImmediateConsistency());
+
+        var notifiedIds = new ConcurrentBag<string>();
+        using var handler = repository.BeforePublishEntityChanged.AddHandler((_, args) =>
+        {
+            // A delete by query also sends a message without an ID.
+            if (args.Message.Id is { } id)
+                notifiedIds.Add(id);
+            return Task.CompletedTask;
+        });
+        RepositoryQueryDescriptor<Identity> query = q => q.Id(identities[0].Id, identities[1].Id)
+            .SystemFilter((ISystemFilter)new RepositoryQuery<Identity>().Id(identities[1].Id, identities[2].Id));
+
+        // Act
+        long changed = remove
+            ? await repository.RemoveAllAsync(query, o => o.ImmediateConsistency())
+            : await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, changed);
+        Assert.Equal(identities[1].Id, Assert.Single(notifiedIds));
     }
 
     [Fact]
@@ -2039,6 +2113,34 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         // Assert
         string[] expected = systemFilterHasExpression ? [both.Id, onlyFilter.Id] : [both.Id, onlyFilter.Id, onlySystemFilter.Id];
         Assert.Equal(expected.Order(), results.Documents.Select(e => e.Id).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WhenOptionsAreUsedElsewhereDuringBeforeQuery_SkipSoftDeletedDocuments(bool remove)
+    {
+        // Arrange
+        var repository = new AgeQueryEmployeeRepository(_configuration);
+        var identityRepository = new IdentityRepository(_configuration);
+        var active = EmployeeGenerator.Generate(name: "active");
+        var deleted = EmployeeGenerator.Generate(name: "deleted");
+        deleted.IsDeleted = true;
+        await repository.AddAsync([active, deleted], o => o.ImmediateConsistency());
+
+        // The other repository has no soft deletes, and says so in the options that both calls use.
+        ICommandOptions options = new CommandOptions().Consistency(Consistency.Immediate);
+        using var handler = repository.BeforeQuery.AddHandler(async (_, _) => await identityRepository.CountAsync(new RepositoryQuery<Identity>(), options));
+        IRepositoryQuery query = new RepositoryQuery<Employee>().Id(active.Id, deleted.Id);
+
+        // Act
+        long changed = remove
+            ? await repository.RemoveAllAsync(query, options)
+            : await repository.PatchAllAsync(query, new ScriptPatch("ctx._source.name = 'patched';"), options);
+
+        // Assert
+        Assert.Equal(1, changed);
+        Assert.Equal("deleted", (await repository.GetByIdAsync(deleted.Id, o => o.IncludeSoftDeletes()))?.Name);
     }
 
     [Theory]
