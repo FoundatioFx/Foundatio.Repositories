@@ -79,7 +79,7 @@ internal sealed class IndexRecreator
     private async Task<Dictionary<string, Index>> GetOldIndexesAsync(CancellationToken cancellationToken)
     {
         var oldIndexes = new Dictionary<string, Index>();
-        foreach (var index in _configuration.Indexes.OfType<Index>())
+        foreach (var index in _configuration.Indexes.Select(Index.GetNamingRules))
         {
             // A copy without its original has the aliases of the application, so it is reported too.
             var physicalIndexes = await index.GetIndexCompatibilityAsync(cancellationToken).AnyContext();
@@ -105,7 +105,7 @@ internal sealed class IndexRecreator
 
             string name = copy[CopyPrefix.Length..];
             var aliases = state!["aliases"]!.AsObject().Select(a => a.Key).ToArray();
-            var index = oldIndexes.GetValueOrDefault(name) ?? _configuration.Indexes.OfType<Index>().FirstOrDefault(i => aliases.Contains(i.Name) || i.OwnsIndex(name, aliases));
+            var index = oldIndexes.GetValueOrDefault(name) ?? _configuration.Indexes.Select(Index.GetNamingRules).FirstOrDefault(i => aliases.Contains(i.Name) || i.OwnsIndex(name, aliases));
             if (index is null)
             {
                 _logger.LogWarning("{Copy} was left by a run that stopped and can be the only copy of {Index}, which no configured index owns. Do not delete it, but run this again with a configuration that has {Index}", copy, name, name);
@@ -175,7 +175,7 @@ internal sealed class IndexRecreator
             return;
 
         // Elasticsearch leaves out indexes that the credentials cannot see, so the patterns are checked too.
-        var names = _configuration.Indexes.OfType<Index>().SelectMany(i => new[] { i.Name, i.PhysicalIndexPattern }).Append($"{CopyPrefix}*").ToHashSet();
+        var names = _configuration.Indexes.Select(Index.GetNamingRules).SelectMany(i => new[] { i.Name, i.PhysicalIndexPattern }).Append($"{CopyPrefix}*").ToHashSet();
         foreach (string name in oldIndexes)
         {
             var index = await GetIndexAsync(name, cancellationToken).AnyContext();

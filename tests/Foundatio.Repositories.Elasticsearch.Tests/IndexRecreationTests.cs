@@ -74,6 +74,29 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WithIndexThatDoesNotDeriveFromIndex_FinishesStoppedRun()
+    {
+        // Arrange
+        string name = $"{_name}-decorated";
+        string physicalName = $"{name}-v1";
+        using var configuration = CreateConfiguration();
+        configuration.AddIndex(IndexCompatibilityReaderTests.IndexDecorator.Create(new VersionedIndex<Employee>(configuration, name)));
+        await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+        await SeedAsync(physicalName);
+        var before = await GetIndexesAsync(physicalName);
+        await ReportAsOldAsync(physicalName);
+        _cluster.OnRequest = request => request.Contains("/_clone/") ? Fault.NotSent : Fault.None;
+        await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+        _cluster.OnRequest = null;
+
+        // Act
+        await configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken);
+
+        // Assert
+        await AssertRecreatedAsync(before);
+    }
+
+    [Fact]
     public async Task RecreateIndexesForMajorUpgradeAsync_WhenAliasStartsLikeCopy_KeepsAlias()
     {
         // Arrange
