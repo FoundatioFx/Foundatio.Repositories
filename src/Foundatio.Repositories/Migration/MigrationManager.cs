@@ -102,8 +102,12 @@ public class MigrationManager
 
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
-        if (Migrations.Count == 0)
-            AddMigrationsFromLoadedAssemblies();
+        // wait for a job instance that shares this manager and is still scanning, or this run would miss migrations
+        lock (_migrations)
+        {
+            if (Migrations.Count == 0)
+                AddMigrationsFromLoadedAssemblies();
+        }
 
         var migrationsLock = await _lockProvider.AcquireAsync("migration-manager", TimeSpan.FromMinutes(30), TimeSpan.Zero).AnyContext();
         if (migrationsLock == null)

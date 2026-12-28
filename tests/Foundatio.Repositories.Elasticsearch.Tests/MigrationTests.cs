@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Caching;
 using Foundatio.Lock;
@@ -231,6 +232,61 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
 
         // Act & Assert
         Assert.Throws<ArgumentException>(() => _migrationManager.AddMigration<FailingMigration>());
+    }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhileAnotherRunnerScansForMigrations_RunsAllOfThemInOrder()
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        using var services = new PausingServiceProvider();
+        var manager = new MigrationManager(services, _migrationStateRepository, _lockProvider, Log);
+
+        // Act
+        var firstRun = Task.Run(() => manager.RunMigrationsAsync(TestCancellationToken), TestCancellationToken);
+        await services.Paused.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+        var secondRun = Task.Run(() => manager.RunMigrationsAsync(TestCancellationToken), TestCancellationToken);
+        await Task.WhenAny(secondRun, Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken));
+        services.Resume.Set();
+        await Record.ExceptionAsync(async () => await Task.WhenAll(firstRun, secondRun)); // one of them may not get the lock
+
+        // Assert
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
+        Assert.NotNull((await _migrationStateRepository.GetByIdAsync("3"))?.CompletedUtc);
+    }
+
+    /// <summary>
+    /// Makes a scan find version 3 first and pauses it before it finds version 2.
+    /// </summary>
+    private sealed class PausingServiceProvider : IServiceProvider, IDisposable
+    {
+        public TaskCompletionSource Paused { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ManualResetEventSlim Resume { get; } = new();
+
+        public object? GetService(Type serviceType)
+        {
+            if (!typeof(IMigration).IsAssignableFrom(serviceType))
+                return null;
+
+            if (serviceType == typeof(Version1Migration))
+                return new Version3Migration();
+
+            if (serviceType != typeof(Version2Migration))
+                return new VersionedWithoutVersionMigration();
+
+            Paused.TrySetResult();
+            Resume.Wait(TimeSpan.FromSeconds(30));
+            return new Version2Migration();
+        }
+
+        public void Dispose() => Resume.Dispose();
     }
 
     [Fact]
