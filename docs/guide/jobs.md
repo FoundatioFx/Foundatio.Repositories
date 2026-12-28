@@ -624,12 +624,12 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 ```csharp
 public async Task<JobResult> RunAsync(CancellationToken cancellationToken = default)
 {
-    await using var lockHandle = await _lockProvider.AcquireAsync(
+    await using var lockHandle = await _lockProvider.TryAcquireAsync(
         "maintenance-job",
         TimeSpan.FromMinutes(30),
-        cancellationToken);
+        acquireTimeout: TimeSpan.Zero);
 
-    if (lockHandle == null)
+    if (lockHandle is null)
         return JobResult.CancelledWithMessage("Could not acquire lock, another instance is running");
 
     await DoMaintenanceAsync(cancellationToken);
@@ -667,8 +667,8 @@ public async Task<JobResult> RunAsync(CancellationToken cancellationToken = defa
 ### 1. Use Distributed Locks
 
 ```csharp
-await using var lockHandle = await _lockProvider.AcquireAsync("job-name");
-if (lockHandle == null) return JobResult.CancelledWithMessage("Another instance is running");
+await using var lockHandle = await _lockProvider.TryAcquireAsync("job-name", acquireTimeout: TimeSpan.Zero);
+if (lockHandle is null) return JobResult.CancelledWithMessage("Another instance is running");
 ```
 
 ### 2. Handle Cancellation
