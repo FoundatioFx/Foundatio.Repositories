@@ -435,7 +435,7 @@ public class Index : IIndex, IHaveLogger
         string[] names = isNameInUse ? [name] : [.. aliases ?? []];
 
         return names.Any(IsPhysicalIndexName) && !configuredIndexes.Any(other =>
-            other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) && names.Any(n => n == other.Name || other.IsPhysicalIndexName(n)));
+            other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) && names.Any(n => String.Equals(n, other.Name) || other.IsPhysicalIndexName(n)));
     }
 
     protected virtual string? GetTimeStampField()
