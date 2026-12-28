@@ -360,6 +360,7 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
     [Fact]
     public async Task GetByIdsAsync_WithUnavailableIndexAndNoRouting_ThrowsWhenThrowOnMultiGetErrors()
     {
+        // Arrange
         // Without routing, a child can't be read with a multi-get and is only found by the fallback search.
         using var repository = new ChildRepository(_configuration, hasParent: true);
         var parent = await _parentRepository.AddAsync(ParentGenerator.Generate(), o => o.ImmediateConsistency());
@@ -368,13 +369,15 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
 
         var closeResponse = await _client.Indices.CloseAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
         Assert.True(closeResponse.IsValidResponse, closeResponse.DebugInformation);
+
+        // Act & Assert
         Assert.Empty(await repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors(false)));
         await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
         // A point in time skips closed indexes when it is opened, so the search would not notice them.
         await Assert.ThrowsAsync<DocumentException>(() => repository.GetByIdsAsync([child.Id], o => o.SearchAfterPaging(SearchAfterPagingMode.PointInTime).ThrowOnMultiGetErrors()));
         await Assert.ThrowsAsync<DocumentException>(() => repository.RemoveAsync(child.Id));
 
-        // Without an index there are no documents.
+        // Act & Assert: without an index there are no documents.
         var deleteResponse = await _client.Indices.DeleteAsync(_configuration.ParentChild.VersionedName, TestCancellationToken);
         Assert.True(deleteResponse.IsValidResponse, deleteResponse.DebugInformation);
         Assert.Empty(await repository.GetByIdsAsync([child.Id], o => o.ThrowOnMultiGetErrors()));
