@@ -238,7 +238,7 @@ public class ReindexWorkItem
 **Features:**
 - **Automatic Lock Renewal**: The handler sets `AutoRenewLockOnProgress = true`, which automatically renews the distributed lock whenever progress is reported
 - **Progress Reporting**: Reports progress percentage and status messages during reindex
-- **Two-Pass Reindex**: Performs a second pass to catch documents modified during the first pass. Uses `TimestampField` if available; falls back to ObjectId-based range queries if document IDs are ObjectId-format; logs a warning if neither strategy is available
+- **Two-Pass Reindex**: Performs a second pass to catch documents modified during the first pass, while the old index [refuses writes](/guide/index-management#writes-during-the-switch). Uses `TimestampField` if available; falls back to ObjectId-based range queries if document IDs are ObjectId-format; logs a warning if neither strategy is available
 - **Error Handling**: Failed documents are stored in an error index (`{newIndex}-error`), and an incomplete reindex [fails the work item](/guide/index-management#when-a-reindex-is-incomplete)
 - **Resilient Status Polling**: Progress is tracked by repeatedly polling the Elasticsearch task status API; failures back off exponentially with jitter (1 second, doubling up to a 30 second cap, +/-25% jitter) instead of retrying immediately, so a struggling cluster isn't hammered with repeated requests, and multiple work items failing at once don't retry in lockstep
 - **Stall Detection Scales With Throttle**: A reindex making no progress for too long is treated as stalled and abandoned. The threshold defaults to 10 minutes, but when `ReindexRequestsPerSecond` is set low enough that Elasticsearch's own inter-batch pause (`ReindexBatchSize` ÷ `ReindexRequestsPerSecond`, with a 3x safety margin) would exceed 10 minutes, the threshold extends to cover it - so a healthy, intentionally throttled reindex isn't mistaken for a stalled one
@@ -294,11 +294,10 @@ The reindex process reports progress through several stages:
 |----------|-------|
 | 0% | Starting reindex |
 | 0-90% | First pass: copying documents |
-| 91% | First pass complete, updating aliases |
-| 92% | Aliases updated |
+| 91% | First pass complete, blocking writes to the old index |
 | 92-96% | Second pass: catching modified documents |
-| 97% | Second pass complete |
-| 98% | Verifying document counts |
+| 97% | Verifying document counts, moving aliases |
+| 98% | Aliases updated |
 | 99% | Deleting old index (if configured) |
 | 100% | Complete |
 
@@ -311,9 +310,9 @@ Example progress messages during reindex:
 45%: Total: 1,000,000 Completed: 450,000 VersionConflicts: 0
 90%: Total: 1,000,000 Completed: 900,000 VersionConflicts: 12
 91%: Total: 1,000,000 Completed: 1,000,000
-92%: Updated aliases: employees Remove: employees-v1 Add: employees-v2
-97%: Total: 150 Completed: 150 (second pass)
-98%: Old Docs: 1,000,000 New Docs: 1,000,012
+96%: Total: 150 Completed: 150 VersionConflicts: 0
+97%: Old Docs: 1,000,012 New Docs: 1,000,012
+98%: Updated aliases: employees Remove: employees-v1 Add: employees-v2
 99%: Deleted index: employees-v1
 100%: Complete
 ```

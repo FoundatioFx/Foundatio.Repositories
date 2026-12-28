@@ -378,7 +378,7 @@ When an index's version is incremented, the actual upgrade is always these 5 ste
 1. **New Index Creation**: Creates `employees-v2` with the new mapping
 2. **Reindex Task**: Elasticsearch's reindex API copies data from v1 to v2
 3. **Script Execution**: Any reindex scripts transform data during migration
-4. **Alias Switch**: The `employees` alias is atomically switched from v1 to v2
+4. **Alias Switch**: Writes to v1 are refused for a moment, the last changes are copied, and the `employees` alias is atomically switched from v1 to v2 (see [Writes During the Switch](#writes-during-the-switch))
 5. **Old Index Cleanup**: If `DiscardIndexesOnReindex` is true, v1 is deleted
 
 ```csharp
@@ -436,14 +436,15 @@ Unlike a single `VersionedIndex<T>`, a `DailyIndex` / `MonthlyIndex` is **not** 
 3. **For each partition**, runs the full sequence to completion before moving to the next:
    1. Create `audit-v2-2024.01` with the new mapping.
    2. Reindex documents from `audit-v1-2024.01` into it (first pass).
-   3. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01`. Reads for that month now hit v2.
+   3. **Block writes** to `audit-v1-2024.01`. They fail with a 403 until the aliases have moved (see [Writes During the Switch](#writes-during-the-switch)).
    4. **Second-pass catch-up** copies any documents written during the first pass (see [Second-Pass Catch-Up Strategy](#second-pass-catch-up-strategy)).
-   5. **Delete `audit-v1-2024.01`** (conditional — see below).
+   5. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01`. Reads and writes for that month now hit v2.
+   6. **Delete `audit-v1-2024.01`** (conditional — see below).
 4. Move on to `audit-v1-2024.02`, then `audit-v1-2024.03`, and so on.
 
 Partitions already past `MaxIndexAge` are **skipped** (left for [retention/maintenance](#retention-policy-for-time-series-indexes) to clean up rather than reindexed).
 
-During the migration the umbrella alias (`audit`) transparently spans both already-migrated (v2) and not-yet-migrated (v1) partitions, so reads and writes keep working the entire time.
+During the migration the umbrella alias (`audit`) transparently spans both already-migrated (v2) and not-yet-migrated (v1) partitions, so reads keep working the entire time. Writes only fail while a partition switches.
 
 ```mermaid
 flowchart TD
@@ -455,9 +456,10 @@ flowchart TD
     Expired -->|Yes| Loop
     Expired -->|No| Create["Create audit-v2-YYYY.MM"]
     Create --> Reindex["Reindex v1 → v2 (first pass)"]
-    Reindex --> Swap["Swap aliases:\nremove v1 partition, add v2 partition"]
-    Swap --> Catchup["Second-pass catch-up"]
-    Catchup --> Check{"DiscardIndexesOnReindex\nAND no failures\nAND new count ≥ old count?"}
+    Reindex --> Block["Block writes to v1"]
+    Block --> Catchup["Second-pass catch-up"]
+    Catchup --> Swap["Swap aliases:\nremove v1 partition, add v2 partition"]
+    Swap --> Check{"DiscardIndexesOnReindex\nAND new count ≥ old count?"}
     Check -->|Yes| Delete["Delete audit-v1-YYYY.MM"]
     Check -->|No| Keep["Keep old partition\n(inspect / retry)"]
     Delete --> Loop
@@ -469,10 +471,10 @@ flowchart TD
 The old index for a period is deleted at the very end of *that period's* reindex (~98–99% progress), and **only** when all of the following hold:
 
 - `DiscardIndexesOnReindex` is `true` (the default).
-- Neither the first nor the second reindex pass reported any failures.
+- The reindex was complete. Otherwise it throws and the aliases stay on the old partition (see [When a Reindex Is Incomplete](#when-a-reindex-is-incomplete)).
 - The new partition's document count is **greater than or equal to** the old partition's count (a safety check against data loss).
 
-If any condition fails, the old partition is **retained** so you can inspect or retry it, and the alias already points at the new partition. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
+If any condition fails, the old partition is **retained**. Because deletion happens per-partition immediately after that partition's data is verified, the originals are never all held simultaneously and then dropped in one batch.
 
 #### What actually triggers a reindex
 
@@ -521,7 +523,7 @@ A reindex can be interrupted at any point — a deploy recycles the pod running 
 - **The lock expires; nobody has to release it.** The distributed lock (`reindex:audit`) is held for 20 minutes and renewed on every progress callback. If the process holding it dies, the lock is never explicitly released — it simply expires 20 minutes after the last renewal. A new instance's call to `ReindexAsync()` waits for the lock (up to 30 minutes) and then proceeds.
 - **The Elasticsearch-side copy isn't tied to the calling process.** Each partition's copy runs as an asynchronous Elasticsearch task (`wait_for_completion=false`); the library only polls it for progress. That task lives in the cluster's task manager, so if the .NET process dies while polling, the copy already running in Elasticsearch is unaffected and keeps going independently.
 - **A retry copies the whole period again.** Elasticsearch copies documents in no particular order, so the documents that already arrived in the new partition don't show what is missing.
-- **A partition whose alias was already swapped is left alone.** Copying it again could replace documents that were changed in the new partition since. If the process died after the alias swap but before it deleted the old partition, the next run logs a warning and keeps that partition. Changes made during the first pass may only exist there, so compare both before you delete it.
+- **A partition whose alias was already swapped is left alone.** Copying it again could replace documents that were changed in the new partition since. If the process died after the alias swap but before it deleted the old partition, the next run logs a warning and keeps that partition. Compare both before you delete it.
 - **Two instances never migrate the same index at once.** The alias-keyed lock caps a given index to one active reindex cluster-wide. If a rolling restart briefly leaves two instances both calling `ReindexAsync()` for the same index, one holds the lock while the other waits; once the first finishes, the current version has already advanced, so the second call's version check finds nothing left to do and returns immediately.
 
 #### When do writes flip to the new partition — and is there a gap?
@@ -529,13 +531,13 @@ A reindex can be interrupted at any point — a deploy recycles the pod running 
 Writes for a period target the **unversioned dated alias** (e.g. `audit-2024.01`), so they flip when that alias is repointed:
 
 1. During the **first pass**, the dated alias still points to the old partition, so any concurrent writes for that period land in **v1**.
-2. When the first pass finishes (~91–92%), **every alias pointing at the old partition — the dated alias, the umbrella alias, and any windowed aliases — is repointed to the new partition in a single `UpdateAliases` call**. From that instant, new writes for that period land in **v2**.
-3. The **second-pass catch-up** then copies anything written to v1 during the first pass into v2.
+2. When the first pass finishes, Elasticsearch **refuses writes** to v1, and the **second-pass catch-up** copies anything written to v1 during the first pass into v2.
+3. Then **every alias pointing at the old partition — the dated alias, the umbrella alias, and any windowed aliases — is repointed to the new partition in a single `UpdateAliases` call**. From that instant, new writes for that period land in **v2**.
 
 **Is there a gap?**
 
-- **No aliasing gap.** The remove-old and add-new actions are submitted together in one `UpdateAliases` request, which Elasticsearch applies **atomically**. The alias is never pointing at zero indexes (or at both), so reads and writes always resolve to exactly one partition — there is no window where a write fails to route or a read sees nothing.
-- **No lost-write gap for append-only data.** Documents written to the old partition during the first pass are picked up by the second-pass catch-up, which runs *after* the swap and copies every document with a timestamp (or ObjectId creation time) at or after a start time captured ~1 second before the reindex began. After the swap the old partition receives no new writes, and `Conflicts=proceed` keeps the catch-up from failing on documents already copied. This is why a `TimestampField` or ObjectId-format IDs are recommended (see [Second-Pass Catch-Up Strategy](#second-pass-catch-up-strategy)) — they let the catch-up find late writes precisely.
+- **No aliasing gap.** The remove-old and add-new actions are submitted together in one `UpdateAliases` request, which Elasticsearch applies **atomically**. The alias is never pointing at zero indexes (or at both), so reads and writes always resolve to exactly one partition — a read never sees nothing.
+- **Writes fail for a moment instead of getting lost.** See [Writes During the Switch](#writes-during-the-switch). Documents written to the old partition during the first pass are picked up by the second-pass catch-up, which copies every document with a timestamp (or ObjectId creation time) at or after a start time captured ~1 second before the reindex began. This is why a `TimestampField` or ObjectId-format IDs are recommended (see [Second-Pass Catch-Up Strategy](#second-pass-catch-up-strategy)) — they let the catch-up find late writes precisely.
 
 Only the currently-reindexing period has this brief hand-off; periods not yet reached still write to v1, and periods already migrated write to v2 — all through the same unchanging dated-alias names.
 
@@ -1312,7 +1314,18 @@ If an instance crashes mid-reindex, the lock expires after 20 minutes. Another i
 - `configuration.ReindexAsync()` reindexes the other indexes first and then throws an `AggregateException`.
 - A `ReindexWorkItem` fails, so your queue's retry settings apply. Every retry copies all documents again.
 
-Rejected documents are in `{newIndex}-error`. Fix the cause and run the reindex again. If the second pass failed, the aliases have already moved, so running it again changes nothing. Changes made during the first pass may then exist only in the old index.
+Rejected documents are in `{newIndex}-error`. Fix the cause and run the reindex again. The aliases still point to the old index, which accepts writes again.
+
+### Writes During the Switch
+
+At the end of a reindex, Elasticsearch refuses writes to the old index with the status 403 (`cluster_block_exception`). The reindex then copies the last changes, compares the document counts and moves the aliases. Reads keep working. Without the block, a write in this moment could be lost without an error.
+
+The more documents changed during the first pass, the longer this takes. `ReindexRequestsPerSecond` doesn't apply here. Repeat refused writes in your application, or run the reindex when few documents change.
+
+- **If anything fails before the aliases have moved**, the old index accepts writes again.
+- **An old index that is kept** still refuses writes, because they would be missing from the new index. To go back to it, set `index.blocks.write` to `false` in its settings first.
+- **If you blocked writes to the old index yourself**, the reindex works and leaves the block alone.
+- **If the process stops during the switch**, the block stays. Run the reindex again to finish it. To allow writes sooner, set `index.blocks.write` to `false`.
 
 ### Second-Pass Catch-Up Strategy
 
@@ -1320,7 +1333,7 @@ Reindexing performs a second pass after the first completes to catch documents w
 
 1. **TimestampField available** (e.g., `IHaveDates` models): Uses a timestamp-based range query starting from the reindex start time. This is the preferred approach.
 2. **No TimestampField, ObjectId-format IDs**: Falls back to ObjectId-based range queries on the document `id` field (ObjectIds encode a timestamp). Logged at Information level.
-3. **No TimestampField, non-ObjectId IDs**: Cannot perform a second pass. Logs a Warning — documents written during reindex may be lost. Consider adding `IHaveDates` to your model or using ObjectId-format IDs.
+3. **No TimestampField, non-ObjectId IDs**: Cannot perform a second pass. Logs a Warning. If documents were added during the reindex, it stops with an error. Updates may be lost. Block writes to the old index before the reindex, or consider adding `IHaveDates` to your model or using ObjectId-format IDs.
 4. **Empty source index**: Skips the second pass entirely (nothing to catch up).
 
 ### Unique Index Names
