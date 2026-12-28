@@ -32,7 +32,8 @@ internal static class IndexCompatibilityReader
             foreach (var (name, state) in await GetIndexStatesAsync(client, index, logger, cancellationToken).AnyContext())
             {
                 bool isInUse = String.Equals(name, index.Name) || state.Aliases?.ContainsKey(index.Name) is true;
-                if (!isInUse && !index.OwnsIndex(name, state.Aliases?.Keys))
+                // Unlike a delete, a report can include a copy with any name, as long as it has the original name as an alias.
+                if (!isInUse && !index.OwnsIndex(name, state.Aliases?.Keys) && state.Aliases?.Keys.Any(a => index.OwnsIndex(a, state.Aliases.Keys)) is not true)
                     continue;
 
                 if (!Int32.TryParse(state.Settings?.Index?.Version?.Created, out int createdVersion))

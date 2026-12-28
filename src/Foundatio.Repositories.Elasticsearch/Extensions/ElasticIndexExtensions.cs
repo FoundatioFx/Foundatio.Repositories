@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.AsyncSearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
@@ -23,9 +25,61 @@ namespace Foundatio.Repositories.Elasticsearch.Extensions;
 
 public static class ElasticIndexExtensions
 {
+    private static readonly Regex _renamedPrefix = new(@"^(\.?)reindexed-v[0-9]+-");
+
     internal static GetIndexRequestDescriptor LimitToNamesAndAliases(this GetIndexRequestDescriptor descriptor)
     {
         return descriptor.Features(Feature.Aliases).IncludeDefaults(false);
+    }
+
+    /// <summary>
+    /// Whether an index has the name that Elastic's Upgrade Assistant gives to the copy of another one, such as "reindexed-v9-logs" for
+    /// "logs" and ".reindexed-v9-logs" for ".logs". An alias alone doesn't show that, because any index can have it.
+    /// </summary>
+    internal static bool IsRenamedCopy(string index, string originalName)
+    {
+        return index != originalName && _renamedPrefix.Replace(index, "$1") == originalName;
+    }
+
+    /// <summary>
+    /// Returns the renamed copy that replaced an index and has the original name as an alias, or the name itself if there is none.
+    /// Elasticsearch accepts an alias for documents, settings and mappings, but not for deleting an index or changing its aliases.
+    /// </summary>
+    /// <exception cref="RepositoryException">The name is an alias of a renamed copy and of other indexes, or the aliases could not be read.</exception>
+    internal static async Task<string> ResolveIndexAsync(this ElasticsearchClient client, string name, ILogger logger)
+    {
+        var indexes = (await client.GetIndexesByAliasAsync(name, logger).AnyContext()).Keys.ToList();
+        string? copy = indexes.Find(i => IsRenamedCopy(i, name));
+        if (copy is not null && indexes.Count > 1)
+            throw new RepositoryException($"{name} is an alias of several indexes ({String.Join(", ", indexes)}). Leave the alias on one of them and try again.");
+
+        if (copy is null && indexes.Count > 0)
+            logger.LogWarning("{Name} is an alias of {Indexes}, which is not a renamed copy of it. That index is not deleted and its aliases don't change", name, String.Join(", ", indexes));
+
+        return copy ?? name;
+    }
+
+    /// <summary>
+    /// Returns the indexes that an alias points to, each with all of its aliases. The result is empty if the alias does not exist.
+    /// </summary>
+    /// <exception cref="RepositoryException">The aliases could not be read.</exception>
+    internal static async Task<IReadOnlyDictionary<string, IReadOnlyCollection<string>>> GetIndexesByAliasAsync(this ElasticsearchClient client, string alias, ILogger logger)
+    {
+        var response = await client.Indices.GetAliasAsync(Indices.Index(alias)).AnyContext();
+        logger.LogRequest(response);
+
+        if (response.ApiCallDetails.HttpStatusCode is 404)
+            return ReadOnlyDictionary<string, IReadOnlyCollection<string>>.Empty;
+
+        if (!response.IsValidResponse)
+            throw new RepositoryException(response.GetErrorMessage($"Error getting the indexes behind {alias}"), response.OriginalException());
+
+#if ELASTICSEARCH9
+        var indexes = response.Aliases;
+#else
+        var indexes = response.Values;
+#endif
+        return indexes?.Where(i => i.Value.Aliases.ContainsKey(alias)).ToDictionary(i => i.Key, i => (IReadOnlyCollection<string>)i.Value.Aliases.Keys.ToList()) ?? [];
     }
 
     public static SubmitAsyncSearchRequest ToAsyncSearchSubmitRequest<T>(this SearchRequest searchRequest) where T : class, new()

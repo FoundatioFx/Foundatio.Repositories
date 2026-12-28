@@ -253,7 +253,8 @@ public class Index : IIndex, IHaveLogger
             throw new RepositoryException(currentSettings.GetErrorMessage($"Error getting index settings for {name}"), currentSettings.OriginalException());
         }
 
-        var indexState = currentSettings.Settings.TryGetValue(name, out var indexSettings) ? indexSettings : null;
+        // The response is keyed by the physical index, which has another name if the name is an alias.
+        var indexState = currentSettings.Settings.Values.FirstOrDefault();
 
         // GetSettingsAsync nests analysis settings under the "index" key (Settings.Index.Analysis); the root
         // Settings.Analysis is the write-time shape used in create requests and is not populated on reads. Read
@@ -338,11 +339,13 @@ public class Index : IIndex, IHaveLogger
                 else if (getResponse.ElasticsearchServerError?.Status is not 404)
                 {
                     _logger.LogErrorRequest(getResponse, "Error resolving wildcard index pattern {Pattern}", name);
+                    throw new RepositoryException(getResponse.GetErrorMessage($"Error resolving wildcard index pattern {name}"), getResponse.OriginalException());
                 }
             }
             else
             {
-                indexNames.Add(name);
+                // The delete request below ignores aliases and still reports success.
+                indexNames.Add(await Configuration.Client.ResolveIndexAsync(name, _logger).AnyContext());
             }
         }
 
@@ -445,16 +448,23 @@ public class Index : IIndex, IHaveLogger
     internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
     {
         var configuredIndexes = Configuration.Indexes.Select(GetNamingRules).ToList();
-        bool isNameInUse = IsPhysicalIndexName(name) || configuredIndexes.Any(i => i.IsPhysicalIndexName(name));
         string[] aliasNames = [.. aliases ?? []];
-        string[] names = isNameInUse ? [name] : aliasNames;
-        bool isOwnPartition = aliasNames.Contains(Name) || names.Any(IsPartitionName);
+        string originalName = configuredIndexes.Any(i => i.IsPhysicalIndexName(name)) ? name : GetOriginalName(name, aliasNames);
+        bool isOwnPartition = aliasNames.Contains(Name) || IsPartitionName(originalName);
 
-        return names.Any(IsPhysicalIndexName) && !configuredIndexes.Any(other =>
+        return IsPhysicalIndexName(originalName) && !configuredIndexes.Any(other =>
             other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) &&
-            (IsUsedByAlias(other) || names.Any(n => String.Equals(n, other.Name) || other.IsPhysicalIndexName(n))));
+            (IsUsedByAlias(other) || String.Equals(originalName, other.Name) || other.IsPhysicalIndexName(originalName)));
 
         bool IsUsedByAlias(Index other) => aliasNames.Contains(other.Name) && (IsPhysicalIndexName(other.Name) || !isOwnPartition);
+    }
+
+    /// <summary>
+    /// Returns the name that tells the version and date of an index: its own or, if it is a renamed copy, the alias with the original name.
+    /// </summary>
+    private protected string GetOriginalName(string index, IEnumerable<string>? aliases)
+    {
+        return IsPhysicalIndexName(index) ? index : aliases?.FirstOrDefault(a => ElasticIndexExtensions.IsRenamedCopy(index, a)) ?? index;
     }
 
     protected virtual string? GetTimeStampField()
