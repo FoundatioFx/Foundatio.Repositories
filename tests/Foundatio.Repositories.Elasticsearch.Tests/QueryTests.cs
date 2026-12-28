@@ -2282,7 +2282,7 @@ public sealed class QueryTests : ElasticRepositoryTestBase
             "id" => query.Id(matches.Select(e => e.Id)),
             "excludedId" => query.ExcludedId(excluded.Id),
             "date" => query.DateRange(matches.Min(e => e.CreatedUtc).AddDays(-1), matches.Max(e => e.CreatedUtc).AddDays(1), (Employee e) => e.CreatedUtc),
-            "elastic" => query.ElasticFilter(new TermsQuery { Field = "age", Terms = new TermsQueryField(matches.Select(e => (FieldValue)e.Age).ToArray()) }),
+            "elastic" => query.ElasticFilter(new TermsQuery { Field = Infer.Field<Employee>(e => e.Age), Terms = new TermsQueryField(matches.Select(e => (FieldValue)e.Age).ToArray()) }),
             _ => throw new ArgumentOutOfRangeException(nameof(condition), condition, null)
         };
     }
