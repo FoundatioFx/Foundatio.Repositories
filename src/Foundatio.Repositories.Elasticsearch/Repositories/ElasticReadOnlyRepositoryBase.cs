@@ -596,7 +596,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         result = response.Hits.Select(h => h.ToFindHit()).ToList();
 
         if (IsCacheEnabled && options.ShouldUseCache())
-            await CacheReadAsync(result, options, isPartial, options.GetConsistency(DefaultConsistency) == Consistency.Eventual).AnyContext();
+            await CacheReadAsync(result, options, isPartial, options.GetConsistency(DefaultConsistency) is Consistency.Eventual).AnyContext();
 
         return result.FirstOrDefault() ?? FindHit<T>.Empty;
     }
