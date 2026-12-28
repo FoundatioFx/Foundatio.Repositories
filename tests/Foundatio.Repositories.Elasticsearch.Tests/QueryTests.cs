@@ -2073,6 +2073,24 @@ public sealed class QueryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PatchAllAsync_WhenSystemFilterReplacesTheIndexes_RefreshesThePatchedIndex()
+    {
+        // Arrange
+        var utcNow = DateTime.UtcNow;
+        var log = LogEventGenerator.Generate(createdUtc: utcNow);
+        await _dailyRepository.AddAsync([log, LogEventGenerator.Generate(createdUtc: utcNow.AddDays(-3))], o => o.ImmediateConsistency());
+        var systemFilter = new RepositoryQuery<LogEvent>().Index(utcNow, utcNow);
+
+        // Act
+        long patched = await _dailyRepository.PatchAllAsync(q => q.Index(utcNow.AddDays(-3), utcNow.AddDays(-3)).SystemFilter((ISystemFilter)systemFilter), new ScriptPatch("ctx._source.value = 12345;"), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        var results = await _dailyRepository.FindAsync(q => q.Id(log.Id));
+        Assert.Equal(12345, Assert.Single(results.Documents).Value);
+    }
+
+    [Fact]
     public async Task FindAsync_WithSystemFilterAndReusedQuery_AppliesTheNewCondition()
     {
         // Arrange
