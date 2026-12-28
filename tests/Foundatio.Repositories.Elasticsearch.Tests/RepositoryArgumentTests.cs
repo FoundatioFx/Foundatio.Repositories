@@ -25,8 +25,10 @@ public sealed class RepositoryArgumentTests : TestWithLoggingBase
     [Fact]
     public async Task PatchAsync_WithEmptyId_ThrowsArgumentException()
     {
+        // Arrange
         var patch = new ActionPatch<Employee>(e => e.Name = "patched");
 
+        // Act & Assert
         await Assert.ThrowsAsync<ArgumentException>(() => _repository.PatchAsync("", patch));
         await Assert.ThrowsAsync<ArgumentNullException>(() => _repository.PatchAsync(Id.Null, patch));
     }
@@ -34,6 +36,7 @@ public sealed class RepositoryArgumentTests : TestWithLoggingBase
     [Fact]
     public async Task RemoveAsync_WithEmptyId_ThrowsArgumentException()
     {
+        // Act & Assert
         await Assert.ThrowsAsync<ArgumentException>(() => _repository.RemoveAsync(""));
         await Assert.ThrowsAsync<ArgumentException>(() => _repository.RemoveAsync(new Id("", "routing")));
         await Assert.ThrowsAsync<ArgumentNullException>(() => _repository.RemoveAsync(Id.Null));
