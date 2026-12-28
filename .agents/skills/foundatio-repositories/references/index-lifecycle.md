@@ -437,7 +437,8 @@ When a `VersionedIndex` already exists and `ConfigureAsync` runs again, dynamic 
 `Analysis` block: analyzers, tokenizers, token filters, normalizers, char filters) are applied in place via
 `PutSettings(.Reopen())` rather than requiring a new index version. The reopen briefly closes and reopens the
 index so newly added analysis components take effect; existing documents are not reindexed, so the new
-component only applies to writes/queries after the upgrade.
+component only applies to writes/queries after the upgrade. `ConfigureAsync` then waits up to 30 seconds until the
+index can be searched again.
 
 Before applying, `UpdateIndexAsync` diffs the desired analysis components against the live index and logs a
 `requires close/reopen` warning for each genuinely new component.
