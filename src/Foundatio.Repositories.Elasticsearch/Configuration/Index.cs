@@ -434,7 +434,8 @@ public class Index : IIndex, IHaveLogger
     /// <param name="aliases">
     /// The aliases of the index, to recognize a renamed copy that uses the original name as an alias, such as one created by
     /// Elastic's Upgrade Assistant. For that, they only count when no configured index uses the name itself. An index that has
-    /// the name of another configured index as an alias belongs to that one, such as "logs-v2-restored" behind "logs-v2".
+    /// the name of another configured index as an alias belongs to that one if that name reads as a version of this index, such
+    /// as "logs-v2-restored" behind "logs-v2". Any other name can be a view over the partitions of this index, such as "logs-today".
     /// </param>
     internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
     {
@@ -445,7 +446,7 @@ public class Index : IIndex, IHaveLogger
 
         return names.Any(IsPhysicalIndexName) && !configuredIndexes.Any(other =>
             other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) &&
-            (aliasNames.Contains(other.Name) || names.Any(n => String.Equals(n, other.Name) || other.IsPhysicalIndexName(n))));
+            ((IsPhysicalIndexName(other.Name) && aliasNames.Contains(other.Name)) || names.Any(n => String.Equals(n, other.Name) || other.IsPhysicalIndexName(n))));
     }
 
     protected virtual string? GetTimeStampField()
