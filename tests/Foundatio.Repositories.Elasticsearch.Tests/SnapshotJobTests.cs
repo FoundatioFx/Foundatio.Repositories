@@ -124,6 +124,36 @@ public sealed class SnapshotJobTests : TestWithLoggingBase
         Assert.True(result.IsCancelled);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RunAsync_WhenShutdownInterruptsRepositoryCheckOrCreate_ReturnsCancelled(bool duringCreate, bool throwExceptions)
+    {
+        // Arrange
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var handler = new SnapshotHandler("SUCCESS")
+        {
+            OnRequest = async (request, requestCancellationToken) =>
+            {
+                if (duringCreate != (request.Method == HttpMethod.Put))
+                    return;
+
+                shutdown.Cancel();
+                await Task.Delay(Timeout.Infinite, requestCancellationToken);
+            }
+        };
+        var job = CreateJob(handler, throwExceptions: throwExceptions);
+
+        // Act
+        var result = await job.TryRunAsync(shutdown.Token);
+
+        // Assert
+        Assert.True(result.IsCancelled);
+        Assert.Equal(duringCreate ? 2 : 1, handler.RequestCount);
+    }
+
     private SnapshotJob CreateJob(HttpMessageHandler handler, ILockProvider? lockProvider = null, bool throwExceptions = false)
     {
         var settings = new ElasticsearchClientSettings(new SingleNodePool(new Uri("http://localhost")), new HttpRequestInvoker((_, _) => handler));
@@ -172,12 +202,20 @@ public sealed class SnapshotJobTests : TestWithLoggingBase
         private int _stateRequests;
 
         public bool SnapshotCreated { get; private set; }
+        public int RequestCount { get; private set; }
+
+        /// <summary>Called before a request is answered.</summary>
+        public Func<HttpRequestMessage, CancellationToken, Task>? OnRequest { get; init; }
 
         /// <summary>Called with the number of the state request, starting at 1, before it is answered.</summary>
         public Func<int, CancellationToken, Task>? OnStateRequest { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            RequestCount++;
+            if (OnRequest is not null)
+                await OnRequest(request, cancellationToken);
+
             string path = request.RequestUri!.AbsolutePath;
             string content = """{"accepted":true}""";
             var statusCode = HttpStatusCode.OK;
