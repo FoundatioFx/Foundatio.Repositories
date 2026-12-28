@@ -2001,10 +2001,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Theory]
-    [InlineData("delete")]
-    [InlineData("maintain")]
-    [InlineData("reindex")]
-    public async Task DailyIndex_WhenAliasOfAnotherConfiguredIndexPointsToVersionLikeName_LeavesItAlone(string operation)
+    [InlineData("delete", "v2")]
+    [InlineData("maintain", "v2")]
+    [InlineData("reindex", "v2")]
+    [InlineData("delete", "video")]
+    [InlineData("maintain", "video")]
+    [InlineData("reindex", "video")]
+    public async Task DailyIndex_WhenAliasOfAnotherConfiguredIndexPointsToVersionLikeName_LeavesItAlone(string operation, string otherSuffix)
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
@@ -2012,9 +2015,9 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
         var index = new DailyIndex(configuration, name, 3);
         configuration.AddIndex(index);
-        configuration.AddIndex(new VersionedIndex(configuration, $"{name}-v2"));
+        configuration.AddIndex(new VersionedIndex(configuration, $"{name}-{otherSuffix}"));
         await using var _ = await CreateIndexesAsync(restored);
-        await AddAliasesAsync(restored, $"{name}-v2");
+        await AddAliasesAsync(restored, $"{name}-{otherSuffix}");
         await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
 
         // Act
@@ -2028,7 +2031,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Assert
         var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
         Assert.Equal([restored], response.Indices.Keys);
-        Assert.Equal([$"{name}-v2"], response.Indices[restored].Aliases!.Keys);
+        Assert.Equal([$"{name}-{otherSuffix}"], response.Indices[restored].Aliases!.Keys);
     }
 
     [Fact]

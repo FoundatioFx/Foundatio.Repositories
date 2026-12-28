@@ -377,6 +377,8 @@ public class VersionedIndex : Index, IVersionedIndex
         return String.Equals(name, versionedName, StringComparison.Ordinal) || String.Equals(name, $"{versionedName}-error", StringComparison.Ordinal);
     }
 
+    internal override bool IsPartitionName(string name) => IsPhysicalIndexName(name) && (!HasMultipleIndexes || GetIndexDate(name) < DateTime.MaxValue);
+
     protected virtual int GetIndexVersion(string name)
     {
         if (String.IsNullOrEmpty(name))
