@@ -448,7 +448,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
             if (!noticedDuringMigration)
                 return;
 
-            await AdvanceTimeAsync(TimeSpan.FromMinutes(1), () => context.Lock.LockId != expiredLockId);
+            await AdvanceTimeAsync(TimeSpan.FromMinutes(1), () => !String.Equals(context.Lock.LockId, expiredLockId));
             await context.Lock.RenewAsync();
             context.CancellationToken.ThrowIfCancellationRequested();
         }));
