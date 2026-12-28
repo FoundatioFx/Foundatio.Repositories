@@ -148,12 +148,15 @@ public class ElasticReindexer
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 90, query).AnyContext();
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
 
+        // Once the alias has moved, copying documents outside the requested range could replace newer ones.
+        var changesFilter = hasAliasMoved ? query : null;
+
         // Each pass has less to copy than the one before, so few changes are left for the switch.
         long skippedCount = firstPassResult.Skipped;
         long lastChangeCount = Int64.MaxValue;
         for (int pass = 0; pass < MAX_CATCH_UP_PASSES; pass++)
         {
-            (long skipped, long changeCount, copied) = await CopyChangesAsync(workItem, progressCallbackAsync, 92, 92, copied).AnyContext();
+            (long skipped, long changeCount, copied) = await CopyChangesAsync(workItem, progressCallbackAsync, 92, 92, copied, changesFilter).AnyContext();
             skippedCount += skipped;
 
             // More passes don't help if the application writes faster than Elasticsearch copies.
@@ -163,7 +166,7 @@ public class ElasticReindexer
             lastChangeCount = changeCount;
         }
 
-        var (oldCount, newCount) = await SwitchToNewIndexAsync(workItem, progressCallbackAsync, copied, skippedCount).AnyContext();
+        var (oldCount, newCount) = await SwitchToNewIndexAsync(workItem, progressCallbackAsync, copied, skippedCount, changesFilter).AnyContext();
         await progressCallbackAsync(98, $"Updated aliases: {workItem.Alias} Remove: {workItem.OldIndex} Add: {workItem.NewIndex}").AnyContext();
 
         if (workItem.DeleteOld && newCount >= oldCount)
@@ -177,7 +180,7 @@ public class ElasticReindexer
     /// <summary>
     /// Copies the last changes and moves the aliases while the old index refuses writes, so that no write can be lost in between.
     /// </summary>
-    private async Task<(long OldCount, long NewCount)> SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, IReadOnlyList<ShardSequenceNumber> copied, long skippedCount)
+    private async Task<(long OldCount, long NewCount)> SwitchToNewIndexAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, IReadOnlyList<ShardSequenceNumber> copied, long skippedCount, Query? changesFilter)
     {
         // Someone else blocked the writes. Only remove a block that this reindex has set.
         bool isBlocked = await RefusesWritesAsync(workItem).AnyContext();
@@ -188,7 +191,7 @@ public class ElasticReindexer
                 await BlockWritesAsync(workItem).AnyContext();
 
             // This copy isn't throttled, because the application can't write until it is done.
-            var (skipped, _, _) = await CopyChangesAsync(workItem with { ReindexRequestsPerSecond = null }, progressCallbackAsync, 93, 96, copied).AnyContext();
+            var (skipped, _, _) = await CopyChangesAsync(workItem with { ReindexRequestsPerSecond = null }, progressCallbackAsync, 93, 96, copied, changesFilter).AnyContext();
             skippedCount += skipped;
 
             await RefreshAsync(workItem.NewIndex).AnyContext();
@@ -390,7 +393,7 @@ public class ElasticReindexer
     /// <summary>
     /// Copies the documents that were written after the given sequence numbers, and returns the ones that are copied now.
     /// </summary>
-    private async Task<(long SkippedCount, long ChangeCount, IReadOnlyList<ShardSequenceNumber> Copied)> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, IReadOnlyList<ShardSequenceNumber> copied)
+    private async Task<(long SkippedCount, long ChangeCount, IReadOnlyList<ShardSequenceNumber> Copied)> CopyChangesAsync(ReindexWorkItem workItem, Func<int, string?, Task> progressCallbackAsync, int startProgress, int endProgress, IReadOnlyList<ShardSequenceNumber> copied, Query? filter)
     {
         var current = await GetSequenceNumbersAsync(workItem.OldIndex).AnyContext();
         await RefreshAsync(workItem.OldIndex).AnyContext();
@@ -404,6 +407,8 @@ public class ElasticReindexer
         Query query = ids is not null
             ? new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(ids) }
             : new NumberRangeQuery("_seq_no") { Gt = copied.Min(s => s.GlobalCheckpoint) };
+        if (filter is not null)
+            query = new BoolQuery { Filter = [query, filter] };
 
         var result = await InternalReindexAsync(workItem, progressCallbackAsync, startProgress, endProgress, query).AnyContext();
         return (result.Skipped, changeCount, current);
