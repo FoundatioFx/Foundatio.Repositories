@@ -14,6 +14,7 @@ using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
@@ -57,7 +58,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         // ES does not support reindexing into the same index -- verify data is preserved after the failed reindex attempt
         var newIndex = new EmployeeIndexWithYearsEmployed(_configuration);
-        await newIndex.ReindexAsync();
+        await Assert.ThrowsAsync<RepositoryException>(() => newIndex.ReindexAsync());
 
         countResponse = await _client.CountAsync<Employee>(d => d.Indices(index.Name), cancellationToken: TestCancellationToken);
         _logger.LogRequest(countResponse);
@@ -251,7 +252,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.True((await _client.Indices.ExistsAsync(version2Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
         Assert.Equal(1, await version1Index.GetCurrentVersionAsync());
 
-        await version2Index.ReindexAsync();
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => version2Index.ReindexAsync());
+        Assert.Contains($"1 document(s) could not be copied, see {version2Index.VersionedName}-error", ex.Message);
         await version2Index.Configuration.Client.Indices.RefreshAsync(Indices.All, cancellationToken: TestCancellationToken);
 
         var aliasResponse = await _client.Indices.GetAliasAsync((Indices)version2Index.Name, cancellationToken: TestCancellationToken);
@@ -532,7 +534,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         await using AsyncDisposableAction version22Scope = new(() => version22Index.DeleteAsync());
         await version22Index.ConfigureAsync();
-        await version22Index.ReindexAsync();
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => version22Index.ReindexAsync());
+        Assert.Contains("script_exception", ex.Message);
 
         var aliasResponse = await _client.Indices.GetAliasAsync((Indices)version1Index.Name, cancellationToken: TestCancellationToken);
         Assert.True(aliasResponse.IsValidResponse);
@@ -558,7 +561,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         await version2Index.ConfigureAsync();
 
         // Act
-        await CreateReindexerWithDefaultClient().ReindexAsync(version2Index.CreateReindexWorkItem(1));
+        await Assert.ThrowsAsync<RepositoryException>(() => CreateReindexerWithDefaultClient().ReindexAsync(version2Index.CreateReindexWorkItem(1)));
 
         // Assert
         Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
@@ -576,10 +579,132 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         await version22Index.ConfigureAsync();
 
         // Act
-        await CreateReindexerWithDefaultClient().ReindexAsync(version22Index.CreateReindexWorkItem(1));
+        await Assert.ThrowsAsync<RepositoryException>(() => CreateReindexerWithDefaultClient().ReindexAsync(version22Index.CreateReindexWorkItem(1)));
 
         // Assert
         Assert.Equal(1, await version22Index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheCopyIsCanceled_ThrowsAndKeepsTheAlias()
+    {
+        // Arrange - throttled so that the copy is still running when it is canceled
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.GenerateEmployees(20), o => o.ImmediateConsistency());
+        await version2Index.ConfigureAsync();
+        var workItem = version2Index.CreateReindexWorkItem(1) with { ReindexBatchSize = 1, ReindexRequestsPerSecond = 1 };
+        bool isCanceled = false;
+
+        // Act
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => new ElasticReindexer(_client, _serializer, _logger).ReindexAsync(workItem, async (progress, _) =>
+        {
+            if (isCanceled || progress is 0)
+                return;
+
+            isCanceled = true;
+            var response = await _client.Tasks.ListAsync(d => d.Actions("*reindex"), TestCancellationToken);
+            foreach (var taskId in response.Nodes!.Values.SelectMany(n => n.Tasks.Keys))
+                await _client.Tasks.CancelAsync(d => d.TaskId(taskId), TestCancellationToken);
+        }));
+
+        // Assert
+        Assert.Contains("of 20 documents were processed", ex.Message);
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        Assert.True((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheScriptDeletesDocuments_Completes()
+    {
+        // Arrange
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("keep", DateTime.UtcNow.AddDays(-1)));
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("drop", DateTime.UtcNow.AddDays(-1)));
+        var workItem = version2Index.CreateReindexWorkItem(1) with { Script = "if (ctx._source.name == 'drop') ctx.op = 'delete'" };
+
+        // Act
+        await new ElasticReindexer(_client, _serializer, _logger).ReindexAsync(workItem);
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        var countResponse = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName), TestCancellationToken);
+        Assert.Equal(1, countResponse.Count);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAPartitionFails_ReindexesTheOthersAndThrows()
+    {
+        // Arrange - the new partition for yesterday rejects every document
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        var version2Index = new DailyEmployeeIndex(_configuration, 2);
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        var today = DateTime.UtcNow;
+        var yesterday = today.AddDays(-1);
+        var repository = new EmployeeRepository(version1Index);
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: yesterday), o => o.ImmediateConsistency());
+        await repository.AddAsync(EmployeeGenerator.Generate(createdUtc: today), o => o.ImmediateConsistency());
+        await _client.Indices.CreateAsync(version2Index.GetVersionedIndex(yesterday), d => d.Mappings<Employee>(m => m.Dynamic(DynamicMapping.False).Properties(p => p.IntegerNumber(e => e.Id))), TestCancellationToken);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<AggregateException>(() => version2Index.ReindexAsync());
+
+        // Assert
+        Assert.Contains(version2Index.GetVersionedIndex(yesterday), Assert.IsType<RepositoryException>(Assert.Single(ex.InnerExceptions)).Message);
+        Assert.True((await _client.Indices.ExistsAsync(version1Index.GetVersionedIndex(yesterday), cancellationToken: TestCancellationToken)).Exists);
+        Assert.False((await _client.Indices.ExistsAsync(version1Index.GetVersionedIndex(today), cancellationToken: TestCancellationToken)).Exists);
+        Assert.True((await _client.Indices.ExistsAsync(version2Index.GetVersionedIndex(today), cancellationToken: TestCancellationToken)).Exists);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAnIndexOfTheConfigurationFails_ReindexesTheOthersOnceAndThrows()
+    {
+        // Arrange - the script of version 22 doesn't compile
+        await new VersionedEmployeeIndex(_configuration, 1).ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.Generate(), o => o.ImmediateConsistency());
+        var failingIndex = new VersionedEmployeeIndex(_configuration, 22);
+        await failingIndex.ConfigureAsync();
+
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        var version2Index = new DailyEmployeeIndex(_configuration, 2);
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+        int started = 0;
+
+        // Act
+        var ex = await Assert.ThrowsAsync<AggregateException>(() => _configuration.ReindexAsync([failingIndex, version2Index], (_, message) =>
+        {
+            if (message is "Starting reindex...")
+                started++;
+
+            return Task.CompletedTask;
+        }));
+
+        // Assert
+        Assert.Contains(failingIndex.VersionedName, Assert.IsType<RepositoryException>(Assert.Single(ex.InnerExceptions)).Message);
+        Assert.Equal(2, started);
+        Assert.Equal(1, await failingIndex.GetCurrentVersionAsync());
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task ConfigureIndexesAsync_WithOutdatedDailyIndex_DoesNotQueueAWorkItem()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        var version2Index = new DailyEmployeeIndex(_configuration, 2);
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: DateTime.UtcNow), o => o.ImmediateConsistency());
+
+        // Act
+        await _configuration.ConfigureIndexesAsync([version2Index]);
+
+        // Assert - a work item describes a single index, so it would always fail
+        Assert.Equal(0, (await _workItemQueue.GetQueueStatsAsync()).Enqueued);
     }
 
     [Fact]
