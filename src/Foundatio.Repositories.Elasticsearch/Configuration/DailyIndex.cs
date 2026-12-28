@@ -472,11 +472,11 @@ public class DailyIndex : VersionedIndex
             throw new RepositoryException(indicesResponse.GetErrorMessage($"Error getting latest index mapping {filter}"), indicesResponse.OriginalException());
         }
 
-        var latestIndex = indicesResponse.Indices.Keys
-            .Where(i => OwnsIndex(i) && GetIndexVersion(i) == Version)
+        var latestIndex = indicesResponse.Indices
+            .Where(i => OwnsIndexByName(i.Key, i.Value) && GetIndexVersion(i.Key) == Version)
             .Select(i =>
             {
-                string indexName = i.ToString();
+                string indexName = i.Key;
                 return new IndexInfo { DateUtc = GetIndexDate(indexName), Index = indexName, Version = GetIndexVersion(indexName) };
             })
             .Where(i => i.DateUtc < DateTime.MaxValue) // An index without a date isn't a partition, such as "logs-v1-2024.01.15-error".

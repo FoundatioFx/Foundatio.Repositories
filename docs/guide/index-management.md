@@ -1152,7 +1152,7 @@ await index.DeleteAsync();
 Deleting a `DailyIndex` or `MonthlyIndex` removes the open partitions of every schema version, including `-error` indexes. The pattern it uses, such as `logs-v*`, can match indexes that belong to something else. Those are kept, and a warning lists them:
 
 - Indexes without a version number after `logs-v`, such as `logs-video-v1-2024.01.15`.
-- Indexes of another configured index with a longer name. If `logs-v2` is configured too, `logs-v2-v1-2024.01.15` belongs to it and is not version 2 of `logs`.
+- Indexes of another configured index with a longer name. If `logs-v2` is configured too, `logs-v2-v1-2024.01.15` belongs to it and is not version 2 of `logs`. So does any index that has the alias `logs-v2`, such as `logs-v2-restored`.
 
 Maintenance, reindexing, and mapping lookup leave the same indexes alone. Earlier versions added the aliases `logs` and `logs-9999.12.31` (`logs-9999.12` for a `MonthlyIndex`) to them, and upgrading doesn't remove these. If `GET logs-v*/_alias/logs` lists an index that isn't yours, remove both aliases from it, or queries on `logs` also return its documents.
 
