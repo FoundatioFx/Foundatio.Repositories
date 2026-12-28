@@ -735,6 +735,27 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenAChangeBeforeTheReindexIsNotRefreshedYet_CopiesTheChange()
+    {
+        // Arrange - the change is older than the start of the reindex, so the second pass doesn't look for it
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1, idx => idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1).RefreshInterval(Duration.MinusOne)));
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+        var changedEmployee = EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow.AddMinutes(-1));
+        Assert.Equal(200, await TryIndexAsync(version1Index.VersionedName, changedEmployee));
+
+        // Act
+        await version2Index.ReindexAsync();
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("changed", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhileOthersWrite_KeepsEveryAcceptedWrite()
     {
         // Arrange - every document is added, and updated once a little later

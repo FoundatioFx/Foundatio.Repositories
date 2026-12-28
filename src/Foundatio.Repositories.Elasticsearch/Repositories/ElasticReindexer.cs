@@ -127,6 +127,9 @@ public class ElasticReindexer
 
         var startTime = _timeProvider.GetUtcNow().UtcDateTime.AddSeconds(-1);
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
+
+        // A reindex only sees refreshed documents, and the second pass doesn't look for changes made before the start time.
+        await RefreshAsync(workItem.OldIndex).AnyContext();
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 90, workItem.StartUtc).AnyContext();
         await progressCallbackAsync(91, $"Total: {firstPassResult.Total:N0} Completed: {firstPassResult.Completed:N0}").AnyContext();
 
