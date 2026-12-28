@@ -819,11 +819,11 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         using var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
         using var nextIndex = new DailyEmployeeIndex(_configuration, nextVersion) { DiscardIndexesOnReindex = false };
         await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
-        var today = DateTime.UtcNow;
-        var yesterday = today.AddDays(-1);
+        var utcNow = DateTime.UtcNow;
+        var yesterday = utcNow.AddDays(-1);
         var version1Repository = new EmployeeRepository(version1Index);
         await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: yesterday), o => o.ImmediateConsistency());
-        var employee = await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: today, name: "original"), o => o.ImmediateConsistency());
+        var employee = await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow, name: "original"), o => o.ImmediateConsistency());
 
         string rejectingIndex = version2Index.GetVersionedIndex(yesterday);
         await _client.Indices.CreateAsync(rejectingIndex, d => d.Mappings(m => m.Properties(new Properties { ["id"] = new IntegerNumberProperty() })), TestCancellationToken);
@@ -841,7 +841,7 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
 
         Assert.Equal(2, await nextIndex.GetCurrentVersionAsync());
         Assert.Equal(1, await CountAsync(nextIndex.GetVersionedIndex(yesterday)));
-        var document = await _client.GetAsync<Employee>(employee.Id, d => d.Index(version2Index.GetVersionedIndex(today)), TestCancellationToken);
+        var document = await _client.GetAsync<Employee>(employee.Id, d => d.Index(version2Index.GetVersionedIndex(utcNow)), TestCancellationToken);
         Assert.Equal("changed since", document.Source?.Name);
 
         // Act & Assert - every partition ends up on the newest version, and the index with the errors isn't a partition
@@ -850,7 +850,7 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         await nextIndex.MaintainAsync();
 
         Assert.Equal(nextVersion, await nextIndex.GetCurrentVersionAsync());
-        string[] partitions = [nextIndex.GetVersionedIndex(yesterday), nextIndex.GetVersionedIndex(today)];
+        string[] partitions = [nextIndex.GetVersionedIndex(yesterday), nextIndex.GetVersionedIndex(utcNow)];
         Assert.Equal(partitions, (await GetAliasedIndexesAsync(nextIndex.Name)).Order());
     }
 
@@ -861,10 +861,10 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         using var version1Index = new DailyEmployeeIndex(_configuration, 1);
         using var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
         await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
-        var today = DateTime.UtcNow;
-        var yesterday = today.AddDays(-1);
+        var utcNow = DateTime.UtcNow;
+        var yesterday = utcNow.AddDays(-1);
         var version1Repository = new EmployeeRepository(version1Index);
-        await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: today), o => o.ImmediateConsistency());
+        await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
         await version2Index.ReindexAsync();
         await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: yesterday), o => o.ImmediateConsistency());
         version2Index.DiscardIndexesOnReindex = true;
@@ -872,11 +872,11 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         // Act & Assert - the outdated partition is reindexed
         await version2Index.ReindexAsync();
         Assert.False(await ExistsAsync(version1Index.GetVersionedIndex(yesterday)));
-        Assert.Equal(1, CountOldIndexWarnings(version1Index.GetVersionedIndex(today)));
+        Assert.Equal(1, CountOldIndexWarnings(version1Index.GetVersionedIndex(utcNow)));
 
         // Act & Assert - nothing is outdated anymore
         await version2Index.ReindexAsync();
-        Assert.Equal(2, CountOldIndexWarnings(version1Index.GetVersionedIndex(today)));
+        Assert.Equal(2, CountOldIndexWarnings(version1Index.GetVersionedIndex(utcNow)));
     }
 
     [Fact]
@@ -887,9 +887,9 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         using var version2Index = new DailyEmployeeIndex(_configuration, 2);
         await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
         var repository = new EmployeeRepository(version1Index);
-        var today = DateTime.UtcNow;
-        await repository.AddAsync([EmployeeGenerator.Generate(createdUtc: today.AddDays(-1)), EmployeeGenerator.Generate(createdUtc: today)], o => o.ImmediateConsistency());
-        await _client.Indices.CreateAsync(version2Index.GetVersionedIndex(today.AddDays(-1)), d => d.Mappings(m => m.Properties(new Properties { ["id"] = new IntegerNumberProperty() })), TestCancellationToken);
+        var utcNow = DateTime.UtcNow;
+        await repository.AddAsync([EmployeeGenerator.Generate(createdUtc: utcNow.AddDays(-1)), EmployeeGenerator.Generate(createdUtc: utcNow)], o => o.ImmediateConsistency());
+        await _client.Indices.CreateAsync(version2Index.GetVersionedIndex(utcNow.AddDays(-1)), d => d.Mappings(m => m.Properties(new Properties { ["id"] = new IntegerNumberProperty() })), TestCancellationToken);
         int partitions = 0;
 
         // Act
@@ -909,20 +909,20 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     public async Task DailyIndexMaintainAsync_WhenTheOldPartitionWasKept_LeavesTheAliasesOnTheNewOne()
     {
         // Arrange
-        var today = DateTime.UtcNow;
+        var utcNow = DateTime.UtcNow;
         using var version1Index = new DailyEmployeeIndex(_configuration, 1);
         using var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
         await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
-        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: today), o => o.ImmediateConsistency());
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
         await version2Index.ReindexAsync();
-        Assert.True(await ExistsAsync(version1Index.GetVersionedIndex(today)));
+        Assert.True(await ExistsAsync(version1Index.GetVersionedIndex(utcNow)));
 
         // Act
         await version2Index.MaintainAsync();
 
         // Assert
-        string newPartition = version2Index.GetVersionedIndex(today);
-        Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync(version2Index.GetIndex(today))));
+        string newPartition = version2Index.GetVersionedIndex(utcNow);
+        Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync(version2Index.GetIndex(utcNow))));
         Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync(version2Index.Name)));
         Assert.Equal(newPartition, Assert.Single(await GetAliasedIndexesAsync($"{version2Index.Name}-last7days")));
     }
@@ -984,7 +984,7 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            return request.RequestUri!.AbsolutePath == path
+            return String.Equals(request.RequestUri!.AbsolutePath, path)
                 ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request })
                 : base.SendAsync(request, cancellationToken);
         }

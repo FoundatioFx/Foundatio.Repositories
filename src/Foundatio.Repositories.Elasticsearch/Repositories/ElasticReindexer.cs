@@ -732,7 +732,7 @@ public class ElasticReindexer
         {
             // Remove from old index. must_exist fails the whole update if another process has already moved the alias.
             var remove = new JsonObject { ["index"] = workItem.OldIndex, ["alias"] = alias };
-            if (oldIndexHadAlias && alias == workItem.Alias)
+            if (oldIndexHadAlias && String.Equals(alias, workItem.Alias))
                 remove["must_exist"] = true;
 
             aliasActions.Add(new JsonObject { ["remove"] = remove });
