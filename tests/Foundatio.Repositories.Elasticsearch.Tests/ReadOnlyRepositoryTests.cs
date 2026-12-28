@@ -1151,6 +1151,10 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
         foreach (int daysAgo in new[] { 1, 2 })
             await _dailyRepository.AddAsync(logs.Select(l => LogEventGenerator.Generate(l.Id, createdUtc: DateTime.UtcNow.AddDays(-daysAgo))).ToList(), o => o.ImmediateConsistency());
 
+        // The fallback reads 1000 documents per page, so a second page would pass this window.
+        var response = await _client.Indices.PutSettingsAsync(_configuration.DailyLogEvents.Name, r => r.Settings(s => s.MaxResultWindow(2000)), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+
         // Act
         var results = await _dailyRepository.GetByIdsAsync(new Ids(logs.Select(l => l.Id)));
 

@@ -257,13 +257,13 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     /// <returns>A search that found partial documents if there is one, otherwise the last search that found documents, or nulls if none did.</returns>
     private async Task<(IRepositoryQuery? Query, ICommandOptions? Options)> FindRemainingItemsAsync(HashSet<Id> itemsToFind, List<FindHit<T>> hits, ICommandOptions options)
     {
-        // Searching for a limited number of IDs at a time stays inside the result window (10,000 by default).
+        // An ID usually matches one document, so this many IDs fit on one page of results.
         const int batchSize = 1000;
         IRepositoryQuery? searchQuery = null;
         ICommandOptions? searchOptions = null;
         var requestedIds = itemsToFind.ToHashSet();
-        string[] ids = requestedIds.Select(id => id.Value).Distinct().ToArray();
-        foreach (string[] batch in ids.Chunk(batchSize))
+        var batches = new Queue<string[]>(requestedIds.Select(id => id.Value).Distinct().Chunk(batchSize));
+        while (batches.TryDequeue(out var batch))
         {
             // The caller caches the combined hits, so the searches must not use the query cache themselves.
             var query = NewQuery().Id(batch);
@@ -272,6 +272,17 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             int hitsBeforeSearch = hits.Count;
             var response = await FindAsync(query, findOptions).AnyContext();
+
+            // Several indexes or routes can have a document with the same ID. Searching for fewer IDs, instead of reading
+            // more pages, stays inside the result window (10,000 by default).
+            if (response.HasMore && batch.Length > 1)
+            {
+                foreach (string[] half in batch.Chunk((batch.Length + 1) / 2))
+                    batches.Enqueue(half);
+
+                continue;
+            }
+
             do
             {
                 // The search ignores routing, so it can also find documents from other routes.
