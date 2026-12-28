@@ -117,6 +117,103 @@ public sealed class ReindexIncompleteTests : ElasticRepositoryTestBase
         Assert.False(await ExistsAsync(OldIndex));
     }
 
+    [Fact]
+    public async Task ReindexAsync_WhenTheNewIndexHoldsADeletedDocument_KeepsItByDefault()
+    {
+        // Arrange - an interrupted reindex copied a document that was deleted from the old index since
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        await AddAsync(NewIndex, new Doc("2", "deleted since", LongAgo));
+
+        // Act
+        await _reindexer.ReindexAsync(CreateWorkItem());
+
+        // Assert
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        Assert.Equal(2, await CountAsync(NewIndex));
+        Assert.True(await ExistsAsync(OldIndex));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WithRequireEmptyIndexAndDocumentsInTheNewIndex_ThrowsBeforeCopying()
+    {
+        // Arrange - the earlier reindex stopped during the switch, so the old index refuses writes
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        await AddAsync(NewIndex, new Doc("2", "deleted since", LongAgo));
+        await BlockWritesAsync(OldIndex);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ReindexIncompleteException>(() => _reindexer.ReindexAsync(CreateWorkItem() with { RequireEmptyIndex = true }));
+
+        // Assert
+        Assert.Contains("already holds 1 documents", ex.Reason);
+        Assert.Equal([OldIndex], await GetAliasedIndexesAsync());
+        Assert.Equal(1, await CountAsync(NewIndex));
+        await AddAsync(Alias, new Doc("3", "allowed", LongAgo));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WithRequireEmptyIndexAndAnEmptyNewIndex_Completes()
+    {
+        // Arrange
+        await AddAsync(OldIndex, new Doc("1", "existing", LongAgo));
+        var workItem = CreateWorkItem() with { RequireEmptyIndex = true };
+
+        // Act
+        await _reindexer.ReindexAsync(workItem);
+
+        // Assert
+        Assert.Equal([NewIndex], await GetAliasedIndexesAsync());
+        Assert.Equal(1, await CountAsync(NewIndex));
+
+        // Act - a queue can deliver the work item again after the alias has moved
+        await _reindexer.ReindexAsync(workItem);
+
+        // Assert
+        Assert.Equal(1, await CountAsync(NewIndex));
+    }
+
+    [Fact]
+    public async Task VersionedIndexReindexAsync_WithRequireEmptyIndexOnReindex_StopsUntilTheNewIndexIsDeleted()
+    {
+        // Arrange
+        using var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        using var version2Index = new VersionedEmployeeIndex(_configuration, 2) { RequireEmptyIndexOnReindex = true };
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        await AddAsync(version2Index.VersionedName, new Doc("1", "deleted since", LongAgo));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ReindexIncompleteException>(() => version2Index.ReindexAsync());
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+
+        // Act & Assert
+        await _client.Indices.DeleteAsync(version2Index.VersionedName, cancellationToken: TestCancellationToken);
+        await version2Index.ReindexAsync();
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal(0, await CountAsync(version2Index.VersionedName));
+    }
+
+    [Fact]
+    public async Task DailyIndexReindexAsync_WithRequireEmptyIndexOnReindex_StopsWhenThePartitionHoldsDocuments()
+    {
+        // Arrange
+        using var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        using var version2Index = new DailyEmployeeIndex(_configuration, 2) { RequireEmptyIndexOnReindex = true };
+        await using AsyncDisposableAction _ = new(() => version2Index.DeleteAsync());
+        var utcNow = DateTime.UtcNow;
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+        string newPartition = version2Index.GetVersionedIndex(utcNow);
+        await CreateIndexAsync(newPartition);
+        await AddAsync(newPartition, new Doc("1", "deleted since", LongAgo));
+
+        // Act
+        var ex = await Assert.ThrowsAsync<AggregateException>(() => version2Index.ReindexAsync());
+
+        // Assert
+        Assert.Equal(newPartition, Assert.IsType<ReindexIncompleteException>(Assert.Single(ex.InnerExceptions)).NewIndex);
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(85)]

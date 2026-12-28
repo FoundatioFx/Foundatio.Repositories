@@ -143,6 +143,9 @@ public class ElasticReindexer
             await AllowWritesAsync(workItem).AnyContext();
         }
 
+        if (workItem is { RequireEmptyIndex: true, StartUtc: null })
+            await EnsureNewIndexIsEmptyAsync(workItem).AnyContext();
+
         var firstPassState = await GetWriteStateAsync(workItem).AnyContext();
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 85, workItem.StartUtc.HasValue ? CreateRangeQuery(workItem.TimestampField, workItem.StartUtc.Value) : null).AnyContext();
@@ -543,6 +546,24 @@ public class ElasticReindexer
             };
             await Task.Delay(timeToWait, _timeProvider).AnyContext();
         }
+    }
+
+    /// <summary>
+    /// Throws if the new index holds documents. Copies that still run are canceled first, because they could add some after the check.
+    /// </summary>
+    private async Task EnsureNewIndexIsEmptyAsync(ReindexWorkItem workItem)
+    {
+        await _resiliencePolicy.ExecuteAsync(async _ => await CancelRunningReindexTasksAsync(workItem).AnyContext()).AnyContext();
+        await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
+
+        long? count = await CountAsync(workItem, workItem.NewIndex).AnyContext();
+        if (count is 0)
+            return;
+
+        string reason = count.HasValue
+            ? $"the new index already holds {count:N0} documents, probably from a reindex that was interrupted. Delete {workItem.NewIndex} and run the reindex again"
+            : "could not check if the new index is empty";
+        throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, reason);
     }
 
     /// <summary>
