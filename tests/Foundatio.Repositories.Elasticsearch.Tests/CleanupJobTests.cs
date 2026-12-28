@@ -345,7 +345,7 @@ public sealed class CleanupJobTests : TestWithLoggingBase
         /// <summary>A snapshot that is listed but no longer exists.</summary>
         public string? MissingSnapshot { get; init; }
 
-        public HashSet<string> RemainingSnapshots => _remainingSnapshots ??= SnapshotNames.Where(s => s != MissingSnapshot).ToHashSet();
+        public HashSet<string> RemainingSnapshots => _remainingSnapshots ??= SnapshotNames.Where(s => !String.Equals(s, MissingSnapshot)).ToHashSet();
 
         private IEnumerable<string> SnapshotNames => Enumerable.Range(1, SnapshotCount).Select(i => $"snapshot-{i}");
 
