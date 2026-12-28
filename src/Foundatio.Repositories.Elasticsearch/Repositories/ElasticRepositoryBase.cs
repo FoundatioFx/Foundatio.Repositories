@@ -498,7 +498,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             catch (Exception ex) when (Array.Find(batch, t => t.HasThrown) is { } target)
             {
                 // The exception doesn't have to say which document it is about.
-                _logger.LogWarning(ex, "Patching stopped at {Index}/{Id}: {Error}", target.Index, target.Id.Value, ex.Message);
+                _logger.LogWarning(ex, "Patching stopped at {Index}/{Id}: {Message}", target.Index, target.Id.Value, ex.Message);
                 throw;
             }
 
@@ -511,7 +511,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     {
         var failed = failures.ToList();
         if (failed.Count > 0)
-            _logger.LogError(exception, "Patching stopped after {Failed} of {Total} documents had failed: {Failures}", failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Result.Error ?? f.Result.Status.ToString()})")));
+            _logger.LogError(exception, "Patching stopped after {Failed} of {Total} documents had failed: {Failures}: {Message}", failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Result.Error ?? f.Result.Status.ToString()})")), exception.Message);
     }
 
     /// <summary>Patches the documents in one request, and repeats it for the ones that are safe to send again.</summary>

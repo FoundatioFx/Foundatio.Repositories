@@ -2056,7 +2056,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
         {
             validated.Add(e.Id);
-            if (e.Id == employees[^1].Id)
+            if (String.Equals(e.Id, employees[^1].Id))
                 throw new DocumentValidationException($"{e.Name} is not valid");
         });
 
@@ -2092,7 +2092,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var validatedCompanies = new List<string?>();
         using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
         {
-            if (e.Id != employees[0].Id)
+            if (!String.Equals(e.Id, employees[0].Id))
                 return;
 
             validatedCompanies.Add(e.CompanyName);
@@ -2142,7 +2142,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         int validations = 0;
         using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
         {
-            if (e.Id != employees[1].Id)
+            if (!String.Equals(e.Id, employees[1].Id))
                 return;
 
             if (++validations is 2)
@@ -2281,7 +2281,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await _employeeRepository.AddAsync(employees.Skip(missing), o => o.ImmediateConsistency());
         using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
         {
-            if (e.Id == employees[^1].Id)
+            if (String.Equals(e.Id, employees[^1].Id))
                 throw new DocumentValidationException("Invalid");
         });
 
@@ -2302,7 +2302,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         await _employeeRepository.AddAsync(employees, o => o.ImmediateConsistency().Cache());
         using var repository = new ValidatingEmployeeRepository(_faultConfiguration, e =>
         {
-            if (e.Id == employees[1].Id)
+            if (String.Equals(e.Id, employees[1].Id))
                 throw new DocumentValidationException("Invalid");
         });
         int changes = 0;
