@@ -128,7 +128,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.NotEmpty(_cluster.Requests);
-        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+        Assert.All(_cluster.Requests, request => Assert.True(IsRead(request), request));
     }
 
     [Theory]
@@ -156,7 +156,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         // Assert
         Assert.Contains(VersionedName, exception.Message);
         Assert.Contains(expectedReason, exception.Message);
-        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+        Assert.All(_cluster.Requests, request => Assert.True(IsRead(request), request));
     }
 
     [Fact]
@@ -189,7 +189,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Contains("closed", exception.Message);
-        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+        Assert.All(_cluster.Requests, request => Assert.True(IsRead(request), request));
     }
 
     [Theory]
@@ -206,15 +206,15 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         if (isReportedAsFrozen)
             state[PlainName]!["settings"]!["index"]!["frozen"] = "true";
 
-        _cluster.Responses[$"/{PlainName}"] = state.ToJsonString();
-        _cluster.Responses[$"/{PlainName}/_count"] = """{"count":0,"_shards":{"total":0,"successful":0,"skipped":0,"failed":0}}""";
+        _cluster.Responses[$"GET /{PlainName}"] = state.ToJsonString();
+        _cluster.Responses[$"GET /{PlainName}/_count"] = """{"count":0,"_shards":{"total":0,"successful":0,"skipped":0,"failed":0}}""";
 
         // Act
         var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
 
         // Assert
         Assert.Contains(expectedReason, exception.Message);
-        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+        Assert.All(_cluster.Requests, request => Assert.True(IsRead(request), request));
     }
 
     [Fact]
@@ -403,7 +403,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         await SeedAsync(PlainName);
         var before = await GetIndexesAsync(PlainName);
         await ReportAsOldAsync(PlainName);
-        _cluster.Responses["/_tasks"] = $$"""{"{{failures}}":[{"reason":"Failed node"}],"tasks":[]}""";
+        _cluster.Responses["GET /_tasks"] = $$"""{"{{failures}}":[{"reason":"Failed node"}],"tasks":[]}""";
         _cluster.OnRequest = request => request.StartsWith($"PUT /foundatio-upgrade-{PlainName}/_block", StringComparison.Ordinal) ? Fault.NotSent : Fault.None;
 
         // Act
@@ -440,7 +440,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
             if (request.Contains("/_cancel?", StringComparison.Ordinal))
             {
                 cancelRequest = request["POST /".Length..];
-                _cluster.Responses[$"/{cancelRequest[..cancelRequest.IndexOf('?')]}"] = """{"node_failures":[{"reason":"Failed node"}],"nodes":{}}""";
+                _cluster.Responses[$"POST /{cancelRequest[..cancelRequest.IndexOf('?')]}"] = """{"node_failures":[{"reason":"Failed node"}],"nodes":{}}""";
             }
 
             return Fault.None;
@@ -557,7 +557,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Contains("something else is reindexing or recreating them", exception.Message);
-        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+        Assert.All(_cluster.Requests, request => Assert.True(IsRead(request), request));
     }
 
     [Fact]
@@ -567,15 +567,15 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         using var configuration = CreateConfiguration();
         await configuration.Plain.ConfigureAsync();
         await ReportAsOldAsync(PlainName);
-        _cluster.Responses["/_xpack"] = """{"features":{"security":{"enabled":true}}}""";
-        _cluster.Responses["/_security/user/_has_privileges"] = """{"has_all_requested":false,"cluster":{"monitor":true,"cancel_task":false},"index":{"foundatio-upgrade-*":{"manage":false,"read":true}}}""";
+        _cluster.Responses["GET /_xpack"] = """{"features":{"security":{"enabled":true}}}""";
+        _cluster.Responses["GET /_security/user/_has_privileges"] = """{"has_all_requested":false,"cluster":{"monitor":true,"cancel_task":false},"index":{"foundatio-upgrade-*":{"manage":false,"read":true}}}""";
 
         // Act
         var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
 
         // Assert
         Assert.Contains("cancel_task, manage on foundatio-upgrade-*", exception.Message);
-        Assert.All(_cluster.Requests, request => Assert.StartsWith("GET ", request));
+        Assert.All(_cluster.Requests, request => Assert.True(IsRead(request), request));
     }
 
     [Fact]
@@ -731,8 +731,8 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         await ReportAsOldAsync(PlainName);
         string copy = $"foundatio-upgrade-{PlainName}";
         const string starting = """{"status":"yellow","number_of_shards":1,"active_primary_shards":0,"initializing_shards":1}""";
-        _cluster.Responses[$"/_cluster/health/{copy},{PlainName}"] = $$$"""{"indices":{"{{{copy}}}":{{{starting}}},"{{{PlainName}}}":{{{starting}}}}}""";
-        _cluster.Responses[$"/{PlainName}/_recovery"] = $$$"""{"{{{PlainName}}}":{"shards":[{"id":0,"stage":"INDEX","index":{"size":{"recovered_in_bytes":1}},"translog":{"recovered":0}}]}}""";
+        _cluster.Responses[$"GET /_cluster/health/{copy},{PlainName}"] = $$$"""{"indices":{"{{{copy}}}":{{{starting}}},"{{{PlainName}}}":{{{starting}}}}}""";
+        _cluster.Responses[$"GET /{PlainName}/_recovery"] = $$$"""{"{{{PlainName}}}":{"shards":[{"id":0,"stage":"INDEX","index":{"size":{"recovered_in_bytes":1}},"translog":{"recovered":0}}]}}""";
 
         // Act
         var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
@@ -942,7 +942,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         await ReportAsOldAsync(PlainName);
         string path = $"/_cluster/health/{PlainName},foundatio-upgrade-{PlainName}";
         const string yellow = """{"status":"yellow","number_of_shards":1,"active_primary_shards":1,"initializing_shards":1}""";
-        _cluster.Responses[path] = $$$"""{"indices":{"{{{PlainName}}}":{{{yellow}}},"foundatio-upgrade-{{{PlainName}}}":{{{yellow}}}}}""";
+        _cluster.Responses[$"GET {path}"] = $$$"""{"indices":{"{{{PlainName}}}":{{{yellow}}},"foundatio-upgrade-{{{PlainName}}}":{{{yellow}}}}}""";
         int healthRequests = 0;
         _cluster.OnRequest = request =>
         {
@@ -983,7 +983,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
                 if (fault is Fault.ProcessKilled && failedChange is not null)
                     return fault;
 
-                if (request.StartsWith("GET ", StringComparison.Ordinal) || changes++ != failedChanges.Count)
+                if (IsRead(request) || changes++ != failedChanges.Count)
                     return Fault.None;
 
                 failedChange = request;
@@ -1013,6 +1013,11 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         Assert.Equal(expectedChanges.Length, failedChanges.Count);
         Assert.All(expectedChanges.Zip(failedChanges), change => Assert.Contains(change.First, change.Second));
     }
+
+    /// <summary>
+    /// Elasticsearch has a GET and a POST request that check privileges, and neither changes anything.
+    /// </summary>
+    private static bool IsRead(string request) => request.StartsWith("GET ", StringComparison.Ordinal) || request is "POST /_security/user/_has_privileges";
 
     /// <summary>
     /// Runs in a process that is killed right before it sends a request.
@@ -1257,7 +1262,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
                 await cluster.OnRequestAsync(description);
 
             HttpResponseMessage response;
-            if (cluster.Responses.TryGetValue(request.RequestUri.AbsolutePath, out string? content))
+            if (cluster.Responses.TryGetValue($"{request.Method} {request.RequestUri.AbsolutePath}", out string? content))
             {
                 response = new HttpResponseMessage { RequestMessage = request, Content = new StringContent(content, Encoding.UTF8, "application/json") };
                 response.Headers.Add("X-Elastic-Product", "Elasticsearch");
