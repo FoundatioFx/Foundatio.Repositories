@@ -211,7 +211,10 @@ public class VersionedIndex : Index, IVersionedIndex
 
     public override async Task DeleteAsync()
     {
-        int currentVersion = await GetCurrentVersionAsync();
+        int currentVersion = await GetCurrentVersionAsync().AnyContext();
+        if (currentVersion < 0)
+            currentVersion = (await GetIndexesAsync().AnyContext()).Select(i => i.Version).DefaultIfEmpty(Version).Min();
+
         var indexesToDelete = new List<string>();
         if (currentVersion != Version)
         {
