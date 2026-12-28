@@ -394,7 +394,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         var response = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
         _logger.LogRequest(response);
         Assert.True(response.IsValidResponse);
-        Assert.IsType<KeywordProperty>(response.Mappings[version2Index.VersionedName].Mappings.Properties?["companyId"]);
+        Assert.IsType<KeywordProperty>(response.Mappings[version2Index.VersionedName].Mappings.Properties?[version2Index.InferPropertyName(e => e.CompanyId)]);
     }
 
     [Fact]
@@ -423,7 +423,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         // Assert
         var response = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(version2Index.VersionedName), cancellationToken: TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
-        Assert.IsType<KeywordProperty>(response.Mappings[version2Index.VersionedName].Mappings.Properties?["companyId"]);
+        Assert.IsType<KeywordProperty>(response.Mappings[version2Index.VersionedName].Mappings.Properties?[version2Index.InferPropertyName(e => e.CompanyId)]);
     }
 
     [Fact]
