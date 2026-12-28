@@ -629,14 +629,15 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         await updatedFirstIndex.ConfigureAsync();
 
         // Assert
-        var fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("age"), d => d.Indices(firstIndex.Name), cancellationToken: TestCancellationToken);
+        string ageField = firstIndex.InferField(e => e.Age);
+        var fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field(ageField), d => d.Indices(firstIndex.Name), cancellationToken: TestCancellationToken);
         Assert.True(fieldMapping.IsValidResponse);
         Assert.True(fieldMapping.FieldMappings.TryGetValue(firstIndex.Name, out var indexMapping));
-        Assert.True(indexMapping.Mappings.ContainsKey("age"));
+        Assert.True(indexMapping.Mappings.ContainsKey(ageField));
 
-        fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("age"), d => d.Indices(secondIndex.Name), cancellationToken: TestCancellationToken);
+        fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field(ageField), d => d.Indices(secondIndex.Name), cancellationToken: TestCancellationToken);
         Assert.True(fieldMapping.IsValidResponse);
-        Assert.False(fieldMapping.FieldMappings.TryGetValue(secondIndex.Name, out indexMapping) && indexMapping.Mappings.ContainsKey("age"));
+        Assert.False(fieldMapping.FieldMappings.TryGetValue(secondIndex.Name, out indexMapping) && indexMapping.Mappings.ContainsKey(ageField));
     }
 
     [Fact]
