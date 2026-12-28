@@ -223,8 +223,12 @@ internal sealed class IndexRecreator
         string runAlias = CreateRunAlias(copy);
         try
         {
+            // A stopped run leaves its alias on the original. Without it, that run cannot remove this copy if it continues later.
+            var aliases = (await GetIndexAsync(name, CancellationToken.None).AnyContext())["aliases"]!.AsObject();
+            var stoppedRuns = aliases.Where(a => IsRunAlias(copy, a.Key)).Select(a => RemoveAlias(name, a.Key));
+
             // Elasticsearch refuses this when the credentials can only see a part of the documents or fields.
-            await UpdateAliasesAsync([AddAlias(name, runAlias), AddAlias(copy, runAlias)]).AnyContext();
+            await UpdateAliasesAsync([.. stoppedRuns, AddAlias(name, runAlias), AddAlias(copy, runAlias)]).AnyContext();
             if (!await HasSameDefinitionAsync(name, copy, cancellationToken).AnyContext())
                 throw new RepositoryException($"Elasticsearch did not create {copy} with the definition of {name}, probably because of an index template that matches every index. Add an empty index template for {CopyPrefix}* with a higher priority and run this again.");
 
@@ -307,6 +311,10 @@ internal sealed class IndexRecreator
     {
         try
         {
+            var original = await GetIndexAsync(name, CancellationToken.None).AnyContext();
+            if (original["aliases"]![runAlias] is null)
+                throw new RepositoryException($"Another run uses {copy}.");
+
             await CancelReindexAsync(copy).AnyContext();
 
             // Fails when the original was already removed or another run took over.

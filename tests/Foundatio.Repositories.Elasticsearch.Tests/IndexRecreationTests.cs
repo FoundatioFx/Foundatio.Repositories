@@ -667,6 +667,38 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WhenSecondRunIsStillCopying_KeepsCopyOfSecondRun()
+    {
+        // Arrange
+        using var configuration = CreateConfiguration();
+        await configuration.Plain.ConfigureAsync();
+        await SeedAsync(PlainName);
+        var before = await GetIndexesAsync(PlainName);
+        await ReportAsOldAsync(PlainName);
+        _cluster.OnRequestAsync = async request =>
+        {
+            if (!request.StartsWith("GET /_tasks/", StringComparison.Ordinal))
+                return;
+
+            _cluster.OnRequestAsync = null;
+            await SendAsync(HttpMethod.Get, $"{request["GET /".Length..]}?wait_for_completion=true");
+            await SendAsync(HttpMethod.Delete, $"foundatio-upgrade-{PlainName}");
+            await SendAsync(HttpMethod.Put, $"{PlainName}/_settings", """{"index.blocks.write":null}""");
+            await StopRunAsync($"PUT /foundatio-upgrade-{PlainName}/_block");
+        };
+
+        // Act
+        var exception = await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+
+        // Assert
+        Assert.Contains($"do not delete foundatio-upgrade-{PlainName}", exception.Message);
+        string copy = Assert.Single(await GetCopiesAsync());
+        Assert.Equal(before[PlainName].Documents, (await GetIndexesAsync(copy))[copy].Documents);
+        await RunUntilRecreatedAsync(PlainName);
+        await AssertRecreatedAsync(before);
+    }
+
+    [Fact]
     public async Task RecreateIndexesForMajorUpgradeAsync_WhenOriginalOfIncompleteCopyIsGone_DoesNotAskToDeleteCopy()
     {
         // Arrange
