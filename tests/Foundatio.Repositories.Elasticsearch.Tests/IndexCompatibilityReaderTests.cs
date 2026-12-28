@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -69,6 +70,23 @@ public sealed class IndexCompatibilityReaderTests
     }
 
     [Fact]
+    public async Task GetIndexCompatibilityAsync_WithIndexThatDoesNotDeriveFromIndex_ReportsItsPhysicalIndexes()
+    {
+        // Arrange
+        using var configuration = new StubElasticConfiguration(path => (200, path is "/" ? ServerInfo : path.Contains("events")
+            ? IndexJson(("events-v1", "8537000"), ("events-v2-2024.01.15", "9107000"), ("events-video", "8537000"))
+            : IndexJson(("settings", "8537000"))));
+        configuration.AddIndex(IndexDecorator.Create(new DailyIndex<object>(configuration, "events", 2)));
+        configuration.AddIndex(new Index<object>(configuration, "settings"));
+
+        // Act
+        var results = await configuration.GetIndexCompatibilityAsync(cancellationToken: TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Equal(["events-v1", "events-v2-2024.01.15", "settings"], results.Select(r => r.Name).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task GetIndexCompatibilityAsync_WhenCredentialsCannotSeeEveryIndex_ThrowsRepositoryException()
     {
         // Arrange
@@ -91,7 +109,7 @@ public sealed class IndexCompatibilityReaderTests
     public async Task GetIndexCompatibilityAsync_WhenARequestIsDenied_ThrowsRepositoryException(string deniedPath)
     {
         // Arrange
-        using var configuration = new StubElasticConfiguration(path => path == deniedPath
+        using var configuration = new StubElasticConfiguration(path => String.Equals(path, deniedPath)
             ? (403, """{"error":{"type":"security_exception","reason":"unauthorized"},"status":403}""")
             : (200, path is "/" ? ServerInfo : IndexJson(("events", "9107000"))));
         using var index = new Index<object>(configuration, "events");
@@ -119,6 +137,23 @@ public sealed class IndexCompatibilityReaderTests
             index = indexes.ToDictionary(i => i.Name, i => new { view_index_metadata = i.IsGranted }),
             application = new { }
         });
+    }
+
+    /// <summary>
+    /// Implements <see cref="IIndex" /> without deriving from <see cref="Configuration.Index" />.
+    /// </summary>
+    internal class IndexDecorator : DispatchProxy
+    {
+        private IIndex _index = null!;
+
+        public static IIndex Create(IIndex index)
+        {
+            var decorator = Create<IIndex, IndexDecorator>();
+            ((IndexDecorator)(object)decorator)._index = index;
+            return decorator;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod!.Invoke(_index, args);
     }
 
     /// <summary>

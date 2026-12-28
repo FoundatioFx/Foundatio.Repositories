@@ -428,7 +428,7 @@ public class VersionedIndex : Index, IVersionedIndex
     {
         var skippedIndexes = indexes
             .Where(i => !OwnsIndex(i.Key, i.Value.Aliases?.Keys))
-            .ToLookup(i => i.Value.Aliases?.Keys.Any(a => OwnsIndex(a)) is true, i => i.Key);
+            .ToLookup(i => i.Value.Aliases?.Keys.Any(a => OwnsIndex(a, i.Value.Aliases.Keys)) is true, i => i.Key);
 
         if (skippedIndexes[true].Any())
             _logger.LogWarning("Skipping indexes that have an index name of {Name} as an alias but are not a renamed copy of that index. They are not maintained or reindexed: {Indexes}", Name, String.Join(", ", skippedIndexes[true]));

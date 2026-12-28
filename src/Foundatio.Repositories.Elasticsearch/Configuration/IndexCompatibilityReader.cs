@@ -18,7 +18,7 @@ internal static class IndexCompatibilityReader
 {
     public static async Task<IReadOnlyCollection<IndexCompatibilityInfo>> ReadAsync(ElasticsearchClient client, IEnumerable<IIndex> indexes, ILogger logger, CancellationToken cancellationToken)
     {
-        var configuredIndexes = indexes.Cast<Index>().ToList();
+        var configuredIndexes = indexes.Select(Index.GetNamingRules).ToList();
         if (configuredIndexes.Count is 0)
             return [];
 
@@ -31,9 +31,9 @@ internal static class IndexCompatibilityReader
         {
             foreach (var (name, state) in await GetIndexStatesAsync(client, index, logger, cancellationToken).AnyContext())
             {
-                bool isInUse = name == index.Name || state.Aliases?.ContainsKey(index.Name) is true;
+                bool isInUse = String.Equals(name, index.Name) || state.Aliases?.ContainsKey(index.Name) is true;
                 // Unlike a delete, a report can include a copy with any name, as long as it has the original name as an alias.
-                if (!isInUse && !index.OwnsIndex(name) && state.Aliases?.Keys.Any(a => index.OwnsIndex(a)) is not true)
+                if (!isInUse && !index.OwnsIndex(name, state.Aliases?.Keys) && state.Aliases?.Keys.Any(a => index.OwnsIndex(a, state.Aliases.Keys)) is not true)
                     continue;
 
                 if (!Int32.TryParse(state.Settings?.Index?.Version?.Created, out int createdVersion))
@@ -53,7 +53,7 @@ internal static class IndexCompatibilityReader
 
     // The name finds the index in use, whatever that index is called. The pattern finds the versions and partitions.
     private static string[] GetRequestedNames(Index index) =>
-        index.PhysicalIndexPattern == index.Name ? [index.Name] : [index.Name, index.PhysicalIndexPattern];
+        String.Equals(index.PhysicalIndexPattern, index.Name) ? [index.Name] : [index.Name, index.PhysicalIndexPattern];
 
     /// <summary>
     /// Elasticsearch leaves indexes that the credentials cannot see out of a wildcard response without an error, so a missing

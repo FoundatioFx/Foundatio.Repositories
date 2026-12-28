@@ -418,6 +418,13 @@ public class Index : IIndex, IHaveLogger
         return IndexCompatibilityReader.ReadAsync(Configuration.Client, [this], _logger, cancellationToken);
     }
 
+    /// <summary>
+    /// Applies the naming rules of <see cref="VersionedIndex" /> to an index that implements <see cref="IIndex" /> without deriving
+    /// from this class. They also cover an index without a version, because the configured name always counts.
+    /// </summary>
+    internal static Index GetNamingRules(IIndex index) =>
+        index as Index ?? new VersionedIndex(index.Configuration, index.Name) { HasMultipleIndexes = true };
+
     internal virtual string PhysicalIndexPattern => Name;
 
     internal virtual bool IsPhysicalIndexName(string name) => String.Equals(name, Name, StringComparison.Ordinal);
@@ -429,15 +436,22 @@ public class Index : IIndex, IHaveLogger
     /// <param name="name">The physical index name.</param>
     /// <param name="aliases">
     /// The aliases of the index, to recognize a renamed copy that uses the original name as an alias, such as one created by
-    /// Elastic's Upgrade Assistant. They only count when no configured index uses the name itself.
+    /// Elastic's Upgrade Assistant. For that, they only count when no configured index uses the name itself. An index that has
+    /// the name of another configured index as an alias belongs to that one, such as "logs-v2-restored" behind "logs-v2". If it
+    /// also has the name of this index, the other one is only a view over it, such as "logs-today", unless its name reads as a version.
     /// </param>
     internal bool OwnsIndex(string name, IEnumerable<string>? aliases = null)
     {
-        var configuredIndexes = Configuration.Indexes.OfType<Index>().ToList();
-        string originalName = configuredIndexes.Any(i => i.IsPhysicalIndexName(name)) ? name : GetOriginalName(name, aliases);
+        var configuredIndexes = Configuration.Indexes.Select(GetNamingRules).ToList();
+        string[] aliasNames = [.. aliases ?? []];
+        string originalName = configuredIndexes.Any(i => i.IsPhysicalIndexName(name)) ? name : GetOriginalName(name, aliasNames);
 
         return IsPhysicalIndexName(originalName) && !configuredIndexes.Any(other =>
-            other.Name.Length > Name.Length && (originalName == other.Name || other.IsPhysicalIndexName(originalName)));
+            other.Name.Length > Name.Length && other.Name.StartsWith(Name, StringComparison.Ordinal) &&
+            (IsUsedByAlias(other) || String.Equals(originalName, other.Name) || other.IsPhysicalIndexName(originalName)));
+
+        bool IsUsedByAlias(Index other) =>
+            aliasNames.Contains(other.Name) && (IsPhysicalIndexName(other.Name) || !aliasNames.Contains(Name));
     }
 
     /// <summary>
