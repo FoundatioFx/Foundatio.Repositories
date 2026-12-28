@@ -15,9 +15,15 @@ updates:
     microsoft:
       patterns:
         - "Microsoft.AspNetCore.*"
-    xunit:
+    testing:
       patterns:
         - "xunit*"
+        - "Microsoft.NET.Test.Sdk"
+        - "GitHubActionsTestLogger"
+    build-tools:
+      patterns:
+        - "AsyncFixer"
+        - "MinVer"
 
 - package-ecosystem: "docker-compose"
   directory: "/"
