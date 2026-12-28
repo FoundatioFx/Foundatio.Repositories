@@ -693,25 +693,9 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         await upgradedIndex.ConfigureAsync();
 
         // Assert
-        var settings = await _client.Indices.GetSettingsAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
-        Assert.NotNull(settings.Settings[index.VersionedName].Settings?.Index?.Analysis?.Analyzers?["custom2"]);
-
-        // The new analyzer is applied via PutSettings(.Reopen()); refresh first, then allow a brief window for it to propagate to all shards.
-        await _client.Indices.RefreshAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
-        AnalyzeIndexResponse? analyzeResponse = null;
-        for (int attempt = 0; attempt < 5; attempt++)
-        {
-            analyzeResponse = await _client.Indices.AnalyzeAsync((IndexName)index.VersionedName, a => a
-                .Analyzer("custom2")
-                .Text("Foo,Bar Baz"), TestCancellationToken);
-            if (analyzeResponse.IsValidResponse)
-                break;
-
-            await Task.Delay(250, TestCancellationToken);
-        }
-
-        Assert.NotNull(analyzeResponse);
-        var response = analyzeResponse;
+        var response = await _client.Indices.AnalyzeAsync((IndexName)index.VersionedName, a => a
+            .Analyzer("custom2")
+            .Text("Foo,Bar Baz"), TestCancellationToken);
         _logger.LogRequest(response);
         Assert.True(response.IsValidResponse, response.DebugInformation);
         Assert.NotNull(response.Tokens);
@@ -751,6 +735,29 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var mapping = await _client.Indices.GetMappingAsync((Indices)index.VersionedName, cancellationToken: TestCancellationToken);
         Assert.Contains("addedField", mapping.Mappings[index.VersionedName].Mappings.Properties!.Select(p => p.Key.Name));
         Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel is LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task ConfigureAsync_WhenAddingAnalyzers_WaitsForReopenedIndex()
+    {
+        // Arrange
+        await using AsyncDisposableAction _ = new(() => new VersionedEmployeeIndex(_configuration, NewAnalyzerUsableVersion).DeleteAsync());
+
+        // The shards usually start within milliseconds, so one attempt could pass without the wait.
+        for (int i = 0; i < 20; i++)
+        {
+            string analyzer = $"analyzer{i}";
+            var index = new VersionedEmployeeIndex(_configuration, NewAnalyzerUsableVersion, idx => idx.Settings(s => s
+                .NumberOfReplicas(0)
+                .Analysis(a => a.Analyzers(an => an.Custom(analyzer, c => c.Tokenizer("whitespace"))))));
+
+            // Act
+            await index.ConfigureAsync();
+
+            // Assert
+            var response = await _client.Indices.AnalyzeAsync((IndexName)index.VersionedName, a => a.Analyzer(analyzer).Text("test"), TestCancellationToken);
+            Assert.True(response.IsValidResponse, response.DebugInformation);
+        }
     }
 
     [Fact]

@@ -296,6 +296,13 @@ public class Index : IIndex, IHaveLogger
             _logger.LogRequest(updateResponse);
         else
             _logger.LogErrorRequest(updateResponse, $"Error updating index ({name}) settings");
+
+        // Elasticsearch doesn't wait for the shards of a reopened index, and searches fail until they have started.
+        var healthResponse = await Configuration.Client.Cluster.HealthAsync((Indices)name, d => d.WaitForStatus(HealthStatus.Yellow)).AnyContext();
+        if (healthResponse.IsValidResponse)
+            _logger.LogRequest(healthResponse);
+        else
+            _logger.LogErrorRequest(healthResponse, "Error waiting for the shards of index {Name}", name);
     }
 
     private void WarnOnNewAnalysisComponents(IEnumerable<string>? desiredKeys, IEnumerable<string>? currentKeys, string componentType)
