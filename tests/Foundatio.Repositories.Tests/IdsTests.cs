@@ -13,10 +13,13 @@ public class IdsTests
     [InlineData(3)]
     public void ImplicitConversion_ToList_PreservesOrderAndRouting(int count)
     {
+        // Arrange
         var ids = new Ids(new[] { new Id("first"), new Id("second", "parent"), new Id("third") }.Take(count));
 
+        // Act
         List<string> values = ids;
 
+        // Assert
         Assert.Equal(new[] { "first", "parent-second", "third" }.Take(count), values);
     }
 
@@ -26,10 +29,13 @@ public class IdsTests
     [InlineData(3)]
     public void ImplicitConversion_ToCollection_PreservesOrderAndRouting(int count)
     {
+        // Arrange
         var ids = new Ids(new[] { new Id("first"), new Id("second", "parent"), new Id("third") }.Take(count));
 
+        // Act
         Collection<string> values = ids;
 
+        // Assert
         Assert.Equal(new[] { "first", "parent-second", "third" }.Take(count), values);
     }
 }
