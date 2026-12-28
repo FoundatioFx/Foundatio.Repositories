@@ -82,7 +82,7 @@ public sealed class SnapshotNameTests : TestWithLoggingBase
                 return Task.FromResult(CreateResponse(HttpStatusCode.InternalServerError, "{}"));
             }
 
-            return Task.FromResult(CreateResponse(HttpStatusCode.OK, name == "data"
+            return Task.FromResult(CreateResponse(HttpStatusCode.OK, String.Equals(name, "data")
                 ? """{ "data": { "type": "fs", "settings": { "location": "backups" } } }"""
                 : """{ "snapshots": [], "total": 0, "remaining": 0 }"""));
         }
