@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
@@ -305,7 +306,7 @@ public class ElasticReindexer
             if (!response.IsValidResponse || !response.Mappings.TryGetValue(workItem.OldIndex, out var mapping))
                 throw new RepositoryException(response.GetErrorMessage($"Error reading the mapping of {workItem.OldIndex}"), response.OriginalException());
 
-            return mapping.Mappings.Meta ?? new Dictionary<string, object>();
+            return mapping.Mappings.Meta ?? ReadOnlyDictionary<string, object>.Empty;
         }).AnyContext();
     }
 
