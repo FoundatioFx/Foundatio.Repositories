@@ -1547,7 +1547,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Equal(["age35"], await GetIdsAsync(alias));
         Assert.Equal(["age25", "age35"], await GetIdsAsync(version2Index.Name));
         Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
-        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Warning && l.Message.Contains(alias) && l.Message.Contains("\"prefix\""));
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains(alias) && l.Message.Contains("\"prefix\""));
         Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
     }
 
@@ -1660,7 +1660,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         var expectedAliases = await GetAliasDefinitionsAsync(version1Index.VersionedName);
 
         var node = _client.ElasticsearchClientSettings.NodePool.Nodes.First().Uri;
-        var requestInvoker = new HttpRequestInvoker((handler, _) => new FailedAliasLookupHandler(handler, failingVersion == 1 ? version1Index.VersionedName : version2Index.VersionedName));
+        var requestInvoker = new HttpRequestInvoker((handler, _) => new FailedAliasLookupHandler(handler, failingVersion is 1 ? version1Index.VersionedName : version2Index.VersionedName));
         using var settings = new ElasticsearchClientSettings(new SingleNodePool(node), requestInvoker);
         var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer, _logger);
 
@@ -1823,7 +1823,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.Method == System.Net.Http.HttpMethod.Get && request.RequestUri!.AbsolutePath == $"/{index}/_alias")
+            if (request.Method == System.Net.Http.HttpMethod.Get && String.Equals(request.RequestUri!.AbsolutePath, $"/{index}/_alias"))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { RequestMessage = request });
 
             return base.SendAsync(request, cancellationToken);
