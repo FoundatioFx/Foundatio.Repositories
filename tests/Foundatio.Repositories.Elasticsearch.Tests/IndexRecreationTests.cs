@@ -44,12 +44,12 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     public async Task RecreateIndexesForMajorUpgradeAsync_WithEveryIndexType_KeepsNamesDocumentsAndDefinitions()
     {
         // Arrange
-        var today = DateTime.UtcNow.Date;
-        string[] names = [PlainName, VersionedName, $"{_name}-daily-v1-{today:yyyy.MM.dd}", $"{_name}-monthly-v1-{today:yyyy.MM}", $"{_name}-fields-v1"];
+        var utcToday = DateTime.UtcNow.Date;
+        string[] names = [PlainName, VersionedName, $"{_name}-daily-v1-{utcToday:yyyy.MM.dd}", $"{_name}-monthly-v1-{utcToday:yyyy.MM}", $"{_name}-fields-v1"];
         using var configuration = CreateConfiguration();
         await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
-        await configuration.Daily.EnsureIndexAsync(today);
-        await configuration.Monthly.EnsureIndexAsync(today);
+        await configuration.Daily.EnsureIndexAsync(utcToday);
+        await configuration.Monthly.EnsureIndexAsync(utcToday);
         foreach (string name in names)
             await SeedAsync(name);
 

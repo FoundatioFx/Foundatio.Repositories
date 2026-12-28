@@ -239,7 +239,7 @@ internal sealed class IndexRecreator
 
             var original = await GetIndexAsync(name, cancellationToken).AnyContext();
             bool hasSameDefinition = JsonNode.DeepEquals(original["settings"], before["settings"]) && JsonNode.DeepEquals(original["mappings"], before["mappings"]);
-            if (!IsWriteBlocked(original) || !hasSameDefinition || await GetLastChangeAsync(name, cancellationToken).AnyContext() != lastChange)
+            if (!IsWriteBlocked(original) || !hasSameDefinition || !String.Equals(await GetLastChangeAsync(name, cancellationToken).AnyContext(), lastChange))
                 throw new RepositoryException($"{name} was changed by something else while it was being copied. Stop everything that uses it and run this again.");
 
             if (!await HasSameDefinitionAsync(name, copy, cancellationToken).AnyContext())
@@ -464,7 +464,7 @@ internal sealed class IndexRecreator
 
             // A shard that is starting can hang, so only a recovery that moves on counts as progress.
             string? recovery = isStarting ? await GetRecoveryAsync(target, cancellationToken).AnyContext() : lastRecovery;
-            if (recovery != lastRecovery)
+            if (!String.Equals(recovery, lastRecovery))
             {
                 lastRecovery = recovery;
                 lastProgress = _configuration.TimeProvider.GetTimestamp();
@@ -549,6 +549,6 @@ internal sealed class IndexRecreator
     /// </summary>
     private static bool IsRunAlias(string copy, string alias)
     {
-        return alias.StartsWith($"{copy}-", StringComparison.Ordinal) && (alias == $"{copy}-complete" || Guid.TryParseExact(alias[(copy.Length + 1)..], "N", out _));
+        return alias.StartsWith($"{copy}-", StringComparison.Ordinal) && (String.Equals(alias, $"{copy}-complete") || Guid.TryParseExact(alias[(copy.Length + 1)..], "N", out _));
     }
 }
