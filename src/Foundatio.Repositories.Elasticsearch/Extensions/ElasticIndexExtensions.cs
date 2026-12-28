@@ -360,7 +360,7 @@ public static class ElasticIndexExtensions
         if (!hit.PrimaryTerm.HasValue || !hit.SeqNo.HasValue)
             return ElasticDocumentVersion.Empty;
 
-        if (hit.PrimaryTerm.Value == 0 && hit.SeqNo.Value == 0)
+        if (hit.PrimaryTerm.Value is 0 && hit.SeqNo.Value is 0)
             return ElasticDocumentVersion.Empty;
 
         return new ElasticDocumentVersion(hit.PrimaryTerm.Value, hit.SeqNo.Value);
