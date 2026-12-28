@@ -356,26 +356,6 @@ public class VersionedIndex : Index, IVersionedIndex
         throw new RepositoryException(response.GetErrorMessage($"Error getting index version from alias {alias}"), response.OriginalException());
     }
 
-    protected virtual int GetIndexVersion(string name)
-    {
-        if (String.IsNullOrEmpty(name))
-            throw new ArgumentNullException(nameof(name));
-
-        string namePrefix = $"{Name}-v";
-        if (name.Length <= namePrefix.Length || !name.StartsWith(namePrefix))
-            return -1;
-
-        string input = name.Substring($"{Name}-v".Length);
-        int index = input.IndexOf('-');
-        if (index > 0)
-            input = input.Substring(0, index);
-
-        if (Int32.TryParse(input, out int version))
-            return version;
-
-        return -1;
-    }
-
     internal override string PhysicalIndexPattern => $"{Name}-v*";
 
     internal override bool IsPhysicalIndexName(string name)
@@ -394,6 +374,26 @@ public class VersionedIndex : Index, IVersionedIndex
 
         string versionedName = $"{Name}-v{version}";
         return String.Equals(name, versionedName, StringComparison.Ordinal) || String.Equals(name, $"{versionedName}-error", StringComparison.Ordinal);
+    }
+
+    protected virtual int GetIndexVersion(string name)
+    {
+        if (String.IsNullOrEmpty(name))
+            throw new ArgumentNullException(nameof(name));
+
+        string namePrefix = $"{Name}-v";
+        if (name.Length <= namePrefix.Length || !name.StartsWith(namePrefix))
+            return -1;
+
+        string input = name.Substring($"{Name}-v".Length);
+        int index = input.IndexOf('-');
+        if (index > 0)
+            input = input.Substring(0, index);
+
+        if (Int32.TryParse(input, out int version))
+            return version;
+
+        return -1;
     }
 
     protected virtual async Task<IList<IndexInfo>> GetIndexesAsync(int version = -1)

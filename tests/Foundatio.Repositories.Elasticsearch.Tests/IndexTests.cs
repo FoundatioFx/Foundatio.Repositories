@@ -2061,7 +2061,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     {
         // Arrange
         int requests = 0;
-        using var configuration = new IndexCompatibilityTests.StubElasticConfiguration(_ => requests++ is 0 ? (503, "{}") : (200, "{}"));
+        using var configuration = new IndexCompatibilityReaderTests.StubElasticConfiguration(_ => requests++ is 0 ? (503, "{}") : (200, "{}"));
         using var index = new VersionedIndex(configuration, "employees", 2);
 
         // Act & Assert

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Foundatio.Caching;
@@ -63,6 +64,22 @@ public interface IElasticConfiguration : IDisposable
 
     /// <summary>Runs maintenance tasks (e.g., alias management, cleanup) on the specified or all indexes.</summary>
     Task MaintainIndexesAsync(IEnumerable<IIndex>? indexes = null);
+
+    /// <summary>
+    /// Gets the Elasticsearch major version that created each physical index behind the specified or all indexes, to find those
+    /// that must be reindexed before the next Elasticsearch major upgrade. The check only reads, and the library never runs it by itself.
+    /// </summary>
+    /// <remarks>
+    /// Includes every index that has the configured name as an alias, whatever it is called, as well as retained schema versions,
+    /// expired partitions, reindex error indexes, closed and hidden indexes, and replacement indexes that use the original index
+    /// name as an alias. Requires the <c>monitor</c> cluster privilege, and the <c>view_index_metadata</c> privilege on both the
+    /// configured name and the versioned index names, such as <c>employees</c> and <c>employees-v*</c>.
+    /// </remarks>
+    /// <returns>One result per physical index, or an empty collection when there are none.</returns>
+    /// <exception cref="Foundatio.Repositories.Exceptions.RepositoryException">
+    /// The credentials cannot see all of these indexes, a request failed, or Elasticsearch did not report a version.
+    /// </exception>
+    Task<IReadOnlyCollection<IndexCompatibilityInfo>> GetIndexCompatibilityAsync(IEnumerable<IIndex>? indexes = null, CancellationToken cancellationToken = default);
 
     /// <summary>Deletes the specified indexes (or all registered indexes) from Elasticsearch.</summary>
     Task DeleteIndexesAsync(IEnumerable<IIndex>? indexes = null);
