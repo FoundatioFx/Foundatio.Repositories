@@ -240,8 +240,8 @@ public class ElasticUtility
         }
 
         string? state = null;
-        var started = _timeProvider.GetUtcNow();
-        while (state is null or "IN_PROGRESS" && _timeProvider.GetUtcNow() - started < TimeSpan.FromHours(2))
+        var startedUtc = _timeProvider.GetUtcNow();
+        while (state is null or "IN_PROGRESS" && _timeProvider.GetUtcNow() - startedUtc < TimeSpan.FromHours(2))
         {
             var stateResponse = await _client.Snapshot.GetAsync(options.Repository, options.Name, d => d.RequestConfiguration(r => r.ThrowExceptions(false))).AnyContext();
             _logger.LogRequest(stateResponse);
