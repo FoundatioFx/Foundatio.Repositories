@@ -39,15 +39,20 @@ public sealed class DefaultSortQueryBuilderTests : TestWithLoggingBase
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task BuildAsync_WithNormalizedSortSubField_BreaksTiesByKeywordSubField(bool explicitSort)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task BuildAsync_WithNormalizedSortSubField_BreaksTiesByKeywordSubField(bool explicitSort, bool hasKeywordSubField)
     {
         // Arrange
         // The normalizer gives ids that differ only by case the same sort value.
         using var settings = new ElasticsearchClientSettings(new Uri("http://localhost:9200"));
-        var idProperty = new TextProperty { Fields = new Properties { { "keyword", new KeywordProperty() }, { "sort", new KeywordProperty { Normalizer = "sort" } } } };
-        using var resolver = CreateResolver(settings, idProperty);
+        var fields = new Properties { { "sort", new KeywordProperty { Normalizer = "sort" } } };
+        if (hasKeywordSubField)
+            fields.Add("keyword", new KeywordProperty());
+
+        using var resolver = CreateResolver(settings, new TextProperty { Fields = fields });
         var query = new RepositoryQuery<Employee>();
 
         // Act
@@ -58,7 +63,26 @@ public sealed class DefaultSortQueryBuilderTests : TestWithLoggingBase
         Assert.Equal(expected, sorts.Select(s => s.Field!.Field.Name));
     }
 
-    private static ElasticMappingResolver CreateResolver(ElasticsearchClientSettings settings, TextProperty idProperty)
+    [Theory]
+    [InlineData(false, FieldType.Long)]
+    [InlineData(true, null)]
+    public async Task BuildAsync_WithNumericId_SortsOnceWithTypeOfId(bool explicitSort, FieldType? expectedUnmappedType)
+    {
+        // Arrange
+        using var settings = new ElasticsearchClientSettings(new Uri("http://localhost:9200"));
+        using var resolver = CreateResolver(settings, new LongNumberProperty());
+        var query = new RepositoryQuery<Employee>();
+
+        // Act
+        var sorts = await BuildSortsAsync(explicitSort ? query.SortDescending(e => e.Id) : query, resolver);
+
+        // Assert
+        var sort = Assert.Single(sorts).Field!;
+        Assert.Equal("id", sort.Field.Name);
+        Assert.Equal(expectedUnmappedType, sort.UnmappedType);
+    }
+
+    private static ElasticMappingResolver CreateResolver(ElasticsearchClientSettings settings, IProperty idProperty)
     {
         var mapping = new TypeMapping { Properties = new Properties { { "id", idProperty } } };
         return new ElasticMappingResolver(mapping, new Inferrer(settings), () => null);
