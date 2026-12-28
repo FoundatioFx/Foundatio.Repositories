@@ -3191,7 +3191,7 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal(expectedDeleted, deleted);
         Assert.Equal(expectedRemaining, await _identityRepositoryWithNoCaching.CountAsync());
-        Assert.Equal(expectedRemaining > 0, Log.LogEntries.Any(l => l.LogLevel == LogLevel.Warning && l.Message.Contains("unresolved version conflicts")));
+        Assert.Equal(expectedRemaining > 0, Log.LogEntries.Any(l => l.LogLevel is LogLevel.Warning && l.Message.Contains("unresolved version conflicts")));
 
         // One removal notification and one query notification per call, not per pass.
         Assert.Equal(2, _messageBus.MessagesSent);
