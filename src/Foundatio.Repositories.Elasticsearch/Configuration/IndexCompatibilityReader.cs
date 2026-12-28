@@ -31,7 +31,7 @@ internal static class IndexCompatibilityReader
         {
             foreach (var (name, state) in await GetIndexStatesAsync(client, index, logger, cancellationToken).AnyContext())
             {
-                bool isInUse = name == index.Name || state.Aliases?.ContainsKey(index.Name) is true;
+                bool isInUse = String.Equals(name, index.Name) || state.Aliases?.ContainsKey(index.Name) is true;
                 if (!isInUse && !index.OwnsIndex(name, state.Aliases?.Keys))
                     continue;
 
@@ -52,7 +52,7 @@ internal static class IndexCompatibilityReader
 
     // The name finds the index in use, whatever that index is called. The pattern finds the versions and partitions.
     private static string[] GetRequestedNames(Index index) =>
-        index.PhysicalIndexPattern == index.Name ? [index.Name] : [index.Name, index.PhysicalIndexPattern];
+        String.Equals(index.PhysicalIndexPattern, index.Name) ? [index.Name] : [index.Name, index.PhysicalIndexPattern];
 
     /// <summary>
     /// Elasticsearch leaves indexes that the credentials cannot see out of a wildcard response without an error, so a missing

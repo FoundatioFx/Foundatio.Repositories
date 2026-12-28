@@ -91,7 +91,7 @@ public sealed class IndexCompatibilityReaderTests
     public async Task GetIndexCompatibilityAsync_WhenARequestIsDenied_ThrowsRepositoryException(string deniedPath)
     {
         // Arrange
-        using var configuration = new StubElasticConfiguration(path => path == deniedPath
+        using var configuration = new StubElasticConfiguration(path => String.Equals(path, deniedPath)
             ? (403, """{"error":{"type":"security_exception","reason":"unauthorized"},"status":403}""")
             : (200, path is "/" ? ServerInfo : IndexJson(("events", "9107000"))));
         using var index = new Index<object>(configuration, "events");
