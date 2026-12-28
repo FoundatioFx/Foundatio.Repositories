@@ -4,6 +4,8 @@ using System.Threading.Tasks;
 using Foundatio.Caching;
 using Foundatio.Lock;
 using Foundatio.Messaging;
+using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -180,6 +182,53 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ElasticMigrationJob_WhenInstancesShareAManager_RunsEachMigrationOnce()
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "2",
+            Version = 2,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        var firstJob = new SharedManagerJob(_migrationManager, _configuration);
+        var secondJob = new SharedManagerJob(_migrationManager, _configuration);
+
+        // Act
+        var firstResult = await firstJob.MigrationManager.RunMigrationsAsync(TestCancellationToken);
+        var secondResult = await secondJob.MigrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal((MigrationResult.Success, MigrationResult.Success), (firstResult, secondResult));
+        Assert.Equal([typeof(Version3Migration), typeof(RepeatableMigration)], _migrationManager.Migrations.Select(m => m.GetType()));
+        Assert.Equal(1, _serviceProvider.GetRequiredService<RepeatableMigration>().Runs);
+    }
+
+    [Fact]
+    public void AddMigration_WhenCalledConcurrently_AddsTheMigrationOnce()
+    {
+        // a single attempt can miss the overlap
+        for (int i = 0; i < 1000; i++)
+        {
+            var manager = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, Log);
+
+            Parallel.For(0, 4, _ => manager.AddMigration<Version3Migration>());
+
+            Assert.Single(manager.Migrations);
+        }
+    }
+
+    [Fact]
+    public void AddMigration_WithVersionOfAnotherMigration_Throws()
+    {
+        _migrationManager.AddMigration<Version3Migration>();
+
+        Assert.Throws<ArgumentException>(() => _migrationManager.AddMigration<FailingMigration>());
+    }
+
+    [Fact]
     public async Task CanHandleFailingMigration()
     {
         await _migrationStateRepository.AddAsync(new MigrationState
@@ -264,6 +313,15 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.NotEqual(DateTime.MinValue, migrationState.StartedUtc);
         Assert.NotNull(migrationState.CompletedUtc);
         Assert.Null(migrationState.ErrorMessage);
+    }
+
+    private sealed class SharedManagerJob(MigrationManager manager, IElasticConfiguration configuration) : ElasticMigrationJobBase(manager, configuration)
+    {
+        protected override void Configure(MigrationManager manager)
+        {
+            manager.AddMigration<Version3Migration>();
+            manager.AddMigration<RepeatableMigration>();
+        }
     }
 }
 

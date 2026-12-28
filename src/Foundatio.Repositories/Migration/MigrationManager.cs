@@ -62,6 +62,10 @@ public class MigrationManager
         AddMigration(typeof(T));
     }
 
+    /// <summary>
+    /// Adds the migration, or does nothing if it was already added.
+    /// </summary>
+    /// <exception cref="ArgumentException">The type isn't a registered migration, or another migration has the same version.</exception>
     public void AddMigration(Type migrationType)
     {
         if (migrationType == null)
@@ -74,11 +78,18 @@ public class MigrationManager
         if (migrationInstance is not IMigration migration)
             throw new ArgumentException($"Type '{migrationType.Name}' must implement interface '{nameof(IMigration)}'.", nameof(migrationType));
 
-        var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
-        if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
-            throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
+        // job instances that share this manager each add their migrations, possibly at the same time
+        lock (_migrations)
+        {
+            if (_migrations.Any(m => m.GetType() == migrationType && m.GetId() == migration.GetId()))
+                return;
 
-        _migrations.Add(migration);
+            var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
+            if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
+                throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
+
+            _migrations.Add(migration);
+        }
     }
 
     public void AddMigration(IEnumerable<Type> migrationTypes)
