@@ -74,6 +74,8 @@ public interface IElasticConfiguration : IDisposable
     /// expired partitions, reindex error indexes, closed and hidden indexes, and replacement indexes that use the original index
     /// name as an alias. Requires the <c>monitor</c> cluster privilege, and the <c>view_index_metadata</c> privilege on both the
     /// configured name and the versioned index names, such as <c>employees</c> and <c>employees-v*</c>.
+    /// An index that implements <see cref="IIndex" /> without deriving from <see cref="Index" /> is found by the same names, so
+    /// physical indexes that it names differently are only included if they have the configured name as an alias.
     /// </remarks>
     /// <returns>One result per physical index, or an empty collection when there are none.</returns>
     /// <exception cref="Foundatio.Repositories.Exceptions.RepositoryException">

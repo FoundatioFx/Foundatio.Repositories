@@ -1919,6 +1919,24 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task DeleteAsync_WhenOtherIndexDoesNotDeriveFromIndex_KeepsItsPartitions()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, name);
+        configuration.AddIndex(index);
+        configuration.AddIndex(IndexCompatibilityReaderTests.IndexDecorator.Create(new DailyIndex(configuration, $"{name}-v2")));
+        await using var _ = await CreateIndexesAsync($"{name}-v1-2024.01.15", $"{name}-v2-v1-2024.01.15");
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        Assert.Equal([$"{name}-v2-v1-2024.01.15"], await GetIndexNamesAsync(name));
+    }
+
+    [Fact]
     public async Task DeleteAsync_WithVersionedIndexAndNoAlias_KeepsRegisteredIndexNamedLikeAVersion()
     {
         // Arrange
@@ -1954,6 +1972,37 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(kept, await GetIndexNamesAsync(name));
+    }
+
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("maintain")]
+    [InlineData("reindex")]
+    public async Task DailyIndex_WhenAliasOfAnotherConfiguredIndexPointsToVersionLikeName_LeavesItAlone(string operation)
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        string restored = $"{name}-v2-restored";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, name, 3);
+        configuration.AddIndex(index);
+        configuration.AddIndex(new VersionedIndex(configuration, $"{name}-v2"));
+        await using var _ = await CreateIndexesAsync(restored);
+        await AddAliasesAsync(restored, $"{name}-v2");
+        await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
+
+        // Act
+        await (operation switch
+        {
+            "delete" => index.DeleteAsync(),
+            "maintain" => index.MaintainAsync(),
+            _ => index.ReindexAsync()
+        });
+
+        // Assert
+        var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
+        Assert.Equal([restored], response.Indices.Keys);
+        Assert.Equal([$"{name}-v2"], response.Indices[restored].Aliases!.Keys);
     }
 
     [Fact]

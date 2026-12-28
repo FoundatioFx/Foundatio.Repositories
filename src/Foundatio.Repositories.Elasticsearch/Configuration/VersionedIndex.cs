@@ -431,8 +431,9 @@ public class VersionedIndex : Index, IVersionedIndex
 #else
         var aliasIndices = aliasResponse.Values;
 #endif
-        var indices = response.Indices.Keys
-            .Where(i => OwnsIndex(i) && (version < 0 || GetIndexVersion(i) == version))
+        var indices = response.Indices
+            .Where(i => OwnsIndexByName(i.Key, i.Value) && (version < 0 || GetIndexVersion(i.Key) == version))
+            .Select(i => i.Key)
             .Select(i =>
             {
                 string indexName = i.ToString();
@@ -456,10 +457,15 @@ public class VersionedIndex : Index, IVersionedIndex
         return indices;
     }
 
+    /// <summary>
+    /// Like <see cref="Index.OwnsIndex" />, but without renamed copies, which are only known by an alias.
+    /// </summary>
+    private protected bool OwnsIndexByName(string name, IndexState state) => IsPhysicalIndexName(name) && OwnsIndex(name, state.Aliases?.Keys);
+
     private void LogSkippedIndexes(string filter, IReadOnlyDictionary<string, IndexState> indexes)
     {
         var skippedIndexes = indexes
-            .Where(i => !OwnsIndex(i.Key))
+            .Where(i => !OwnsIndexByName(i.Key, i.Value))
             .ToLookup(i => OwnsIndex(i.Key, i.Value.Aliases?.Keys), i => i.Key);
 
         if (skippedIndexes[true].Any())
