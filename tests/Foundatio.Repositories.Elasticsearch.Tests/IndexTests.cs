@@ -1937,6 +1937,26 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task DeleteAsync_WhenAliasPointsToUnversionedIndex_DeletesOldestAndCurrentVersion()
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new VersionedIndex(configuration, name, 3);
+        configuration.AddIndex(index);
+        configuration.AddIndex(new Configuration.Index(configuration, $"{name}-v1"));
+        string[] kept = [$"{name}-restored", $"{name}-v1", $"{name}-video"];
+        await using var _ = await CreateIndexesAsync([.. kept, $"{name}-v2", $"{name}-v2-error", $"{name}-v3"]);
+        await AddAliasesAsync($"{name}-restored", name);
+
+        // Act
+        await index.DeleteAsync();
+
+        // Assert
+        Assert.Equal(kept, await GetIndexNamesAsync(name));
+    }
+
+    [Fact]
     public async Task GetCurrentVersionAsync_WhenAliasIsMissing_IgnoresIndexesItDoesNotOwn()
     {
         // Arrange
@@ -2041,7 +2061,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     {
         // Arrange
         int requests = 0;
-        using var configuration = new IndexCompatibilityTests.StubElasticConfiguration(_ => requests++ is 0 ? (503, "{}") : (200, "{}"));
+        using var configuration = new IndexCompatibilityReaderTests.StubElasticConfiguration(_ => requests++ is 0 ? (503, "{}") : (200, "{}"));
         using var index = new VersionedIndex(configuration, "employees", 2);
 
         // Act & Assert

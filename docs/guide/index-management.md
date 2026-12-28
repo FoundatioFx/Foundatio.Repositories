@@ -1154,7 +1154,7 @@ Deleting a `DailyIndex` or `MonthlyIndex` removes the open partitions of every s
 - Indexes without a version number after `logs-v`, such as `logs-video-v1-2024.01.15`.
 - Indexes of another configured index with a longer name. If `logs-v2` is configured too, `logs-v2-v1-2024.01.15` belongs to it and is not version 2 of `logs`.
 
-Maintenance, reindexing, and mapping lookup leave the same indexes alone.
+Maintenance, reindexing, and mapping lookup leave the same indexes alone. Earlier versions added the aliases `logs` and `logs-9999.12.31` (`logs-9999.12` for a `MonthlyIndex`) to them, and upgrading doesn't remove these. If `GET logs-v*/_alias/logs` lists an index that isn't yours, remove both aliases from it, or queries on `logs` also return its documents.
 
 An index that is not configured but reads as a version, such as `logs-v2-backup`, still counts as part of a `DailyIndex` or `MonthlyIndex` named `logs` and is deleted with it. Don't use the `{name}-v{number}` prefix for anything else. A `VersionedIndex` only owns `{name}-v{number}` and its `-error` index. If you derive from `VersionedIndex` and add a suffix to the index names, set `HasMultipleIndexes = true`, or `DeleteIndexAsync($"{Name}-v*")` keeps them.
 
@@ -1178,25 +1178,19 @@ await index.ReindexAsync();
 
 ### Check Indexes Before an Elasticsearch Major Upgrade
 
-Before a major upgrade, Elasticsearch requires indexes created by an earlier major version to be reindexed, deleted, or made read-only. `GetIndexCompatibilityAsync` lists the physical indexes behind a configured index and the major version that created each one:
+Before a major upgrade, Elasticsearch requires indexes created by an earlier major version to be reindexed, deleted, or made read-only. `GetIndexCompatibilityAsync` lists the physical indexes behind the configured indexes and the major version that created each one:
 
 ```csharp
-foreach (var index in configuration.Indexes.OfType<IIndexCompatibility>())
-{
-    var physicalIndexes = await index.GetIndexCompatibilityAsync(cancellationToken);
-    if (physicalIndexes.Count is 0)
-        Console.WriteLine($"{index.Name}: no visible indexes");
-
-    foreach (var physical in physicalIndexes.Where(i => i.RequiresReindex))
-        Console.WriteLine($"{physical.Name}: created by Elasticsearch {physical.CreatedMajor}, reindex before upgrading from {physical.ServerMajor}");
-}
+var physicalIndexes = await configuration.GetIndexCompatibilityAsync(cancellationToken: cancellationToken);
+foreach (var physical in physicalIndexes.Where(i => i.RequiresReindex))
+    Console.WriteLine($"{physical.Name}: created by Elasticsearch {physical.CreatedMajor}, reindex before upgrading from {physical.ServerMajor}");
 ```
 
-The check only reads, and runs only when you call it. It sends two requests per configured index, however many partitions exist. `RequiresReindex` only compares versions, so it stays `true` for an index that you made read-only instead of reindexing it. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant. Every index that has the configured name as an alias is included too, whatever it is called, because the repository reads and writes it.
+To check only some indexes, pass them in, or call the method on a single index. The check only reads, and runs only when you call it. It sends one request per configured index plus two, however many partitions exist. `RequiresReindex` only compares versions, so it stays `true` for an index that you made read-only instead of reindexing it. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant. Every index that has the configured name as an alias is included too, whatever it is called, because the repository reads and writes it.
 
-Raising the schema version does not recreate an index in use whose name the library did not choose, such as `employees-restored` behind the alias `employees`. Recreate it with the Upgrade Assistant, or reindex it into `employees-v{version}` yourself and move the alias.
+Raising the schema version does not recreate an index in use whose name the library did not choose, such as `employees-restored` behind the alias `employees`. Reindex it into `employees-v{version}` yourself and move the alias.
 
-The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on both the configured name and the index names, such as `employees` and `employees-v*`. A denied request throws `RepositoryException` for that index; catch it inside the loop to continue with the others. For versioned and time-series indexes, Elasticsearch leaves out indexes that the credentials cannot see without reporting an error, so an empty or incomplete result can mean missing access.
+The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on both the configured name and the index names, such as `employees` and `employees-v*`. If any of these privileges is missing, the check throws a `RepositoryException` instead of returning an incomplete result.
 
 A schema version (`employees-v2`) is unrelated to the Elasticsearch version that created the index. Use the Upgrade Assistant to check indexes that Foundatio does not manage.
 
