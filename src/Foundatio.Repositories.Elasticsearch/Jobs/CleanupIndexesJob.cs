@@ -66,6 +66,7 @@ public class CleanupIndexesJob : IJob
         {
             throw new OperationCanceledException(cancellationToken);
         }
+
         sw.Stop();
 
         if (result.IsValidResponse)
