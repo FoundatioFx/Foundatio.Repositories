@@ -340,7 +340,7 @@ public sealed class VersionedTests : ElasticRepositoryTestBase
     [Fact]
     public async Task CanUseSnapshotWithScrollIdAsync()
     {
-        const int NUMBER_OF_EMPLOYEES = 100;
+        const int NUMBER_OF_EMPLOYEES = 95;
         const int PAGE_SIZE = 10;
 
         var employees = EmployeeGenerator.GenerateEmployees(NUMBER_OF_EMPLOYEES, companyId: "1");
@@ -357,7 +357,7 @@ public sealed class VersionedTests : ElasticRepositoryTestBase
         int pagedRecords = 0;
         do
         {
-            Assert.True(results.Documents.Count >= PAGE_SIZE);
+            Assert.Equal(Math.Min(PAGE_SIZE, NUMBER_OF_EMPLOYEES - pagedRecords), results.Documents.Count);
             Assert.Equal(NUMBER_OF_EMPLOYEES, results.Total);
             Assert.DoesNotContain(results.Hits, h => viewedIds.Contains(h.Id));
             viewedIds.AddRange(results.Hits.Select(h => h.Id));

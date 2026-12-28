@@ -39,6 +39,10 @@ namespace Foundatio.Repositories
             return options;
         }
 
+        /// <summary>
+        /// Continues a snapshot with the page size of its first request. <c>HasMore</c> stays true until a page has no documents,
+        /// which is also what an expired scroll id returns.
+        /// </summary>
         public static T SnapshotPagingScrollId<T>(this T options, string? scrollId) where T : ICommandOptions
         {
             if (scrollId != null)
@@ -50,6 +54,7 @@ namespace Foundatio.Repositories
             return options;
         }
 
+        /// <inheritdoc cref="SnapshotPagingScrollId{T}(T, string?)"/>
         public static T SnapshotPagingScrollId<T>(this T options, IHaveData target) where T : ICommandOptions
         {
             string scrollId = target.GetScrollId()
@@ -150,7 +155,8 @@ namespace Foundatio.Repositories.Options
 
         public static bool ShouldUseSnapshotPaging(this ICommandOptions options)
         {
-            return options.SafeGetOption<bool>(SetElasticOptionsExtensions.SnapshotPagingKey, false);
+            // SnapshotPagingLifetime also turns on snapshot paging, but with a point in time it only sets the keep-alive.
+            return options.SafeGetOption<bool>(SetElasticOptionsExtensions.SnapshotPagingKey, false) && !options.ShouldUseSearchAfterPagingPointInTime();
         }
 
         public static bool HasSnapshotScrollId(this ICommandOptions options)
