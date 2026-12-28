@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.QueryDsl;
 using Exceptionless.DateTimeExtensions;
+using Foundatio.AsyncEx;
 using Foundatio.Parsers;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
@@ -1996,6 +1999,45 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         Assert.Equal(1, removed);
         var remaining = await new IdentityWithNoCachingRepository(_configuration).GetAllAsync();
         Assert.Equal(identities.Skip(1).Select(i => i.Id).Order(), remaining.Documents.Select(i => i.Id).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PatchAllAsyncAndRemoveAllAsync_WhenBeforeQueryHandlerAddsAnId_NotifyForEveryChangedDocument(bool remove)
+    {
+        // Arrange
+        var repository = new IdentityWithNoCachingRepository(_configuration);
+        var identities = IdentityGenerator.GenerateIdentities(3);
+        await repository.AddAsync(identities, o => o.ImmediateConsistency());
+        using var handler = repository.BeforeQuery.AddHandler((_, args) =>
+        {
+            args.Query.Id(identities[1].Id);
+            return Task.CompletedTask;
+        });
+
+        var notifiedIds = new ConcurrentBag<string?>();
+        var countdownEvent = new AsyncCountdownEvent(2);
+        await _messageBus.SubscribeAsync<EntityChanged>((message, _) =>
+        {
+            if (message.ChangeType != (remove ? ChangeType.Removed : ChangeType.Saved))
+                return Task.CompletedTask;
+
+            notifiedIds.Add(message.Id);
+            countdownEvent.Signal();
+            return Task.CompletedTask;
+        }, TestCancellationToken);
+
+        // Act
+        long changed = remove
+            ? await repository.RemoveAllAsync(q => q.Id(identities[0].Id), o => o.ImmediateConsistency())
+            : await repository.PatchAllAsync(q => q.Id(identities[0].Id), new ScriptPatch("ctx._source.name = 'patched';"), o => o.ImmediateConsistency());
+
+        // Assert
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await countdownEvent.WaitAsync(cts.Token);
+        Assert.Equal(2, changed);
+        Assert.Equal(new[] { identities[0].Id, identities[1].Id }.Order(), notifiedIds.Order());
     }
 
     [Fact]
