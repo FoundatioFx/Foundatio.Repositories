@@ -24,7 +24,7 @@ public sealed class ElasticConfigurationTests(ITestOutputHelper output) : TestWi
         configuration.AddIndex(index);
         var stoppedInstance = new CacheLockProvider(cache, messageBus, timeProvider, loggerFactory: Log);
         Assert.NotNull(await stoppedInstance.TryAcquireAsync(ElasticConfiguration.ConfigureIndexesResourceName, TimeSpan.FromDays(36500), TimeSpan.Zero));
-        var started = timeProvider.GetUtcNow();
+        var startedUtc = timeProvider.GetUtcNow();
 
         // Act
         var configureTask = configuration.ConfigureIndexesAsync();
@@ -34,11 +34,12 @@ public sealed class ElasticConfigurationTests(ITestOutputHelper output) : TestWi
             timeProvider.Advance(TimeSpan.FromSeconds(1));
             await Task.Yield();
         }
+
         await configureTask;
 
         // Assert
         Assert.NotNull(index.ConfiguredUtc);
-        Assert.True(index.ConfiguredUtc - started >= TimeSpan.FromMinutes(1));
+        Assert.True(index.ConfiguredUtc - startedUtc >= TimeSpan.FromMinutes(1));
     }
 
     private sealed class RecordingIndex(IElasticConfiguration configuration) : Elasticsearch.Configuration.Index(configuration, "recording")
