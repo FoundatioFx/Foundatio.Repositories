@@ -239,7 +239,7 @@ public class MigrationManager
 
         // if migrations have never run before, RunMigrationsAsync marks highest version as completed
         MigrationState? baseline = null;
-        if (migrationStates.Count == 0 && versioned.Length > 0)
+        if (migrationStates.Count is 0 && versioned.Length > 0)
         {
             var now = _timeProvider.GetUtcNow().UtcDateTime;
             int max = versioned.Max(v => v.Migration.Version!.Value);
