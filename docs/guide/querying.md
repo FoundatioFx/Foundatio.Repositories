@@ -433,7 +433,7 @@ var results = await repository.FindAsync(
 
 The same rules apply if `id` is mapped as `text`. The repository sorts by its `keyword` sub-field, or treats `id` as unmapped
 if there isn't one. `DailyIndex` and `MonthlyIndex` only read the server mapping of indexes that the library created, so
-declare a `text` id in `ConfigureIndexMapping` when an external writer creates daily or monthly indexes.
+declare an `id` that isn't a `keyword` in `ConfigureIndexMapping` when an external writer creates daily or monthly indexes.
 
 ## Aggregations
 

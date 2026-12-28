@@ -1341,6 +1341,29 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithNumericIdMappedOnSomeIndexes_ReturnsDocumentsFromEveryIndex()
+    {
+        // Arrange
+        using var index = new NumericIdLogEventIndex(_configuration);
+        using var repository = new ExternalLogEventRepository(index);
+        string numericIndex = $"{index.Name}-1";
+        var response = await _client.Indices.CreateAsync(numericIndex, i => i.Mappings(new TypeMapping { Properties = new Properties { { "id", new LongNumberProperty() } } }), TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        await using var first = await IndexDocumentsAsync(numericIndex, [new { id = "123", value = 0 }]);
+        await using var second = await IndexDocumentsAsync($"{index.Name}-2", [new { value = 1 }]);
+        await _client.Indices.PutAliasAsync($"{index.Name}-*", index.Name, TestCancellationToken);
+
+        // Act
+        // Elasticsearch can't merge sort values of different types.
+        var results = await repository.FindAsync(q => q);
+        var paged = await repository.FindAsync(q => q, o => o.PageLimit(1).SearchAfterPaging(SearchAfterPagingMode.PointInTime));
+
+        // Assert
+        Assert.Equal([0, 1], results.Documents.Select(d => d.Value).Order());
+        Assert.Equal([0, 1], (await GetAllValuesAsync(paged)).Order());
+    }
+
+    [Fact]
     public async Task FindAsync_WithPointInTimePagingAndUnmappedId_ReturnsEveryDocumentOnce()
     {
         // Arrange
@@ -1468,6 +1491,14 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     private sealed class ExternalLogEventIndex(IElasticConfiguration configuration) : Index<LogEvent>(configuration, "external-logevents");
+
+    private sealed class NumericIdLogEventIndex(IElasticConfiguration configuration) : Index<LogEvent>(configuration, "numeric-logevents")
+    {
+        public override void ConfigureIndexMapping(TypeMappingDescriptor<LogEvent> map)
+        {
+            map.Properties(p => p.LongNumber(e => e.Id));
+        }
+    }
 
     private sealed class ExternalLogEventRepository(IIndex index) : ElasticRepositoryBase<LogEvent>(index);
 
