@@ -346,7 +346,7 @@ public class VersionedIndex : Index, IVersionedIndex
 #else
         var indices = response.Values;
 #endif
-        if (response.IsValidResponse && indices != null)
+        if (response.IsValidResponse && indices is not null)
         {
             _logger.LogRequest(response);
             return indices.Keys.Select(i => GetIndexVersion(i.ToString())).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
