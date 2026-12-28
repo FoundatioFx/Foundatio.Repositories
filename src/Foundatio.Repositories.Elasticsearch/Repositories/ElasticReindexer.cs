@@ -59,6 +59,7 @@ public class ElasticReindexer
 
     public ElasticReindexer(ElasticsearchClient client, ITextSerializer serializer, TimeProvider timeProvider, IResiliencePolicyProvider resiliencePolicyProvider, ILogger? logger = null)
     {
+        // The serializer isn't used anymore. It stays a parameter so that existing calls still compile.
         ArgumentNullException.ThrowIfNull(serializer);
 
         _client = client;
