@@ -381,6 +381,17 @@ Task-status polling during reindex (`ElasticReindexer.InternalReindexAsync`) als
 
 A reindex reporting no progress for too long is treated as stalled and abandoned (`ElasticReindexer.GetNoProgressTimeout`). This defaults to 10 minutes, but scales up when `ReindexRequestsPerSecond` is set low enough that Elasticsearch's own inter-batch pause (`ReindexBatchSize ?? 1000` ÷ `ReindexRequestsPerSecond`, ×3 safety margin) would otherwise exceed 10 minutes - so a healthy, intentionally throttled reindex isn't mistaken for a stalled one and cancelled. The scaled timeout is computed in `double` (seconds) space and clamped to `TimeSpan.MaxValue` before constructing the result - an extreme `ReindexBatchSize`/`ReindexRequestsPerSecond` combination (e.g. a huge batch size with a near-zero rate) would otherwise overflow `TimeSpan`'s ~29,247 year range and throw `OverflowException` mid-reindex, abandoning an already-started, untracked server-side task.
 
+### DeleteIndexesAsync
+
+```csharp
+await configuration.DeleteIndexesAsync();
+
+// Delete one index
+await index.DeleteAsync();
+```
+
+Elasticsearch doesn't delete an index through an alias. If the name of an `Index<T>` (`employees`) or the versioned name of a `VersionedIndex<T>` (`employees-v2`) is an alias, for example because Elastic's Upgrade Assistant renamed the index, both methods throw a `RepositoryException` and the index stays. Delete it by its physical name. An index that doesn't exist is skipped. `DailyIndex`/`MonthlyIndex` look up the physical names with the wildcard `{name}-v*` first and delete those.
+
 ## Concurrency Safety
 
 ### Reindex Locking
