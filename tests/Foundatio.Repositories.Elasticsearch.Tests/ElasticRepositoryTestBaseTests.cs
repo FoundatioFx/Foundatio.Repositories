@@ -40,7 +40,11 @@ public sealed class ElasticRepositoryTestBaseTests
     [Fact]
     public Task EnsureTestClusterAsync_WithTestCluster_Succeeds()
     {
-        return ElasticRepositoryTestBase.EnsureTestClusterAsync(CreateClient(200, ElasticRepositoryTestBase.TestClusterName));
+        // Arrange
+        var client = CreateClient(200, ElasticRepositoryTestBase.TestClusterName);
+
+        // Act & Assert
+        return ElasticRepositoryTestBase.EnsureTestClusterAsync(client);
     }
 
     private static ElasticsearchClient CreateClient(int statusCode, string clusterName, NodePool? nodes = null)
