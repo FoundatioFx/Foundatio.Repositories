@@ -405,6 +405,13 @@ public class Index : IIndex, IHaveLogger
         return IndexCompatibilityReader.ReadAsync(Configuration.Client, [this], _logger, cancellationToken);
     }
 
+    /// <summary>
+    /// Applies the naming rules of <see cref="VersionedIndex" /> to an index that implements <see cref="IIndex" /> without deriving
+    /// from this class. They also cover an index without a version, because the configured name always counts.
+    /// </summary>
+    internal static Index GetNamingRules(IIndex index) =>
+        index as Index ?? new VersionedIndex(index.Configuration, index.Name) { HasMultipleIndexes = true };
+
     internal virtual string PhysicalIndexPattern => Name;
 
     internal virtual bool IsPhysicalIndexName(string name) => String.Equals(name, Name, StringComparison.Ordinal);
