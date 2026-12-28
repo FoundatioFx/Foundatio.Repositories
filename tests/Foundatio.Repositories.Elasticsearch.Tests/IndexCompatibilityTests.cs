@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Utility;
 using Xunit;
 
@@ -79,6 +80,25 @@ public sealed class IndexCompatibilityTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(physicalName, Assert.Single(results).Name);
+    }
+
+    [Fact]
+    public async Task GetIndexCompatibilityAsync_WithConfiguration_ReturnsConfiguredOrSpecifiedIndexes()
+    {
+        // Arrange
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var versioned = new VersionedIndex<object>(configuration, _name, 2);
+        configuration.AddIndex(versioned);
+        configuration.AddIndex(new DailyIndex<object>(configuration, $"{_name}-daily"));
+        await using var _ = await CreateIndexesAsync($"{_name}-v1", $"{_name}-v2", $"{_name}-daily-v1-2024.01.15");
+
+        // Act
+        var results = await configuration.GetIndexCompatibilityAsync(cancellationToken: TestCancellationToken);
+        var specifiedResults = await configuration.GetIndexCompatibilityAsync([versioned], TestCancellationToken);
+
+        // Assert
+        Assert.Equal([$"{_name}-daily-v1-2024.01.15", $"{_name}-v1", $"{_name}-v2"], results.Select(r => r.Name).Where(n => n.StartsWith(_name)).Order(StringComparer.Ordinal));
+        Assert.Equal([$"{_name}-v1", $"{_name}-v2"], specifiedResults.Select(r => r.Name).Order(StringComparer.Ordinal));
     }
 
     [Fact]
