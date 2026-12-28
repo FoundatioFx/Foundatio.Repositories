@@ -1196,11 +1196,14 @@ To recreate a `VersionedIndex`, `DailyIndex`, or `MonthlyIndex`, raise its schem
    await configuration.ReindexAsync();
    ```
 
-4. Run the check again, and do not treat `ReindexAsync` returning as proof that every index moved. If daily or monthly partitions have different schema versions, each run moves only the oldest version, so repeat until no active partition is reported.
-5. Deal with what the check still reports. An old index is kept when the run was interrupted, or when its copy had failures or fewer documents, and failed documents are in an index ending in `-error`. Compare them with the new index before deleting them. Partitions past `MaxIndexAge` are never copied; delete them.
+4. Run the check again, and do not treat `ReindexAsync` returning as proof that every index moved. If daily or monthly partitions have different schema versions, each run moves only the oldest version, so repeat while the list gets shorter.
+5. Deal with what the check still reports. `GET employees/_alias` lists the indexes in use:
+   - **The old index still has the alias.** Don't delete it. A rejected document or an interruption stopped the copy, so the new index is incomplete. The index ending in `-error` contains only rejected documents, not those that were never copied. Delete the new index and its `-error` index, fix the mapping or the reindex script, and repeat step 3.
+   - **The new index has the alias.** The run stopped after the switch, or the new index has fewer documents. Compare both and copy what is missing before you delete the old index.
+   - **The partition is past `MaxIndexAge`.** It is never copied; delete it.
 6. Clear the repository cache, then start the application. Cached documents still have their old version, and saving one throws `VersionConflictDocumentException`.
 
-Keep `DiscardIndexesOnReindex` at its default of `true` for daily and monthly indexes, and finish step 5 before starting the application. Maintenance, which also runs in `ConfigureIndexesAsync`, can move the aliases back to an old partition that still exists.
+Keep `DiscardIndexesOnReindex` at its default of `true` for daily and monthly indexes, and finish step 5 before starting the application. Maintenance, which also runs in `ConfigureIndexesAsync`, can move the aliases back to an old partition that still exists. While another partition still has the old schema version, the next `ReindexAsync` also copies a kept old partition again and overwrites documents that were changed or deleted since.
 
 New indexes are created from `ConfigureIndex`. Settings that were changed directly on the old index are not carried over, and aliases that you added yourself lose their filter and routing.
 
