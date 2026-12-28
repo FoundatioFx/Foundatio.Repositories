@@ -320,6 +320,7 @@ public class VersionedIndex : Index, IVersionedIndex
         if (version >= 0)
             return version;
 
+        // Needed even if the alias decides below, because it logs a warning that names the renamed indexes.
         var indexes = await GetIndexesAsync().AnyContext();
 
         // Any other version is outdated, so reindexing it would add old documents to the alias.

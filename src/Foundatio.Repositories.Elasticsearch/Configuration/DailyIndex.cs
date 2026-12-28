@@ -266,7 +266,8 @@ public class DailyIndex : VersionedIndex
             if (index.CurrentVersion > Version)
                 continue;
 
-            // This older version is outdated, so reindexing it would add old documents to the alias.
+            // This older version is outdated, so reindexing it would add old documents to the alias. If the target version
+            // is current, an earlier reindex can have stopped after it moved the alias, so that partition runs again.
             if (index.CurrentVersion < 0 && await IsAnotherVersionCurrentAsync(index.DateUtc).AnyContext())
                 continue;
 
