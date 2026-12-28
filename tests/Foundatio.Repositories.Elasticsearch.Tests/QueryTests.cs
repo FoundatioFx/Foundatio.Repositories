@@ -2020,7 +2020,8 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         var countdownEvent = new AsyncCountdownEvent(2);
         await _messageBus.SubscribeAsync<EntityChanged>((message, _) =>
         {
-            if (message.ChangeType != (remove ? ChangeType.Removed : ChangeType.Saved))
+            // A delete by query also sends a message without an ID.
+            if (message.Id is null || message.ChangeType != (remove ? ChangeType.Removed : ChangeType.Saved))
                 return Task.CompletedTask;
 
             notifiedIds.Add(message.Id);
