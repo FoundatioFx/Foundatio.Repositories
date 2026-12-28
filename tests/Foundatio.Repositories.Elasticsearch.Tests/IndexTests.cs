@@ -777,6 +777,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     [InlineData(true)]
     public async Task DeleteAsync_WithClosedTimeSeriesIndex_DeletesOpenAndClosedIndexes(bool monthly)
     {
+        // Arrange
         DailyIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
         await index.DeleteAsync();
 
@@ -786,8 +787,10 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         await CloseIndexAsync(index.GetVersionedIndex(utcNow.SubtractMonths(1)));
         Assert.Equal(2, (await GetOpenAndClosedIndexesAsync(index)).Count);
 
+        // Act
         await index.DeleteAsync();
 
+        // Assert
         Assert.Empty(await GetOpenAndClosedIndexesAsync(index));
     }
 
@@ -849,6 +852,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     [InlineData(true)]
     public async Task MaintainAsync_WithClosedTimeSeriesIndexes_DeletesOnlyExpiredIndexes(bool monthly)
     {
+        // Arrange
         DailyIndex index = monthly ? new MonthlyEmployeeIndex(_configuration, 1) : new DailyEmployeeIndex(_configuration, 1);
         await index.DeleteAsync();
         await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
@@ -862,10 +866,16 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         await CloseIndexAsync(retainedIndex);
         index.MaxIndexAge = TimeSpan.FromDays(35);
 
+        // Act
         await index.MaintainAsync(includeOptionalTasks: false);
+
+        // Assert
         Assert.Equal([expiredIndex, retainedIndex], await GetOpenAndClosedIndexesAsync(index));
 
+        // Act
         await index.MaintainAsync();
+
+        // Assert
         Assert.Equal([retainedIndex], await GetOpenAndClosedIndexesAsync(index));
     }
 
