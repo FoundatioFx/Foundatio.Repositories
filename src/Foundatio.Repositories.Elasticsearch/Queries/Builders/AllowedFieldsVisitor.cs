@@ -39,7 +39,7 @@ internal sealed class AllowedFieldsVisitor : ChainableQueryVisitor
     public static void ExemptSystemExpression(IQueryBuilderContext ctx, string expressionKey)
     {
         var systemQuery = ctx.Source.SafeGetOption<IRepositoryQuery>(SystemQueryKey);
-        ctx.Data[IsSystemExpressionKey] = systemQuery?.SafeGetOption<string>(expressionKey) == ctx.Source.SafeGetOption<string>(expressionKey);
+        ctx.Data[IsSystemExpressionKey] = String.Equals(systemQuery?.SafeGetOption<string>(expressionKey), ctx.Source.SafeGetOption<string>(expressionKey));
     }
 
     /// <summary>
