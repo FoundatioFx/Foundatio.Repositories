@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Serialization.Metadata;
 
@@ -24,6 +25,7 @@ namespace Foundatio.Repositories.Serialization;
 /// <list type="number">
 ///   <item>If the value is <c>null</c>, the property is omitted.</item>
 ///   <item>If the value implements <see cref="ICollection"/>, the <c>Count</c> property is checked (O(1)).</item>
+///   <item>If the declared type implements <see cref="IReadOnlyCollection{T}"/> of a reference type, such as a <c>HashSet&lt;string&gt;</c>, and the value is a class, its <c>Count</c> is checked.</item>
 ///   <item>Otherwise, <c>GetEnumerator().MoveNext()</c> probes for emptiness (one element advance).</item>
 /// </list>
 /// </remarks>
@@ -46,23 +48,29 @@ public static class EmptyCollectionModifier
         foreach (var property in collectionProperties)
         {
             var existingPredicate = property.ShouldSerialize;
+            // IReadOnlyCollection<T> is covariant, so this is true for a collection of any reference type, such as HashSet<string>.
+            bool hasCountOfReferences = typeof(IReadOnlyCollection<object>).IsAssignableFrom(property.PropertyType);
             property.ShouldSerialize = (obj, value) =>
             {
                 if (existingPredicate is not null && !existingPredicate(obj, value))
                     return false;
 
-                return IsNonEmptyCollection(value);
+                return IsNonEmptyCollection(value, hasCountOfReferences);
             };
         }
     }
 
-    private static bool IsNonEmptyCollection(object? value)
+    private static bool IsNonEmptyCollection(object? value, bool hasCountOfReferences)
     {
         if (value is null)
             return false;
 
         if (value is ICollection collection)
             return collection.Count > 0;
+
+        // A struct keeps the enumerator: a default ArraySegment<T> has a count of 0 and throws when it is enumerated.
+        if (hasCountOfReferences && value is not ValueType && value is IReadOnlyCollection<object> references)
+            return references.Count > 0;
 
         if (value is not IEnumerable enumerable)
             return true;
