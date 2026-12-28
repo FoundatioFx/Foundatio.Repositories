@@ -189,7 +189,7 @@ public class ElasticReindexer
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the aliases have moved while this reindex waited to copy again. Another reindex may have moved them");
 
             // Copying everything again would hide this from the check of the document counts.
-            if (await GetNewIndexIdAsync(workItem).AnyContext() != newIndexId)
+            if (!String.Equals(await GetNewIndexIdAsync(workItem).AnyContext(), newIndexId))
                 throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, "the new index was deleted during the copy and created again. Delete it again, because Elasticsearch may have created it without its mappings");
         }
 
