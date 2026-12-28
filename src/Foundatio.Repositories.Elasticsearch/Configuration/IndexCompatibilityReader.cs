@@ -31,7 +31,7 @@ internal static class IndexCompatibilityReader
         {
             foreach (var (name, state) in await GetIndexStatesAsync(client, index, logger, cancellationToken).AnyContext())
             {
-                bool isInUse = name == index.Name || state.Aliases?.ContainsKey(index.Name) is true;
+                bool isInUse = String.Equals(name, index.Name) || state.Aliases?.ContainsKey(index.Name) is true;
 
                 // The Upgrade Assistant replaces an index with a renamed copy and turns the original name into an alias.
                 if (!isInUse && !index.IsPhysicalIndexName(name) && state.Aliases?.Keys.Any(alias => index.IsPhysicalIndexName(alias)) is not true)
@@ -54,7 +54,7 @@ internal static class IndexCompatibilityReader
 
     // The name finds the index in use, whatever that index is called. The pattern finds the versions and partitions.
     private static string[] GetRequestedNames(Index index) =>
-        index.PhysicalIndexPattern == index.Name ? [index.Name] : [index.Name, index.PhysicalIndexPattern];
+        String.Equals(index.PhysicalIndexPattern, index.Name) ? [index.Name] : [index.Name, index.PhysicalIndexPattern];
 
     /// <summary>
     /// Elasticsearch leaves indexes that the credentials cannot see out of a wildcard response without an error, so a missing
