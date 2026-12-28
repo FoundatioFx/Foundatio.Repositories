@@ -113,6 +113,7 @@ public class SnapshotJob : IJob
                     break;
                 }
             }
+
             sw.Stop();
 
             if (state is "SUCCESS")
