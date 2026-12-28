@@ -41,6 +41,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentNullException(nameof(bytes));
         }
+
         Unpack(bytes, out _timestamp, out _machine, out _pid, out _increment);
     }
 
@@ -60,6 +61,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentOutOfRangeException(nameof(machine), "The machine value must be between 0 and 16777215 (it must fit in 3 bytes).");
         }
+
         if ((increment & 0xff000000) != 0)
         {
             throw new ArgumentOutOfRangeException(nameof(increment), "The increment value must be between 0 and 16777215 (it must fit in 3 bytes).");
@@ -77,6 +79,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentNullException(nameof(value));
         }
+
         Unpack(Utils.ParseHexString(value), out _timestamp, out _machine, out _pid, out _increment);
     }
 
@@ -144,6 +147,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentOutOfRangeException(nameof(machine), "The machine value must be between 0 and 16777215 (it must fit in 3 bytes).");
         }
+
         if ((increment & 0xff000000) != 0)
         {
             throw new ArgumentOutOfRangeException(nameof(increment), "The increment value must be between 0 and 16777215 (it must fit in 3 bytes).");
@@ -171,6 +175,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentNullException(nameof(s));
         }
+
         if (TryParse(s, out var objectId))
         {
             return objectId;
@@ -209,10 +214,12 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentNullException(nameof(bytes));
         }
+
         if (bytes.Length != 12)
         {
             throw new ArgumentOutOfRangeException(nameof(bytes), "Byte array must be 12 bytes long.");
         }
+
         timestamp = (bytes[0] << 24) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3];
         machine = (bytes[4] << 16) + (bytes[5] << 8) + bytes[6];
         pid = (short)((bytes[7] << 8) + bytes[8]);
@@ -238,6 +245,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             throw new ArgumentOutOfRangeException(nameof(timestamp));
         }
+
         return (int)secondsSinceEpoch;
     }
 
@@ -248,16 +256,19 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
         {
             return r;
         }
+
         r = _machine.CompareTo(other._machine);
         if (r != 0)
         {
             return r;
         }
+
         r = _pid.CompareTo(other._pid);
         if (r != 0)
         {
             return r;
         }
+
         return _increment.CompareTo(other._increment);
     }
 
@@ -390,6 +401,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
                 {
                     return this;
                 }
+
                 break;
         }
 
@@ -425,6 +437,7 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
             {
                 s = "0" + s; // make length of s even
             }
+
             bytes = new byte[s.Length / 2];
             for (int i = 0; i < bytes.Length; i++)
             {
@@ -449,11 +462,13 @@ public struct ObjectId : IComparable<ObjectId>, IEquatable<ObjectId>, IConvertib
             {
                 throw new ArgumentNullException(nameof(bytes));
             }
+
             var sb = new StringBuilder(bytes.Length * 2);
             foreach (byte b in bytes)
             {
                 sb.AppendFormat("{0:x2}", b);
             }
+
             return sb.ToString();
         }
 

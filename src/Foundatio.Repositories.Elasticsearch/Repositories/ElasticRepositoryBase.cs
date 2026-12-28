@@ -593,6 +593,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (await PatchAsync(id, operation, options).AnyContext())
                     pipelineModified++;
             }
+
             return pipelineModified;
         }
 
@@ -1971,6 +1972,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                         indexOperation.IfSequenceNumber = elasticVersion.SequenceNumber;
                         indexOperation.IfPrimaryTerm = elasticVersion.PrimaryTerm;
                     }
+
                     return (IBulkOperation)indexOperation;
                 }
             }).ToList();
