@@ -2066,7 +2066,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         using var index = isDaily ? new DailyIndex(_configuration, name, version) : new VersionedIndex(_configuration, name, version);
         await using var _ = await CreateIndexesAsync(retained, renamed);
         await AddAliasesAsync(renamed, name, $"{name}{partition}", $"{name}-v2{partition}");
-        await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
+        await using var cleanup = new AsyncDisposableAction(() => DeleteWildcardIndicesAsync($"{name}-v*"));
         var indexResponse = await _client.IndexAsync(new { Name = "outdated" }, i => i.Index(retained).Refresh(Refresh.True), TestCancellationToken);
         Assert.True(indexResponse.IsValidResponse, indexResponse.DebugInformation);
 
