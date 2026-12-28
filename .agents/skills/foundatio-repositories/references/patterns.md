@@ -157,6 +157,8 @@ do
 } while (!cancellationToken.IsCancellationRequested && await results.NextPageAsync());
 ```
 
+For daily and monthly indexes, new cursors also contain the index name, because these indexes can contain the same `id`. Older cursors keep working, but servers with an older library version can't continue a new one, so don't share cursors between versions during a rollout.
+
 Works the same with `FindAsync`:
 
 ```csharp
