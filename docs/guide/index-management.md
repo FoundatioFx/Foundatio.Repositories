@@ -1188,6 +1188,8 @@ foreach (var physical in physicalIndexes.Where(i => i.RequiresReindex))
 
 To check only some indexes, pass them in, or call the method on a single index. The check only reads, and runs only when you call it. It sends one request per configured index plus two, however many partitions exist. `RequiresReindex` only compares versions, so it stays `true` for an index that you made read-only instead of reindexing it. Results include retained schema versions, expired partitions, `-error` indexes left by a failed reindex, closed and hidden indexes, and replacements that use the original index name as an alias, such as those created by Elastic's Upgrade Assistant. Every index that has the configured name as an alias is included too, whatever it is called, because the repository reads and writes it.
 
+If you implement `IIndex` yourself instead of deriving from `Index`, the check looks for the same names: `{name}`, `{name}-v{number}` and anything after that. It can't find other physical index names unless they have the configured name as an alias, so check those yourself.
+
 Raising the schema version does not recreate an index in use whose name the library did not choose, such as `employees-restored` behind the alias `employees`. Reindex it into `employees-v{version}` yourself and move the alias.
 
 The credentials need the `monitor` cluster privilege and the `view_index_metadata` privilege on both the configured name and the index names, such as `employees` and `employees-v*`. If any of these privileges is missing, the check throws a `RepositoryException` instead of returning an incomplete result.

@@ -18,7 +18,7 @@ internal static class IndexCompatibilityReader
 {
     public static async Task<IReadOnlyCollection<IndexCompatibilityInfo>> ReadAsync(ElasticsearchClient client, IEnumerable<IIndex> indexes, ILogger logger, CancellationToken cancellationToken)
     {
-        var configuredIndexes = indexes.Cast<Index>().ToList();
+        var configuredIndexes = indexes.Select(Index.GetNamingRules).ToList();
         if (configuredIndexes.Count is 0)
             return [];
 
