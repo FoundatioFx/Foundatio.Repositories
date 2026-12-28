@@ -9,7 +9,12 @@ public record ReindexWorkItem
     public required string Alias { get; init; }
     public string? Script { get; init; }
     public bool DeleteOld { get; set; }
+
+    /// <summary>
+    /// The date field that is compared with <see cref="StartUtc"/>. Changes during the reindex are found without it.
+    /// </summary>
     public string? TimestampField { get; init; }
+
     public DateTime? StartUtc { get; init; }
 
     /// <summary>

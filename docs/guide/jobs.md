@@ -228,8 +228,8 @@ public class ReindexWorkItem
     public string Alias { get; set; }
     public string Script { get; set; }        // Painless script for data transformation
     public bool DeleteOld { get; set; }       // Delete old index after successful reindex
-    public string TimestampField { get; set; } // Field for incremental reindex
-    public DateTime? StartUtc { get; set; }   // Start time for incremental reindex
+    public string TimestampField { get; set; } // Field for StartUtc
+    public DateTime? StartUtc { get; set; }   // Only copy documents changed since then
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
     public float? ReindexRequestsPerSecond { get; set; } // Throttle in docs/sec (default: unlimited)
 }
@@ -238,7 +238,7 @@ public class ReindexWorkItem
 **Features:**
 - **Automatic Lock Renewal**: The handler sets `AutoRenewLockOnProgress = true`, which automatically renews the distributed lock whenever progress is reported
 - **Progress Reporting**: Reports progress percentage and status messages during reindex
-- **Two-Pass Reindex**: Performs a second pass to catch documents modified during the first pass, while the old index [refuses writes](/guide/index-management#writes-during-the-switch). Uses `TimestampField` if available; falls back to ObjectId-based range queries if document IDs are ObjectId-format; logs a warning if neither strategy is available
+- **Catch-Up Passes**: Copies documents modified during the first pass [while writes continue](/guide/index-management#catch-up-passes). The old index only [refuses writes](/guide/index-management#writes-during-the-switch) while the last changes are copied and the aliases move
 - **Error Handling**: Failed documents are stored in an error index (`{newIndex}-error`), and an incomplete reindex [fails the work item](/guide/index-management#when-a-reindex-is-incomplete)
 - **Resilient Status Polling**: Progress is tracked by repeatedly polling the Elasticsearch task status API; failures back off exponentially with jitter (1 second, doubling up to a 30 second cap, +/-25% jitter) instead of retrying immediately, so a struggling cluster isn't hammered with repeated requests, and multiple work items failing at once don't retry in lockstep
 - **Stall Detection Scales With Throttle**: A reindex making no progress for too long is treated as stalled and abandoned. The threshold defaults to 10 minutes, but when `ReindexRequestsPerSecond` is set low enough that Elasticsearch's own inter-batch pause (`ReindexBatchSize` ÷ `ReindexRequestsPerSecond`, with a 3x safety margin) would exceed 10 minutes, the threshold extends to cover it - so a healthy, intentionally throttled reindex isn't mistaken for a stalled one
@@ -259,7 +259,6 @@ await queue.EnqueueAsync(new ReindexWorkItem
     Alias = "employees",
     Script = "ctx._source.department = ctx._source.dept; ctx._source.remove('dept');",
     DeleteOld = true,
-    TimestampField = "updatedUtc",  // Enable two-pass reindex
     ReindexBatchSize = 200,          // Lower this if large documents trip indexing pressure limits
     ReindexRequestsPerSecond = 500   // Optional: throttle to reduce load on a busy cluster
 });
@@ -294,8 +293,9 @@ The reindex process reports progress through several stages:
 |----------|-------|
 | 0% | Starting reindex |
 | 0-90% | First pass: copying documents |
-| 91% | First pass complete, blocking writes to the old index |
-| 92-96% | Second pass: catching modified documents |
+| 91% | First pass complete |
+| 92% | Catch-up passes: copying modified documents while writes continue |
+| 93-96% | Writes to the old index are refused, copying the last changes |
 | 97% | Verifying document counts, moving aliases |
 | 98% | Aliases updated |
 | 99% | Deleting old index (if configured) |

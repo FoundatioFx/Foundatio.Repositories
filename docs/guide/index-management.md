@@ -378,7 +378,7 @@ When an index's version is incremented, the actual upgrade is always these 5 ste
 1. **New Index Creation**: Creates `employees-v2` with the new mapping
 2. **Reindex Task**: Elasticsearch's reindex API copies data from v1 to v2
 3. **Script Execution**: Any reindex scripts transform data during migration
-4. **Alias Switch**: Writes to v1 are refused for a moment, the last changes are copied, and the `employees` alias is atomically switched from v1 to v2 (see [Writes During the Switch](#writes-during-the-switch))
+4. **Alias Switch**: Changes made in the meantime are copied while writes continue. Then writes to v1 are refused for a moment, the last changes are copied, and the `employees` alias is atomically switched from v1 to v2 (see [Writes During the Switch](#writes-during-the-switch))
 5. **Old Index Cleanup**: If `DiscardIndexesOnReindex` is true, v1 is deleted
 
 ```csharp
@@ -436,8 +436,8 @@ Unlike a single `VersionedIndex<T>`, a `DailyIndex` / `MonthlyIndex` is **not** 
 3. **For each partition**, runs the full sequence to completion before moving to the next:
    1. Create `audit-v2-2024.01` with the new mapping.
    2. Reindex documents from `audit-v1-2024.01` into it (first pass).
-   3. **Block writes** to `audit-v1-2024.01`. They fail with a 403 until the aliases have moved (see [Writes During the Switch](#writes-during-the-switch)).
-   4. **Second-pass catch-up** copies any documents written during the first pass (see [Second-Pass Catch-Up Strategy](#second-pass-catch-up-strategy)).
+   3. **Catch-up passes** copy the documents written in the meantime, while writes continue (see [Catch-Up Passes](#catch-up-passes)).
+   4. **Block writes** to `audit-v1-2024.01` and copy the last changes. Writes fail with a 403 until the aliases have moved (see [Writes During the Switch](#writes-during-the-switch)).
    5. **Swap aliases** — atomically remove `audit-v1-2024.01` from every alias and add `audit-v2-2024.01`. Reads and writes for that month now hit v2.
    6. **Delete `audit-v1-2024.01`** (conditional — see below).
 4. Move on to `audit-v1-2024.02`, then `audit-v1-2024.03`, and so on.
@@ -456,9 +456,9 @@ flowchart TD
     Expired -->|Yes| Loop
     Expired -->|No| Create["Create audit-v2-YYYY.MM"]
     Create --> Reindex["Reindex v1 → v2 (first pass)"]
-    Reindex --> Block["Block writes to v1"]
-    Block --> Catchup["Second-pass catch-up"]
-    Catchup --> Swap["Swap aliases:\nremove v1 partition, add v2 partition"]
+    Reindex --> Catchup["Catch-up passes\n(writes continue)"]
+    Catchup --> Block["Block writes to v1,\ncopy the last changes"]
+    Block --> Swap["Swap aliases:\nremove v1 partition, add v2 partition"]
     Swap --> Check{"DiscardIndexesOnReindex\nAND new count ≥ old count?"}
     Check -->|Yes| Delete["Delete audit-v1-YYYY.MM"]
     Check -->|No| Keep["Keep old partition\n(inspect / retry)"]
@@ -530,14 +530,14 @@ A reindex can be interrupted at any point — a deploy recycles the pod running 
 
 Writes for a period target the **unversioned dated alias** (e.g. `audit-2024.01`), so they flip when that alias is repointed:
 
-1. During the **first pass**, the dated alias still points to the old partition, so any concurrent writes for that period land in **v1**.
-2. When the first pass finishes, Elasticsearch **refuses writes** to v1, and the **second-pass catch-up** copies anything written to v1 during the first pass into v2.
+1. During the **first pass** and the **catch-up passes**, the dated alias still points to the old partition, so any concurrent writes for that period land in **v1**.
+2. When few changes are left, Elasticsearch **refuses writes** to v1, and the last changes are copied into v2.
 3. Then **every alias pointing at the old partition — the dated alias, the umbrella alias, and any windowed aliases — is repointed to the new partition in a single `UpdateAliases` call**. From that instant, new writes for that period land in **v2**.
 
 **Is there a gap?**
 
 - **No aliasing gap.** The remove-old and add-new actions are submitted together in one `UpdateAliases` request, which Elasticsearch applies **atomically**. The alias is never pointing at zero indexes (or at both), so reads and writes always resolve to exactly one partition — a read never sees nothing.
-- **Writes fail for a moment instead of getting lost.** See [Writes During the Switch](#writes-during-the-switch). Documents written to the old partition during the first pass are picked up by the second-pass catch-up, which copies every document with a timestamp (or ObjectId creation time) at or after a start time captured ~1 second before the reindex began. This is why a `TimestampField` or ObjectId-format IDs are recommended (see [Second-Pass Catch-Up Strategy](#second-pass-catch-up-strategy)) — they let the catch-up find late writes precisely.
+- **Writes fail for a moment instead of getting lost.** See [Writes During the Switch](#writes-during-the-switch). The [catch-up passes](#catch-up-passes) find documents written to the old partition by their sequence numbers, so they don't depend on timestamps or ID formats.
 
 Only the currently-reindexing period has this brief hand-off; periods not yet reached still write to v1, and periods already migrated write to v2 — all through the same unchanging dated-alias names.
 
@@ -545,7 +545,7 @@ Only the currently-reindexing period has this brief hand-off; periods not yet re
 
 Partitions are always migrated in ascending date order (`GetIndexesAsync` sorts by `DateUtc`). This is deliberate, and it matters most for exactly the append-only time-series workloads these indexes are built for (audit logs, events):
 
-- **Least write contention and near-empty catch-up.** In a time-series workload new documents land in the **current** period; older periods are effectively immutable (and writing to a period past `MaxIndexAge` throws). Migrating the old, static partitions first means their first pass captures everything and the [second-pass catch-up](#second-pass-catch-up-strategy) has little or nothing to copy. The one volatile partition — today/this month — is migrated **last**, so the short window where concurrent writes must be caught up is isolated at the very end instead of being reopened repeatedly.
+- **Least write contention and near-empty catch-up.** In a time-series workload new documents land in the **current** period; older periods are effectively immutable (and writing to a period past `MaxIndexAge` throws). Migrating the old, static partitions first means their first pass captures everything and the [catch-up passes](#catch-up-passes) have little or nothing to copy. The one volatile partition — today/this month — is migrated **last**, so the short window where concurrent writes must be caught up is isolated at the very end instead of being reopened repeatedly.
 - **Progressive, predictable disk reclamation.** Since each old partition is deleted before the next starts, disk is freed starting with your oldest data and continues steadily — helpful when the whole reason for going one-at-a-time is limited headroom.
 - **Deterministic and resumable.** The "current version" is the **lowest** version still present, and each run lists only the partitions still on that old version — already-migrated partitions are excluded automatically. So if a run is interrupted or retried, it simply resumes with the remaining old partitions in the same order, without redoing completed work. (This deterministic ordering was introduced as an index-management stability fix and has been the behavior since.)
 
@@ -1318,23 +1318,22 @@ Rejected documents are in `{newIndex}-error`. Fix the cause and run the reindex 
 
 ### Writes During the Switch
 
-At the end of a reindex, Elasticsearch refuses writes to the old index with the status 403 (`cluster_block_exception`). The reindex then copies the last changes, compares the document counts and moves the aliases. Reads keep working. Without the block, a write in this moment could be lost without an error.
+Your application can write during almost the whole reindex. At the end, Elasticsearch refuses writes to the old index with the status 403 (`cluster_block_exception`) for a moment. The reindex then copies the last changes, compares the document counts and moves the aliases. Reads keep working. Without the block, a write in this moment could be lost without an error.
 
-The more documents changed during the first pass, the longer this takes. `ReindexRequestsPerSecond` doesn't apply here. Repeat refused writes in your application, or run the reindex when few documents change.
+This is short because the [catch-up passes](#catch-up-passes) have copied the other changes before. It takes longer if your application writes faster than Elasticsearch copies. `ReindexRequestsPerSecond` doesn't apply to the last changes, but it slows down the passes before. Repeat refused writes in your application, or run the reindex when few documents change.
 
 - **If anything fails before the aliases have moved**, the old index accepts writes again.
 - **An old index that is kept** still refuses writes, because they would be missing from the new index. To go back to it, set `index.blocks.write` to `false` in its settings first.
 - **If you blocked writes to the old index yourself**, the reindex works and leaves the block alone.
-- **If the process stops during the switch**, the block stays. Run the reindex again to finish it. To allow writes sooner, set `index.blocks.write` to `false`.
+- **If the process stops during the switch**, the block stays until the reindex runs again. The next run allows writes before it copies anything. It recognizes the block by the entry `foundatio_reindex_block` in the `_meta` of the old index's mapping. Nothing runs the reindex again automatically, and another process can have to wait up to 20 minutes for the lock. To allow writes sooner, set `index.blocks.write` to `false`.
 
-### Second-Pass Catch-Up Strategy
+### Catch-Up Passes
 
-Reindexing performs a second pass after the first completes to catch documents written during the first pass. The strategy depends on the index configuration:
+After the first pass, the reindex copies the documents that were written in the meantime. It repeats this until a pass had 1,000 changes or fewer, a pass had no fewer changes than the one before, or there were five passes. Then it blocks writes and copies the last changes.
 
-1. **TimestampField available** (e.g., `IHaveDates` models): Uses a timestamp-based range query starting from the reindex start time. This is the preferred approach.
-2. **No TimestampField, ObjectId-format IDs**: Falls back to ObjectId-based range queries on the document `id` field (ObjectIds encode a timestamp). Logged at Information level.
-3. **No TimestampField, non-ObjectId IDs**: Cannot perform a second pass. Logs a Warning. If documents were added during the reindex, it stops with an error. Updates may be lost. Block writes to the old index before the reindex, or consider adding `IHaveDates` to your model or using ObjectId-format IDs.
-4. **Empty source index**: Skips the second pass entirely (nothing to catch up).
+Elasticsearch gives every write a sequence number. The passes use these numbers to find changes, so they work for all documents, whatever timestamps and IDs they have.
+
+**Deleted documents are not found.** A document that is deleted from the old index after it was copied is in the new index again. Soft deletes are changes like any other, and are copied.
 
 ### Unique Index Names
 
