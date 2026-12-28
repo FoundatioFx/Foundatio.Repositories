@@ -59,6 +59,7 @@ public class SnapshotJob : IJob
         {
             throw new OperationCanceledException(cancellationToken);
         }
+
         _logger.LogRequest(hasSnapshotRepositoryResponse);
         if (!hasSnapshotRepositoryResponse.IsValidResponse)
         {
@@ -99,6 +100,7 @@ public class SnapshotJob : IJob
                 {
                     throw new OperationCanceledException(cancellationToken);
                 }
+
                 _logger.LogRequest(response);
                 cancellationToken.ThrowIfCancellationRequested();
 
