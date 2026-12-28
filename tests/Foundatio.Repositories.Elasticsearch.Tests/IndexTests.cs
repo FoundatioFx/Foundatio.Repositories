@@ -1919,6 +1919,32 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.All(kept, i => Assert.Contains(i, warning.Message));
     }
 
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("maintain")]
+    [InlineData("maintain after startup")]
+    public async Task DailyIndex_WhenAnotherConfiguredIndexIsAViewOverItsPartitions_DeletesThem(string operation)
+    {
+        // Arrange
+        string name = $"owner-{Guid.NewGuid():N}";
+        string partition = $"{name}-v1-2024.01.15";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, name) { MaxIndexAge = TimeSpan.FromDays(1) };
+        configuration.AddIndex(index);
+        configuration.AddIndex(new Configuration.Index(configuration, $"{name}-today"));
+        await using var _ = await CreateIndexesAsync(partition);
+        await AddAliasesAsync(partition, name, $"{name}-2024.01.15", $"{name}-today");
+
+        // Act
+        if (operation is "maintain after startup")
+            await index.MaintainAsync(includeOptionalTasks: false); // Removes the alias of the expired partition.
+
+        await (operation is "delete" ? index.DeleteAsync() : index.MaintainAsync());
+
+        // Assert
+        Assert.Empty(await GetIndexNamesAsync(name));
+    }
+
     [Fact]
     public async Task DeleteAsync_WhenOtherIndexDoesNotDeriveFromIndex_KeepsItsPartitions()
     {
@@ -1977,23 +2003,22 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
     [Theory]
     [InlineData("delete", "v2")]
-    [InlineData("delete", "video")]
     [InlineData("maintain", "v2")]
-    [InlineData("maintain", "video")]
     [InlineData("reindex", "v2")]
+    [InlineData("delete", "video")]
+    [InlineData("maintain", "video")]
     [InlineData("reindex", "video")]
     public async Task DailyIndex_WhenAliasOfAnotherConfiguredIndexPointsToVersionLikeName_LeavesItAlone(string operation, string otherSuffix)
     {
         // Arrange
         string name = $"owner-{Guid.NewGuid():N}";
-        string otherName = $"{name}-{otherSuffix}";
         string restored = $"{name}-v2-restored";
         using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
         var index = new DailyIndex(configuration, name, 3);
         configuration.AddIndex(index);
-        configuration.AddIndex(new VersionedIndex(configuration, otherName));
+        configuration.AddIndex(new VersionedIndex(configuration, $"{name}-{otherSuffix}"));
         await using var _ = await CreateIndexesAsync(restored);
-        await AddAliasesAsync(restored, otherName);
+        await AddAliasesAsync(restored, $"{name}-{otherSuffix}");
         await using var cleanup = new AsyncDisposableAction(() => index.DeleteAsync());
 
         // Act
@@ -2007,7 +2032,7 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Assert
         var response = await _client.Indices.GetAsync(Indices.Parse($"{name}*"), TestCancellationToken);
         Assert.Equal([restored], response.Indices.Keys);
-        Assert.Equal([otherName], response.Indices[restored].Aliases!.Keys);
+        Assert.Equal([$"{name}-{otherSuffix}"], response.Indices[restored].Aliases!.Keys);
     }
 
     [Fact]

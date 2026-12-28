@@ -552,8 +552,10 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         Assert.Contains(Log.LogEntries, l => l.LogLevel is Microsoft.Extensions.Logging.LogLevel.Warning && l.Message.Contains(otherIndex));
     }
 
-    [Fact]
-    public async Task MaintainAsync_WhenAnExpiredRenamedPartitionHasAView_DeletesIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MaintainAsync_WhenAnExpiredRenamedPartitionHasAView_DeletesIt(bool isAfterStartup)
     {
         // Arrange
         await using var _ = DeleteIndexesOnDispose();
@@ -564,6 +566,9 @@ public sealed class RenamedIndexTests : ElasticRepositoryTestBase
         await CreatePartitionsAsync(IndexKind.Daily, 1, true, $"{_name}-2024");
 
         // Act
+        if (isAfterStartup)
+            await index.MaintainAsync(includeOptionalTasks: false); // Removes the alias of the expired partition.
+
         await index.MaintainAsync();
 
         // Assert
