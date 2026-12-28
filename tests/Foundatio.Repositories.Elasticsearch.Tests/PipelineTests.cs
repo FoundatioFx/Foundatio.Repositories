@@ -262,6 +262,31 @@ public sealed class PipelineTests : ElasticRepositoryTestBase
         Assert.Equal("OriginalCo", result.CompanyName);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialPatch_WithPipelineAndNestedObject_KeepsOtherNestedFields(bool isByQuery)
+    {
+        // Arrange
+        var employee = EmployeeGenerator.Generate(name: "Original", companyId: "1");
+        employee.Data["changed"] = "old";
+        employee.Data["other"] = "kept";
+        employee = await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+        var patch = new PartialPatch(new { data = new { changed = "new" } });
+
+        // Act
+        if (isByQuery)
+            Assert.Equal(1, await _employeeRepository.PatchAllAsync(q => q.Company("1"), patch, o => o.ImmediateConsistency()));
+        else
+            Assert.True(await _employeeRepository.PatchAsync(employee.Id, patch));
+
+        // Assert
+        var result = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(result);
+        Assert.Equal("new", result.Data["changed"]);
+        Assert.Equal("kept", result.Data["other"]);
+    }
+
     public override async ValueTask DisposeAsync()
     {
         await _client.Ingest.DeletePipelineAsync(PipelineId);

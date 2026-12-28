@@ -323,10 +323,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     var partialNode = JsonNode.Parse(partialJson);
 
                     if (sourceNode is JsonObject sourceObj && partialNode is JsonObject partialObj)
-                    {
-                        foreach (var prop in partialObj)
-                            sourceObj[prop.Key] = prop.Value?.DeepClone();
-                    }
+                        MergePartialDocument(sourceObj, partialObj);
 
                     if (sourceNode is null)
                         throw new DocumentException("Failed to parse source document JSON for partial merge.");
@@ -551,6 +548,20 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
 
         return modified;
+    }
+
+    /// <summary>
+    /// Merges nested objects field by field, as Elasticsearch does for a partial update without a pipeline.
+    /// </summary>
+    private static void MergePartialDocument(JsonObject source, JsonObject partial)
+    {
+        foreach (var property in partial)
+        {
+            if (property.Value is JsonObject partialChild && source[property.Key] is JsonObject sourceChild)
+                MergePartialDocument(sourceChild, partialChild);
+            else
+                source[property.Key] = property.Value?.DeepClone();
+        }
     }
 
     public Task<long> PatchAsync(Ids ids, IPatchOperation operation, CommandOptionsDescriptor<T>? options)
@@ -1186,10 +1197,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                                 var partialNode = JsonNode.Parse(partialJson);
 
                                 if (sourceNode is JsonObject sourceObj && partialNode is JsonObject partialObj)
-                                {
-                                    foreach (var prop in partialObj)
-                                        sourceObj[prop.Key] = prop.Value?.DeepClone();
-                                }
+                                    MergePartialDocument(sourceObj, partialObj);
 
                                 if (sourceNode is null)
                                     throw new DocumentException("Failed to parse source document JSON for partial merge.");

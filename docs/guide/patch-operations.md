@@ -98,6 +98,8 @@ await repository.PatchAsync(id, new PartialPatch(new
 }));
 ```
 
+Fields of the nested object that aren't in the patch keep their values, also when the repository has a default pipeline.
+
 ### ScriptPatch
 
 Use Elasticsearch Painless scripts for complex updates:
