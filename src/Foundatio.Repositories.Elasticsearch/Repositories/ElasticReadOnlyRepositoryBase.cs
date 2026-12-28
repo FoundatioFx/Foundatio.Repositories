@@ -218,6 +218,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                     foreach (var hit in response.Hits.Where(h => h.Document != null))
                     {
                         hits.Add(hit);
+                        // The ID may have been requested without its routing.
                         itemsToFind.Remove(new Id(hit.Id!));
                         itemsToFind.Remove(new Id(hit.Id!, hit.Routing));
                     }
