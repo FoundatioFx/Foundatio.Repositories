@@ -202,7 +202,7 @@ public class EmptyCollectionModifierTests
     [Fact]
     public void Modify_DefaultArraySegment_ThrowsAsItDoesWithoutTheModifier()
     {
-        // A default ArraySegment<T> has a count of 0 and throws when it is enumerated. Reading its count would hide that.
+        // Act & Assert: a default ArraySegment<T> has a count of 0 and throws when it is enumerated. Reading its count would hide that.
         Assert.Throws<InvalidOperationException>(() => JsonSerializer.Serialize(new Model<ArraySegment<string>>(), _options));
         Assert.Throws<InvalidOperationException>(() => JsonSerializer.Serialize(new Model<IReadOnlyList<string>> { Items = default(ArraySegment<string>) }, _options));
     }
