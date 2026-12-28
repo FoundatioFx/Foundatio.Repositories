@@ -212,10 +212,13 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         // a single attempt can miss the overlap
         for (int i = 0; i < 1000; i++)
         {
+            // Arrange
             var manager = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, Log);
 
+            // Act
             Parallel.For(0, 4, _ => manager.AddMigration<Version3Migration>());
 
+            // Assert
             Assert.Single(manager.Migrations);
         }
     }
@@ -223,8 +226,10 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
     [Fact]
     public void AddMigration_WithVersionOfAnotherMigration_Throws()
     {
+        // Arrange
         _migrationManager.AddMigration<Version3Migration>();
 
+        // Act & Assert
         Assert.Throws<ArgumentException>(() => _migrationManager.AddMigration<FailingMigration>());
     }
 

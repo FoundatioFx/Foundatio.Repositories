@@ -81,7 +81,7 @@ public class MigrationManager
         // job instances that share this manager each add their migrations, possibly at the same time
         lock (_migrations)
         {
-            if (_migrations.Any(m => m.GetType() == migrationType && m.GetId() == migration.GetId()))
+            if (_migrations.Any(m => m.GetType() == migrationType && String.Equals(m.GetId(), migration.GetId())))
                 return;
 
             var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
