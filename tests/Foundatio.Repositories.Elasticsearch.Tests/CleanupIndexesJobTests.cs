@@ -258,7 +258,7 @@ public sealed class CleanupIndexesJobTests : TestWithLoggingBase
         /// <summary>An index that is listed but no longer exists.</summary>
         public string? MissingIndex { get; init; }
 
-        public HashSet<string> RemainingIndexes => _remainingIndexes ??= IndexNames.Where(i => i != MissingIndex).ToHashSet();
+        public HashSet<string> RemainingIndexes => _remainingIndexes ??= IndexNames.Where(i => !String.Equals(i, MissingIndex)).ToHashSet();
 
         private IEnumerable<string> IndexNames => Enumerable.Range(1, IndexCount).Select(i => $"logstash-{IndexYear}.01.0{i}");
 
