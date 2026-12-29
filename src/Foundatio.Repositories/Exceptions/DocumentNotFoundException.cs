@@ -15,7 +15,7 @@ public class DocumentNotFoundException : DocumentException
     public DocumentNotFoundException(IReadOnlyList<string> ids) : base(GetMessage(ids))
     {
         Id = ids.Count is 1 ? ids[0] : null;
-        Ids = ids;
+        Ids = [.. ids];
     }
 
     /// <summary>The ID of the missing document, or <c>null</c> when several are missing. See <see cref="Ids"/>.</summary>
