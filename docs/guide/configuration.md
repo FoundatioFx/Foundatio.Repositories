@@ -382,7 +382,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 | Query Log Level | Trace | `DefaultQueryLogLevel` | `.QueryLogLevel()` |
 | Validation | true | N/A | `.SkipValidation()`, `.Validation()` |
 | Soft Deletes | ActiveOnly | N/A | `.IncludeSoftDeletes()`, `.SoftDeleteMode()` |
-| Version Check | true | N/A | `.SkipVersionCheck()` |
+| Version Check | true | N/A | `.SkipVersionCheck()`, `.RequireVersionCheck()` |
 
 ## Next Steps
 

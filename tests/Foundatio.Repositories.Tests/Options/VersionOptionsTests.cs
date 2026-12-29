@@ -30,4 +30,17 @@ public class VersionOptionsTests
         Assert.False(skipsByDefault);
         Assert.True(skipsWhenAsked);
     }
+
+    [Fact]
+    public void RequireVersionCheck_AfterSkipVersionCheck_RestoresCheckOnSameOptions()
+    {
+        // Arrange
+        var options = new CommandOptions().SkipVersionCheck();
+
+        // Act
+        options.RequireVersionCheck();
+
+        // Assert
+        Assert.False(options.ShouldSkipVersionCheck());
+    }
 }

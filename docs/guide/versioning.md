@@ -190,7 +190,7 @@ await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 ::: warning VersionCheck(bool) no longer compiles
 `VersionCheck(bool)` does the opposite of what its parameter says, so calling it is now a compiler error. Libraries that were compiled against 8.0.1 or older keep working as before. To keep the behavior of your code:
 
-- Remove `VersionCheck(false)`. It keeps the check, which is on by default. If you wanted to skip the check, use `SkipVersionCheck()`.
+- Replace `VersionCheck(false)` with `RequireVersionCheck()`. It turns the check on, also when `SkipVersionCheck()` was called on the same options before. On new options you can remove the call, because the check is on by default. If you wanted to skip the check, use `SkipVersionCheck()`.
 - Replace `VersionCheck(true)` with `SkipVersionCheck()`. It skips the check. If you wanted to check the version, remove the call.
 :::
 
