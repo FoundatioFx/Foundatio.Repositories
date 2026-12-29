@@ -1547,7 +1547,8 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         Assert.Equal(["age35"], await GetIdsAsync(alias));
         Assert.Equal(["age25", "age35"], await GetIdsAsync(version2Index.Name));
         Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
-        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains(alias) && l.Message.Contains("\"prefix\""));
+        Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains(alias) && l.Message.Contains("filter"));
+        Assert.DoesNotContain(Log.LogEntries, l => l.LogLevel >= LogLevel.Information && l.Message.Contains("prefix"));
         Assert.False((await _client.Indices.ExistsAsync(version1Index.VersionedName, cancellationToken: TestCancellationToken)).Exists);
     }
 

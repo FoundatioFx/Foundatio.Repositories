@@ -138,7 +138,11 @@ public class ElasticReindexer
                     // Add to new index, which keeps its own definition if it already has the alias
                     var newDefinition = newAliases.GetValueOrDefault(alias, oldDefinition);
                     if (oldDefinition.Count > 0 && !JsonNode.DeepEquals(newDefinition, oldDefinition))
-                        _logger.LogWarning("Alias {Alias} keeps its definition on {NewIndex}, which replaces the one on {OldIndex}: {OldDefinition}", alias, workItem.NewIndex, workItem.OldIndex, oldDefinition.ToJsonString());
+                    {
+                        // Only the names, because filters and routing can contain values such as tenant ids.
+                        var changedSettings = oldDefinition.Concat(newDefinition).Select(s => s.Key).Distinct().Where(name => !JsonNode.DeepEquals(oldDefinition[name], newDefinition[name]));
+                        _logger.LogWarning("Alias {Alias} keeps its definition on {NewIndex}, which replaces the one on {OldIndex}. Changed settings: {ChangedSettings}", alias, workItem.NewIndex, workItem.OldIndex, String.Join(", ", changedSettings));
+                    }
 
                     var definition = newDefinition.DeepClone();
                     definition["index"] = workItem.NewIndex;
