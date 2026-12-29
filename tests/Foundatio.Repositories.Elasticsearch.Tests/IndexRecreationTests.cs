@@ -96,6 +96,42 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
         await AssertRecreatedAsync(before);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("/_clone/")]
+    public async Task RecreateIndexesForMajorUpgradeAsync_WithIndexNameThatNeedsEscaping_DoesNotTouchNeighbor(string? stopBefore)
+    {
+        // Arrange. Unescaped in a request path, the name of the index is read as the name of its neighbor.
+        string name = $"{_name}%2b-v1";
+        string neighborName = $"{_name}+-v1";
+        using var configuration = CreateConfiguration();
+        configuration.AddIndex(new VersionedIndex<Employee>(configuration, $"{_name}%2b"));
+        await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+        await SendAsync(HttpMethod.Put, Uri.EscapeDataString(neighborName));
+        await SeedAsync(name);
+        await SeedAsync(neighborName);
+        await SendAsync(HttpMethod.Put, $"{Uri.EscapeDataString(neighborName)}/_doc/neighbor", "{}");
+        var before = await GetIndexesAsync(name);
+        var neighborBefore = await GetIndexesAsync(neighborName);
+        await ReportAsOldAsync(name, neighborName);
+        if (stopBefore is not null)
+        {
+            _cluster.OnRequest = request => request.Contains(stopBefore) ? Fault.ProcessKilled : Fault.None;
+            await Assert.ThrowsAsync<RepositoryException>(() => configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken));
+            Assert.Empty(await GetIndexesAsync(name));
+            Assert.Equal($"foundatio-upgrade-{name}", Assert.Single(await GetCopiesAsync()));
+            _cluster.OnRequest = null;
+        }
+
+        // Act
+        await configuration.RecreateIndexesForMajorUpgradeAsync(TestCancellationToken);
+
+        // Assert
+        await AssertRecreatedAsync(before);
+        await AssertWritableAsync(name);
+        await AssertUnchangedAndWritableAsync(neighborBefore);
+    }
+
     [Fact]
     public async Task RecreateIndexesForMajorUpgradeAsync_WhenAliasStartsLikeCopy_KeepsAlias()
     {
@@ -1142,7 +1178,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     private async Task AssertWritableAsync(params string[] names)
     {
         foreach (string name in names)
-            await SendAsync(HttpMethod.Put, $"{name}/_doc/writable", "{}");
+            await SendAsync(HttpMethod.Put, $"{Uri.EscapeDataString(name)}/_doc/writable", "{}");
     }
 
     private TestConfiguration CreateConfiguration() => new(_name, _http.BaseAddress!, _cluster, Log);
@@ -1152,7 +1188,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     /// </summary>
     private async Task SeedAsync(string name)
     {
-        await SendAsync(HttpMethod.Put, $"{name}/_settings", """{"index.refresh_interval":"-1"}""");
+        await SendAsync(HttpMethod.Put, $"{Uri.EscapeDataString(name)}/_settings", """{"index.refresh_interval":"-1"}""");
         await SendAsync(HttpMethod.Post, "_aliases", new JsonObject
         {
             ["actions"] = new JsonArray(JsonNode.Parse($$$"""{"add":{"index":"{{{name}}}","alias":"{{{name}}}-young","filter":{ "range": { "age": { "lt": 10 } } },"index_routing":"1","search_routing":"1,2","is_hidden":true,"is_write_index":true}}"""))
@@ -1165,7 +1201,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
             bulk.Append(new JsonObject { ["name"] = $"name{i}", ["age"] = i }.ToJsonString()).Append('\n');
         }
 
-        var response = await SendAsync(HttpMethod.Post, $"{name}/_bulk", bulk.ToString());
+        var response = await SendAsync(HttpMethod.Post, $"{Uri.EscapeDataString(name)}/_bulk", bulk.ToString());
         Assert.False(response["errors"]!.GetValue<bool>());
     }
 
@@ -1174,7 +1210,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     /// </summary>
     private async Task ReportAsOldAsync(params string[] names)
     {
-        var indexes = await SendAsync(HttpMethod.Get, String.Join(",", names));
+        var indexes = await SendAsync(HttpMethod.Get, String.Join(",", names.Select(Uri.EscapeDataString)));
         foreach (string name in names)
             _cluster.OldIndexIds.Add(indexes[name]!["settings"]!["index"]!["uuid"]!.GetValue<string>());
 
@@ -1184,7 +1220,7 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
     private async Task<Dictionary<string, IndexSnapshot>> GetIndexesAsync(params string[] names)
     {
         var results = new Dictionary<string, IndexSnapshot>();
-        string target = String.Join(",", names);
+        string target = String.Join(",", names.Select(Uri.EscapeDataString));
         var indexes = (await SendAsync(HttpMethod.Get, $"{target}?ignore_unavailable=true&expand_wildcards=all")).AsObject();
         if (indexes.Count is 0)
             return results;
@@ -1199,8 +1235,8 @@ public sealed class IndexRecreationTests : ElasticRepositoryTestBase
             // Elasticsearch removes this from a clone shortly after its shards start.
             settings["routing"]?["allocation"]?.AsObject().Remove("initial_recovery");
 
-            await SendAsync(HttpMethod.Post, $"{name}/_refresh");
-            var hits = (await SendAsync(HttpMethod.Get, $"{name}/_search?size=1000"))["hits"]!["hits"]!.AsArray();
+            await SendAsync(HttpMethod.Post, $"{Uri.EscapeDataString(name)}/_refresh");
+            var hits = (await SendAsync(HttpMethod.Get, $"{Uri.EscapeDataString(name)}/_search?size=1000"))["hits"]!["hits"]!.AsArray();
             var documents = new SortedSet<string>(hits.Select(h => $"{h!["_id"]} {h["_routing"]} {h["_source"]!.ToJsonString()}"), StringComparer.Ordinal);
             string definition = String.Join('\n', Sort(state["aliases"])?.ToJsonString(), Sort(state["mappings"])?.ToJsonString(), Sort(settings)?.ToJsonString());
             results.Add(name, new IndexSnapshot(name, id, definition, documents));

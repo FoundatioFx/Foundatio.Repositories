@@ -218,7 +218,7 @@ internal sealed class IndexRecreator
         _logger.LogInformation("Copying {Index} to {Copy}", name, copy);
 
         // Fails when another run is already using the copy.
-        await SendAsync(HttpMethod.POST, $"_create_from/{name}/{copy}", new JsonObject(), cancellationToken).AnyContext();
+        await SendAsync(HttpMethod.POST, $"_create_from/{Escape(name)}/{Escape(copy)}", new JsonObject(), cancellationToken).AnyContext();
 
         string runAlias = CreateRunAlias(copy);
         try
@@ -233,7 +233,7 @@ internal sealed class IndexRecreator
                 throw new RepositoryException($"Elasticsearch did not create {copy} with the definition of {name}, probably because of an index template that matches every index. Add an empty index template for {CopyPrefix}* with a higher priority and run this again.");
 
             await BlockWritesAsync(name, cancellationToken).AnyContext();
-            await SendAsync(HttpMethod.POST, $"{name}/_refresh", null, cancellationToken).AnyContext();
+            await SendAsync(HttpMethod.POST, $"{Escape(name)}/_refresh", null, cancellationToken).AnyContext();
             var before = await GetIndexAsync(name, cancellationToken).AnyContext();
             string lastChange = await GetLastChangeAsync(name, cancellationToken).AnyContext();
             await ReindexAsync(index, name, copy, schemaLock, cancellationToken).AnyContext();
@@ -266,7 +266,7 @@ internal sealed class IndexRecreator
     /// </summary>
     private async Task<bool> HasSameDefinitionAsync(string name, string copy, CancellationToken cancellationToken)
     {
-        var indexes = await SendAsync(HttpMethod.GET, $"{name},{copy}?flat_settings=true", null, cancellationToken).AnyContext();
+        var indexes = await SendAsync(HttpMethod.GET, $"{Escape(name)},{Escape(copy)}?flat_settings=true", null, cancellationToken).AnyContext();
         var original = indexes[name]!;
         var created = indexes[copy]!;
         bool hasSameSettings = created["settings"]!.AsObject().All(s => _newIndexSettings.Contains(s.Key) || JsonNode.DeepEquals(s.Value, original["settings"]![s.Key]));
@@ -279,7 +279,7 @@ internal sealed class IndexRecreator
     /// </summary>
     private async Task<string> GetLastChangeAsync(string name, CancellationToken cancellationToken)
     {
-        var stats = await SendAsync(HttpMethod.GET, $"{name}/_stats/docs?level=shards", null, cancellationToken).AnyContext();
+        var stats = await SendAsync(HttpMethod.GET, $"{Escape(name)}/_stats/docs?level=shards", null, cancellationToken).AnyContext();
         var shards = stats["indices"]![name]!["shards"]!.AsObject().OrderBy(s => s.Key, StringComparer.Ordinal);
         return String.Join(',', shards.Select(s => s.Value!.AsArray().Max(copy => copy!["seq_no"]!["max_seq_no"]!.GetValue<long>())));
     }
@@ -364,7 +364,7 @@ internal sealed class IndexRecreator
         string copy = GetCopyName(name);
         try
         {
-            var indexes = await SendAsync(HttpMethod.GET, $"{copy},{name}?ignore_unavailable=true&expand_wildcards=all", null, CancellationToken.None).AnyContext();
+            var indexes = await SendAsync(HttpMethod.GET, $"{Escape(copy)},{Escape(name)}?ignore_unavailable=true&expand_wildcards=all", null, CancellationToken.None).AnyContext();
             var copyState = indexes[copy] ?? throw new RepositoryException($"{copy} was removed by something else.");
             var clone = indexes[name] ?? await CloneAsync(copy, name, copyState["settings"]!["index"]!).AnyContext();
             string cloneAlias = clone["aliases"]!.AsObject().Select(a => a.Key).FirstOrDefault(a => IsRunAlias(copy, a))
@@ -403,7 +403,7 @@ internal sealed class IndexRecreator
 
         // Without this alias, the next run could not tell the clone from an index that an application created.
         var aliases = new JsonObject { [CreateRunAlias(copy)] = new JsonObject { ["is_hidden"] = true } };
-        await SendAsync(HttpMethod.PUT, $"{copy}/_clone/{name}?wait_for_active_shards=0", new JsonObject { ["settings"] = settings, ["aliases"] = aliases }, CancellationToken.None).AnyContext();
+        await SendAsync(HttpMethod.PUT, $"{Escape(copy)}/_clone/{Escape(name)}?wait_for_active_shards=0", new JsonObject { ["settings"] = settings, ["aliases"] = aliases }, CancellationToken.None).AnyContext();
         return await GetIndexAsync(name, CancellationToken.None).AnyContext();
     }
 
@@ -437,14 +437,14 @@ internal sealed class IndexRecreator
 
     private async Task BlockWritesAsync(string name, CancellationToken cancellationToken)
     {
-        var response = await SendAsync(HttpMethod.PUT, $"{name}/_block/write", null, cancellationToken).AnyContext();
+        var response = await SendAsync(HttpMethod.PUT, $"{Escape(name)}/_block/write", null, cancellationToken).AnyContext();
         if (response["shards_acknowledged"]?.GetValue<bool>() is not true)
             throw new RepositoryException($"Error blocking writes to {name}: not every shard confirmed the block.");
     }
 
     private Task AllowWritesAsync(string name)
     {
-        return SendAsync(HttpMethod.PUT, $"{name}/_settings", new JsonObject { ["index.blocks.write"] = null }, CancellationToken.None);
+        return SendAsync(HttpMethod.PUT, $"{Escape(name)}/_settings", new JsonObject { ["index.blocks.write"] = null }, CancellationToken.None);
     }
 
     private static bool IsWriteBlocked(JsonNode index) => index["settings"]!["index"]!["blocks"]?["write"]?.ToString() is "true";
@@ -458,7 +458,7 @@ internal sealed class IndexRecreator
         string? lastRecovery = null;
         await PollAsync($"allocate {target}", schemaLock, async () =>
         {
-            var health = await SendAsync(HttpMethod.GET, $"_cluster/health/{source},{target}?level=indices", null, cancellationToken).AnyContext();
+            var health = await SendAsync(HttpMethod.GET, $"_cluster/health/{Escape(source)},{Escape(target)}?level=indices", null, cancellationToken).AnyContext();
             var targetHealth = health["indices"]![target]!;
             string status = targetHealth["status"]!.ToString();
             if (status is "green")
@@ -490,7 +490,7 @@ internal sealed class IndexRecreator
     /// </summary>
     private async Task<string> GetRecoveryAsync(string name, CancellationToken cancellationToken)
     {
-        var response = await SendAsync(HttpMethod.GET, $"{name}/_recovery", null, cancellationToken).AnyContext();
+        var response = await SendAsync(HttpMethod.GET, $"{Escape(name)}/_recovery", null, cancellationToken).AnyContext();
         var shards = response[name]?["shards"]?.AsArray().Select(s => $"{s!["id"]}:{s["stage"]}:{s["index"]!["size"]!["recovered_in_bytes"]}:{s["translog"]!["recovered"]}") ?? [];
         return String.Join(',', shards.Order(StringComparer.Ordinal));
     }
@@ -517,13 +517,13 @@ internal sealed class IndexRecreator
 
     private async Task<JsonNode> GetIndexAsync(string name, CancellationToken cancellationToken)
     {
-        var response = await SendAsync(HttpMethod.GET, name, null, cancellationToken).AnyContext();
+        var response = await SendAsync(HttpMethod.GET, Escape(name), null, cancellationToken).AnyContext();
         return response[name] ?? throw new RepositoryException($"{name} is no longer an index.");
     }
 
     private async Task<long> GetCountAsync(string name, CancellationToken cancellationToken)
     {
-        var response = await SendAsync(HttpMethod.GET, $"{name}/_count", null, cancellationToken).AnyContext();
+        var response = await SendAsync(HttpMethod.GET, $"{Escape(name)}/_count", null, cancellationToken).AnyContext();
         return response["count"]!.GetValue<long>();
     }
 
@@ -545,6 +545,11 @@ internal sealed class IndexRecreator
         string? reason = error?["reason"]?.ToString() ?? response.Body?["_shards"]?.ToJsonString() ?? details.OriginalException?.Message;
         throw new RepositoryException($"{method} {path} failed with status {details.HttpStatusCode}: {reason}", details.OriginalException);
     }
+
+    /// <summary>
+    /// Escapes a name for a request path. Elasticsearch reads the name "employees%2b" as "employees+" otherwise.
+    /// </summary>
+    private static string Escape(string name) => Uri.EscapeDataString(name);
 
     private static string GetCopyName(string name) => CopyPrefix + name;
 
