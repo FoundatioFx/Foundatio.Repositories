@@ -623,7 +623,16 @@ public class ElasticReindexer
             lastProgress = lastCompleted;
 
             string lastMessage = $"[{workItem.NewIndex}] Total: {taskStatus?.Total:N0} Completed: {lastCompleted:N0} VersionConflicts: {taskStatus?.VersionConflicts:N0}";
-            await progressCallbackAsync(CalculateProgress(taskStatus?.Total ?? 0, lastCompleted, startProgress, endProgress), lastMessage).AnyContext();
+            try
+            {
+                await progressCallbackAsync(CalculateProgress(taskStatus?.Total ?? 0, lastCompleted, startProgress, endProgress), lastMessage).AnyContext();
+            }
+            catch (Exception)
+            {
+                // For example because the lock is lost. The copy would go on in Elasticsearch and write to the new index during the next run.
+                await TryCancelTaskAsync(result.Task, workItem.OldIndex, workItem.NewIndex).AnyContext();
+                throw;
+            }
 
             if (status.Completed)
             {
@@ -774,7 +783,7 @@ public class ElasticReindexer
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var response = await _client.Tasks.CancelAsync(c => c.TaskId(reindexTaskId), cts.Token).AnyContext();
+            var response = await _client.Tasks.CancelAsync(c => c.TaskId(reindexTaskId).WaitForCompletion(), cts.Token).AnyContext();
             if (response.IsValidResponse)
             {
                 _logger.LogRequest(response);
