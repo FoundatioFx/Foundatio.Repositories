@@ -119,8 +119,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (HasParent && id.Routing == null)
         {
             // This method handles the cache, because a query requires a cache key.
-            var result = await FindOneAsync(NewQuery().Id(id), options.Clone().Cache(false).ReadCache(false)).AnyContext();
-            if (result?.Document is not null && IsCacheEnabled && options.ShouldUseCache())
+            var query = NewQuery().Id(id);
+            var findOptions = options.Clone().Cache(false).ReadCache(false);
+            var result = await FindOneAsync(query, findOptions).AnyContext();
+            if (result?.Document is not null && IsCacheEnabled && options.ShouldUseCache() && !HasAddedProjection(query, findOptions, options))
                 await AddDocumentsToCacheAsync(result, options, options.GetConsistency(DefaultConsistency) is Consistency.Eventual).AnyContext();
 
             return result?.Document;
@@ -205,12 +207,15 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         // fallback to doing a find
         int realTimeHitCount = hits.Count;
+        bool hasAddedProjection = false;
         if (itemsToFind.Count > 0 && (HasParent || ElasticIndex.HasMultipleIndexes))
         {
             // This method handles the cache, because a query requires a cache key.
             var findOptions = options.Clone().Cache(false).ReadCache(false);
             findOptions.PageLimit(1000);
-            var response = await FindAsync(NewQuery().Id(itemsToFind.Select(id => id.Value)!), findOptions).AnyContext();
+            var query = NewQuery().Id(itemsToFind.Select(id => id.Value)!);
+            var response = await FindAsync(query, findOptions).AnyContext();
+            hasAddedProjection = HasAddedProjection(query, findOptions, options);
             do
             {
                 if (response.Hits.Count > 0)
@@ -230,7 +235,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         {
             // An eventually consistent search can return outdated documents, so without a cache key only the other ones are cached.
             bool isDirtySearch = hits.Count > realTimeHitCount && options.GetConsistency(DefaultConsistency) is Consistency.Eventual;
-            var hitsToCache = isDirtySearch && !options.HasCacheKey() ? hits.GetRange(0, realTimeHitCount) : hits;
+            var hitsToCache = hasAddedProjection || (isDirtySearch && !options.HasCacheKey()) ? hits.GetRange(0, realTimeHitCount) : hits;
 
             // Add null markers for IDs that were not found (to cache the "not found" result)
             foreach (var id in itemsToFind)
@@ -240,6 +245,18 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         }
 
         return hits.Where(h => ShouldReturnDocument(h.Document, options)).Select(h => h.Document!).ToList().AsReadOnly();
+    }
+
+    /// <summary>
+    /// Whether a <see cref="BeforeQuery"/> handler added a projection to a search of an ID read, so that it returned partial documents.
+    /// </summary>
+    private bool HasAddedProjection(IRepositoryQuery query, ICommandOptions searchOptions, ICommandOptions options)
+    {
+        // The search adds the default excludes to its query, and reads by ID leave out the same fields.
+        return query.GetIncludes().Count > 0 || query.GetExcludes().Any(f => !_defaultExcludes.Any(e => e.Value.Equals(f)))
+            || !String.IsNullOrEmpty(query.GetIncludeMask()) || !String.IsNullOrEmpty(query.GetExcludeMask())
+            || searchOptions.GetIncludes().Count > options.GetIncludes().Count || searchOptions.GetExcludes().Count > options.GetExcludes().Count
+            || searchOptions.GetIncludeMask() != options.GetIncludeMask() || searchOptions.GetExcludeMask() != options.GetExcludeMask();
     }
 
     public Task<FindResults<T>> GetAllAsync(CommandOptionsDescriptor<T>? options)

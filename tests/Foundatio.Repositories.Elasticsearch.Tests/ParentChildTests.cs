@@ -115,6 +115,34 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         Assert.Null(child);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithCacheAndProjectionFromBeforeQuery_DoesNotCachePartialChild(bool useGetByIds)
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = ChildGenerator.Default;
+        child.ChildProperty = "value";
+        await repository.AddAsync(child, o => o.ImmediateConsistency());
+
+        // Act
+        Child? partial;
+        using (repository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Include("parentId")))
+        {
+            partial = useGetByIds
+                ? Assert.Single(await repository.GetByIdsAsync(new Ids(child.Id), o => o.Cache().ImmediateConsistency()))
+                : await repository.GetByIdAsync(child.Id, o => o.Cache().ImmediateConsistency());
+        }
+        var full = await repository.GetByIdAsync(child.Id, o => o.Cache().ImmediateConsistency());
+
+        // Assert
+        Assert.NotNull(partial);
+        Assert.Null(partial.ChildProperty);
+        Assert.Equal("value", full?.ChildProperty);
+    }
+
     [Fact]
     public async Task DeletedParentWillFilterChild()
     {
