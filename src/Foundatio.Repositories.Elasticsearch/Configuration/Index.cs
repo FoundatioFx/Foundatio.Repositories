@@ -360,7 +360,8 @@ public class Index : IIndex, IHaveLogger
     private async Task DeleteIndexByNameAsync(string name)
     {
         // With ignore_unavailable, Elasticsearch skips an alias and reports success. Without it, the request fails.
-        var response = await Configuration.Client.Indices.DeleteAsync(Indices.Parse(name)).AnyContext();
+        // The status is checked below, so the client must not throw first when it is configured to throw exceptions.
+        var response = await Configuration.Client.Indices.DeleteAsync(Indices.Parse(name), d => d.RequestConfiguration(r => r.ThrowExceptions(false))).AnyContext();
         if (response.IsValidResponse || response.ApiCallDetails.HttpStatusCode is 404)
         {
             _logger.LogRequest(response);

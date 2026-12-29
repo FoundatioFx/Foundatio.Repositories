@@ -6,6 +6,10 @@ using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
 using Exceptionless.DateTimeExtensions;
+using Foundatio.Caching;
+using Foundatio.Jobs;
+using Foundatio.Messaging;
+using Foundatio.Queues;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Extensions;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
@@ -15,6 +19,7 @@ using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Utility;
 using Foundatio.Utility;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -1847,6 +1852,31 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task DeleteAsync_WhenTheClientThrowsExceptions_BehavesTheSame()
+    {
+        // Arrange
+        string name = $"alias-{Guid.NewGuid():N}";
+        using var configuration = new ThrowingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        using var index = new Elasticsearch.Configuration.Index(configuration, name);
+        string physicalIndex = $"renamed-{name}";
+
+        // Act: the index doesn't exist
+        await index.DeleteAsync();
+
+        // Arrange
+        await using AsyncDisposableAction _ = new(() => DeleteWildcardIndicesAsync(physicalIndex));
+        var createResponse = await _client.Indices.CreateAsync(physicalIndex, i => i.AddAlias(name), TestCancellationToken);
+        Assert.True(createResponse.IsValidResponse, createResponse.DebugInformation);
+
+        // Act
+        await Assert.ThrowsAsync<RepositoryException>(() => index.DeleteAsync());
+
+        // Assert
+        var existsResponse = await _client.Indices.ExistsAsync(physicalIndex, TestCancellationToken);
+        Assert.True(existsResponse.Exists);
+    }
+
+    [Fact]
     public async Task DeleteAsync_WhenOnlyTheErrorIndexExists_DeletesIt()
     {
         // Arrange
@@ -1922,5 +1952,15 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Act & Assert — VersionedEmployeeIndex uses the same "employees" alias
         var ex = Assert.Throws<ArgumentException>(() => config.AddIndex(new VersionedEmployeeIndex(config, 1)));
         Assert.Contains("employees", ex.Message);
+    }
+
+    private sealed class ThrowingElasticConfiguration(IQueue<WorkItemData> workItemQueue, ICacheClient cacheClient, IMessageBus messageBus, ILoggerFactory loggerFactory)
+        : MyAppElasticConfiguration(workItemQueue, cacheClient, messageBus, loggerFactory)
+    {
+        protected override void ConfigureSettings(ElasticsearchClientSettings settings)
+        {
+            base.ConfigureSettings(settings);
+            settings.ThrowExceptions();
+        }
     }
 }
