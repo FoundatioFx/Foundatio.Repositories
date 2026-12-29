@@ -974,6 +974,10 @@ public sealed class LogEventIndex : DailyIndex<LogEvent>
 // After 2024.04.15, this index is eligible for deletion
 ```
 
+::: warning Closed indexes are deleted too
+Earlier 8.x versions left closed indexes alone. If you keep closed indexes as archives and `MaxIndexAge` is set, the first `MaintainIndexesAsync()` run after upgrading deletes the expired ones. Set `DiscardExpiredIndexes = false` before you upgrade to keep all expired indexes.
+:::
+
 Closing an index doesn't exempt it from retention: expired indexes are deleted whether they are open or closed, and a warning names each closed index that was deleted. To protect some of them, override `DeleteOldIndexesAsync`; an override of `GetIndexesAsync` only affects open indexes. Maintenance doesn't change the aliases of closed indexes, and `ReindexAsync()` skips closed daily and monthly indexes. Reopen them first if they need the new version.
 
 ### Running Maintenance

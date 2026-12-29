@@ -873,6 +873,14 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.Equal([expiredIndex, retainedIndex], await GetOpenAndClosedIndexesAsync(index));
 
         // Act
+        index.DiscardExpiredIndexes = false;
+        await index.MaintainAsync();
+
+        // Assert
+        Assert.Equal([expiredIndex, retainedIndex], await GetOpenAndClosedIndexesAsync(index));
+
+        // Act
+        index.DiscardExpiredIndexes = true;
         await index.MaintainAsync();
 
         // Assert
