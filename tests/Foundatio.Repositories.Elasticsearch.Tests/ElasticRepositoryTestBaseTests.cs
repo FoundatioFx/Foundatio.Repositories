@@ -47,6 +47,18 @@ public sealed class ElasticRepositoryTestBaseTests
         return ElasticRepositoryTestBase.EnsureTestClusterAsync(client);
     }
 
+    [Fact]
+    public async Task EnsureReadyAsync_WithSecondClientOnOtherCluster_Throws()
+    {
+        // Arrange
+        var client = CreateClient(200, ElasticRepositoryTestBase.TestClusterName);
+        var otherClient = CreateClient(200, "docker-cluster", new SingleNodePool(new Uri("http://localhost:9201")));
+        await ElasticRepositoryTestBase.EnsureReadyAsync(client);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ElasticRepositoryTestBase.EnsureReadyAsync(otherClient));
+    }
+
     private static ElasticsearchClient CreateClient(int statusCode, string clusterName, NodePool? nodes = null)
     {
         var invoker = new InMemoryRequestInvoker(Encoding.UTF8.GetBytes($$"""{ "cluster_name": "{{clusterName}}" }"""), statusCode,

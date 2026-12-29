@@ -39,16 +39,19 @@ public abstract class ElasticRepositoryTestBase : TestWithLoggingBase
         _serializer = _configuration.Serializer;
     }
 
-    private static bool _elasticsearchReady;
     public override async ValueTask InitializeAsync()
     {
         await base.InitializeAsync();
-        if (_elasticsearchReady)
-            return;
+        await EnsureReadyAsync(_client);
+    }
 
-        await _client.WaitForReadyAsync(new CancellationTokenSource(TimeSpan.FromMinutes(1)).Token);
-        await EnsureTestClusterAsync(_client);
-        _elasticsearchReady = true;
+    /// <summary>
+    /// Checks every client, because a later one can use another cluster.
+    /// </summary>
+    internal static async Task EnsureReadyAsync(ElasticsearchClient client)
+    {
+        await client.WaitForReadyAsync(new CancellationTokenSource(TimeSpan.FromMinutes(1)).Token);
+        await EnsureTestClusterAsync(client);
     }
 
     /// <summary>
