@@ -22,7 +22,7 @@ internal sealed class AllowedFieldsVisitor : ChainableQueryVisitor
     internal const string SystemQueryKey = "@SystemQuery";
     private const string IsSystemExpressionKey = "@IsSystemExpression";
 
-    // Expressions can come from users, so don't remember every name that they make up.
+    // Expressions can come from users, so don't remember every name that they make up. Concurrent requests can exceed this by a few.
     private const int MaxWarnings = 1000;
 
     private readonly ConcurrentDictionary<string, bool> _warnings = new(StringComparer.OrdinalIgnoreCase);

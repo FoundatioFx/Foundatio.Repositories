@@ -307,7 +307,7 @@ public EmployeeIndex(IElasticConfiguration configuration) : base(configuration, 
 With `EnforceAllowedFields`, an expression that uses any other field fails with a `QueryValidationException` from `Foundatio.Repositories.Exceptions`, and its `Field` property has the name. No request is sent. An empty set, the default, allows every field.
 
 ::: warning
-Without `EnforceAllowedFields`, the lists restrict nothing: each field that is missing from a list logs one warning (up to 1,000 per index), and the expression runs. Use this to complete the lists of an existing application before you turn the switch on. The next major version turns it on by default.
+Without `EnforceAllowedFields`, the lists restrict nothing: each field that is missing from a list logs one warning (up to about 1,000 per index), and the expression runs. Use this to complete the lists of an existing application before you turn the switch on. The next major version turns it on by default.
 :::
 
 - List names as expressions write them (case is ignored, so two fields that differ only in case are both allowed). Aliases, custom fields, nested fields, and sub-fields such as `name.keyword` each need their own entry; wildcard patterns are not supported.
