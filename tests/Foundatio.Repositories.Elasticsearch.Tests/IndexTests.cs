@@ -420,8 +420,10 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
         await using AsyncDisposableAction _ = new(() => index.DeleteAsync());
         string hijriIndex = $"{index.Name}-v1-1448.04.24";
+        string implausibleIndex = $"{index.Name}-v1-1525.12.31"; // 501 years, the first one that is kept
+        string plausibleIndex = $"{index.Name}-v1-1526.01.01"; // 500 years, the last one that expires
         string expiredIndex = $"{index.Name}-v1-2026.07.05";
-        foreach (string name in new[] { hijriIndex, expiredIndex })
+        foreach (string name in new[] { hijriIndex, implausibleIndex, plausibleIndex, expiredIndex })
         {
             var createResponse = await _client.Indices.CreateAsync(name, d => d.AddAlias(index.Name, a => { }), TestCancellationToken);
             Assert.True(createResponse.IsValidResponse);
@@ -432,9 +434,8 @@ public sealed class IndexTests : ElasticRepositoryTestBase
 
         // Assert
         var remaining = await _client.Indices.GetAsync($"{index.Name}-v*", TestCancellationToken);
-        var (remainingName, state) = Assert.Single(remaining.Indices);
-        Assert.Equal(hijriIndex, remainingName.ToString());
-        Assert.Contains(index.Name, state.Aliases!.Keys);
+        Assert.Equal([hijriIndex, implausibleIndex], remaining.Indices.Keys.Select(i => i.ToString()).Order(StringComparer.Ordinal));
+        Assert.All(remaining.Indices.Values, state => Assert.Contains(index.Name, state.Aliases!.Keys));
     }
 
     [Fact]
