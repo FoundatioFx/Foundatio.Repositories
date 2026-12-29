@@ -196,6 +196,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         });
         var firstJob = new SharedManagerJob(_migrationManager, _configuration);
         var secondJob = new SharedManagerJob(_migrationManager, _configuration);
+        var repeatableMigration = _serviceProvider.GetRequiredService<RepeatableMigration>();
 
         // Act
         var firstResult = await firstJob.MigrationManager.RunMigrationsAsync(TestCancellationToken);
@@ -204,7 +205,7 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal((MigrationResult.Success, MigrationResult.Success), (firstResult, secondResult));
         Assert.Equal([typeof(Version3Migration), typeof(RepeatableMigration)], _migrationManager.Migrations.Select(m => m.GetType()));
-        Assert.Equal(1, _serviceProvider.GetRequiredService<RepeatableMigration>().Runs);
+        Assert.Equal(1, repeatableMigration.Runs);
     }
 
     [Fact]
