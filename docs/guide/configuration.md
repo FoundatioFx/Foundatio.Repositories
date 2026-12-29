@@ -74,13 +74,7 @@ Default: `false`
 
 ### BatchNotifications
 
-Batch multiple notifications together:
-
-```csharp
-BatchNotifications = true;
-```
-
-Default: `false`
+Leave this off. It doesn't batch anything yet: every changed document still gets its own message. If only some documents of a `SaveAsync` call become soft-deleted, it also sends `Saved` instead of `Removed` for them.
 
 ### NotificationDeliveryDelay
 
@@ -145,7 +139,6 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
         
         // Notifications
         NotificationsEnabled = true;
-        BatchNotifications = false;
         NotificationDeliveryDelay = TimeSpan.FromSeconds(1);
         
         // Change tracking
@@ -190,8 +183,8 @@ await repository.FindOneAsync(query, o => o.Cache("my-cache-key"));
 // Enable with key and expiration
 await repository.FindOneAsync(query, o => o.Cache("my-key", TimeSpan.FromMinutes(5)));
 
-// Set cache key separately
-await repository.FindAsync(query, o => o.CacheKey("employees-active"));
+// CacheKey alone doesn't turn caching on
+await repository.FindAsync(query, o => o.Cache().CacheKey("employees-active"));
 
 // Set expiration
 await repository.GetByIdAsync(id, o => o.CacheExpiresIn(TimeSpan.FromMinutes(30)));
@@ -219,10 +212,9 @@ await repository.SaveAsync(entity, o => o.Validation(false));
 ```csharp
 // Disable notifications for this operation
 await repository.AddAsync(entity, o => o.Notifications(false));
-
-// Enable notifications (override if disabled at repository level)
-await repository.SaveAsync(entity, o => o.Notifications(true));
 ```
+
+`Notifications(true)` can't turn them on for a repository that sets `NotificationsEnabled = false`.
 
 ### Pagination Options
 
@@ -268,9 +260,11 @@ await repository.SaveAsync(entity, o => o.SkipVersionCheck());
 // Enable original document tracking for this operation
 await repository.SaveAsync(entity, o => o.Originals(true));
 
-// Provide original documents manually
-await repository.SaveAsync(entity, o => o.AddOriginals(originalEntity));
-await repository.SaveAsync(entities, o => o.AddOriginals(originalEntities));
+// Provide the original document yourself. Ignored unless originals are on
+await repository.SaveAsync(entity, o => o.Originals().AddOriginals(originalEntity));
+
+// Pass several as IEnumerable<T>. A List<T> variable binds to the single-document overload and throws
+await repository.SaveAsync(entities, o => o.Originals().AddOriginals(originalEntities.AsEnumerable()));
 ```
 
 ### Field Selection Options
@@ -318,9 +312,7 @@ await repository.FindAsync(query, o => o.QueryLogLevel(LogLevel.Debug));
 ```csharp
 // Enable async query
 await repository.FindAsync(query, o => o.AsyncQuery());
-await repository.FindAsync(query, o => o.AsyncQuery(
-    waitTime: TimeSpan.FromSeconds(5), 
-    ttl: TimeSpan.FromHours(1)));
+await repository.FindAsync(query, o => o.AsyncQuery(waitTime: TimeSpan.FromSeconds(5)));
 
 // Get async query results by ID
 await repository.FindAsync(query, o => o.AsyncQueryId(
@@ -328,6 +320,8 @@ await repository.FindAsync(query, o => o.AsyncQueryId(
     waitTime: TimeSpan.FromSeconds(30), 
     autoDelete: true));
 ```
+
+The `ttl` parameter of `AsyncQuery` has no effect yet.
 
 ### Combining Options
 
@@ -345,26 +339,16 @@ await repository.FindAsync(
 
 ## ConfigureOptions Override
 
-Override `ConfigureOptions` to set custom defaults for all operations:
+Override `ConfigureOptions` to set custom defaults for all operations. Use the options that start with `Default`, because the others overwrite what the caller passed:
 
 ```csharp
 public class EmployeeRepository : ElasticRepositoryBase<Employee>
 {
-    private readonly string _tenantId;
+    public EmployeeRepository(EmployeeIndex index) : base(index) { }
 
-    public EmployeeRepository(EmployeeIndex index, ITenantContext tenant) : base(index)
+    protected override ICommandOptions<Employee> ConfigureOptions(ICommandOptions<Employee>? options)
     {
-        _tenantId = tenant.TenantId;
-    }
-
-    protected override ICommandOptions<Employee> ConfigureOptions(ICommandOptions<Employee> options)
-    {
-        options = base.ConfigureOptions(options);
-        
-        // Add custom defaults
-        options.DefaultCacheKey($"tenant:{_tenantId}");
-        
-        return options;
+        return base.ConfigureOptions(options).DefaultQueryLogLevel(LogLevel.Debug);
     }
 }
 ```
@@ -379,7 +363,6 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 | Max Page Limit | 10000 | `MaxPageLimit` | N/A |
 | Notifications | true (if bus) | `NotificationsEnabled` | `.Notifications()` |
 | Originals | false | `OriginalsEnabled` | `.Originals()`, `.AddOriginals()` |
-| Batch Notifications | false | `BatchNotifications` | N/A |
 | Notification Delay | null | `NotificationDeliveryDelay` | N/A |
 | Pipeline | null | `DefaultPipeline` | N/A |
 | Auto Custom Fields | false | `AutoCreateCustomFields` | N/A |

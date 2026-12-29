@@ -19,7 +19,7 @@ public enum MigrationType
 {
     Versioned,           // Run once, sequential, fails permanently on error
     VersionedAndResumable,  // Run once, sequential, auto-retry on failure
-    Repeatable           // Run after versioned migrations, can run multiple times
+    Repeatable           // Run after versioned migrations, again each time you raise Version
 }
 ```
 
@@ -27,7 +27,7 @@ public enum MigrationType
 |------|------|------------|----------|
 | `Versioned` | Once | Fails permanently | Schema changes |
 | `VersionedAndResumable` | Once | Auto-retry | Long-running migrations |
-| `Repeatable` | Multiple times | Retry | Maintenance tasks |
+| `Repeatable` | Once per `Version` | Tried 3 times, then not again until you raise `Version` | Rebuild or reseed data on demand |
 
 ## Creating Migrations
 
@@ -137,7 +137,13 @@ public class BackfillDataMigration : MigrationBase
 
 ### Repeatable Migration
 
-For tasks that should run periodically:
+For work you may want to run again. It runs once, and again each time you raise its `Version`. For periodic work, use a [job](/guide/jobs):
+
+::: warning When repeatable migrations don't run
+- The first `RunMigrationsAsync()` on a new database only records the current version and runs nothing.
+- They need at least one versioned migration. If all migrations are repeatable, none of them ever runs.
+- One that failed or was stopped by a shutdown isn't tried again at the next start. Raise its `Version`.
+:::
 
 ```csharp
 public class CleanupExpiredDataMigration : MigrationBase
@@ -150,7 +156,7 @@ public class CleanupExpiredDataMigration : MigrationBase
         MigrationType = MigrationType.Repeatable;
     }
 
-    public override int? Version => null;  // No version for repeatable
+    public override int? Version => null;  // Set a number, and raise it later, to run this again
 
     public override async Task RunAsync(MigrationContext context)
     {
@@ -202,7 +208,7 @@ public enum MigrationResult
 ```csharp
 // Register migration services
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
-services.AddSingleton<ILockProvider>(new InMemoryLockProvider());
+services.AddSingleton<ILockProvider>(sp => new CacheLockProvider(sp.GetRequiredService<ICacheClient>(), sp.GetRequiredService<IMessageBus>()));
 
 // Register migrations
 services.AddTransient<AddDepartmentFieldMigration>();
@@ -240,7 +246,7 @@ public class MigrationStartupAction : IStartupAction
     {
         _logger.LogInformation("Running migrations...");
         
-        var result = await _migrationManager.RunMigrationsAsync();
+        var result = await _migrationManager.RunMigrationsAsync(cancellationToken);
         
         if (result != MigrationResult.Success)
         {
@@ -291,9 +297,12 @@ public class LongRunningMigration : MigrationBase
         long processed = 0;
         
         await _repository.BatchProcessAsync(
-            q => q.All(),
+            q => q,
             async batch =>
             {
+                // Throw, because returning false would record the migration as completed
+                context.CancellationToken.ThrowIfCancellationRequested();
+
                 // Process batch
                 foreach (var employee in batch.Documents)
                 {
@@ -308,8 +317,7 @@ public class LongRunningMigration : MigrationBase
                 
                 context.Logger.LogInformation("Processed {Count} employees, lock renewed", processed);
                 
-                // Check for cancellation
-                return !context.CancellationToken.IsCancellationRequested;
+                return true;
             },
             o => o.PageLimit(500));
     }
@@ -411,7 +419,7 @@ public class NormalizeEmailMigration : MigrationBase
     {
         await _repository.PatchAllAsync(
             q => q.FieldHasValue(e => e.Email),
-            new ScriptPatch("ctx._source.email = ctx._source.email.toLowerCase()"));
+            new ScriptPatch("ctx._source.email = ctx._source.email.toLowerCase();"));
     }
 }
 ```
@@ -451,13 +459,15 @@ public class BackfillFullNameMigration : MigrationBase
 
 ### Data Cleanup
 
+A lookup that finds nothing doesn't prove that a document is gone: `GetByIdsAsync` leaves out documents it couldn't read, and `ExistsAsync` returns `false` when the whole index is missing. So this example only reports orphaned employees. Check the list before you delete them.
+
 ```csharp
-public class RemoveOrphanedRecordsMigration : MigrationBase
+public class ReportOrphanedRecordsMigration : MigrationBase
 {
     private readonly IEmployeeRepository _employeeRepo;
     private readonly ICompanyRepository _companyRepo;
 
-    public RemoveOrphanedRecordsMigration(
+    public ReportOrphanedRecordsMigration(
         IEmployeeRepository employeeRepo,
         ICompanyRepository companyRepo)
     {
@@ -468,25 +478,20 @@ public class RemoveOrphanedRecordsMigration : MigrationBase
 
     public override async Task RunAsync(MigrationContext context)
     {
-        // Find all company IDs
-        var companies = await _companyRepo.GetAllAsync();
-        var validCompanyIds = companies.Documents.Select(c => c.Id).ToHashSet();
-        
-        // Remove employees with invalid company IDs
+        // Report employees whose company wasn't found
         await _employeeRepo.BatchProcessAsync(
-            q => q.All(),
+            q => q.FieldHasValue(e => e.CompanyId),
             async batch =>
             {
-                var orphaned = batch.Documents
-                    .Where(e => !validCompanyIds.Contains(e.CompanyId))
-                    .ToList();
-                
-                if (orphaned.Any())
+                context.CancellationToken.ThrowIfCancellationRequested();
+
+                foreach (var employees in batch.Documents.GroupBy(e => e.CompanyId))
                 {
-                    await _employeeRepo.RemoveAsync(orphaned);
-                    _logger.LogInformation("Removed {Count} orphaned employees", orphaned.Count);
+                    // Throws if the lookup fails, which stops the migration
+                    if (!await _companyRepo.ExistsAsync(employees.Key, o => o.IncludeSoftDeletes()))
+                        context.Logger.LogWarning("Company {CompanyId} not found for employees {EmployeeIds}", employees.Key, employees.Select(e => e.Id));
                 }
-                
+
                 return true;
             });
     }
@@ -505,7 +510,7 @@ await repository.PatchAllAsync(
 
 // Bad: Always update
 await repository.PatchAllAsync(
-    q => q.All(),
+    q => q,
     new PartialPatch(new { NewField = "default" }));
 ```
 
@@ -547,7 +552,7 @@ await repository.BatchProcessAsync(query, async batch =>
 public async Task Migration_Should_Update_Department()
 {
     // Arrange
-    var employee = await _repository.AddAsync(new Employee { Name = "Test" });
+    var employee = await _repository.AddAsync(new Employee { Name = "Test" }, o => o.ImmediateConsistency());
     var lock_ = await _lockProvider.AcquireAsync("test");
     
     // Act
@@ -564,4 +569,4 @@ public async Task Migration_Should_Update_Department()
 
 - [Index Management](/guide/index-management) - Schema versioning
 - [Jobs](/guide/jobs) - Scheduled maintenance
-- [Configuration](/guide/configuration) - Migration configuration
+- [Configuration](/guide/configuration) - Repository options

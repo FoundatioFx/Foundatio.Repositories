@@ -115,7 +115,7 @@ protected override void ConfigureSettings(ElasticsearchClientSettings settings)
 | Before | After |
 |--------|-------|
 | `IPromise<IAliases> ConfigureIndexAliases(AliasesDescriptor aliases)` | `void ConfigureIndexAliases(FluentDictionaryOfNameAlias aliases)` |
-| `aliases.Alias("name")` | `aliases.Add("name", a => a)` |
+| `aliases.Alias("name")` | `aliases.Add("name")` |
 
 ## Property Mapping Syntax
 

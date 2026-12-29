@@ -186,6 +186,7 @@ public class Index : IIndex, IHaveLogger
     public ElasticMappingResolver MappingResolver => _mappingResolver.Value;
     public QueryFieldResolver? FieldResolver => _fieldResolver.Value;
 
+    /// <summary>Has no effect yet.</summary>
     public int BulkBatchSize { get; set; } = 1000;
 
     /// <summary>

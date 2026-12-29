@@ -31,6 +31,7 @@ namespace Foundatio.Repositories
         }
 
         internal const string AsyncQueryTtlKey = "@AsyncQueryTtl";
+        /// <summary>Has no effect yet. Elasticsearch keeps the results of an async query for its default time.</summary>
         public static T AsyncQueryTtl<T>(this T options, TimeSpan timeout) where T : ICommandOptions
         {
             return options.BuildOption(AsyncQueryTtlKey, timeout);

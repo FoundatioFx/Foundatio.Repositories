@@ -14,7 +14,7 @@ description: >
   references. Also use when migrating from NEST to v8. Never use raw
   ElasticsearchClient or IElasticClient directly -- always use repository
   methods.
-compatibility: ".NET 8+. Requires Elastic.Clients.Elasticsearch (v8+) or NEST (v7)."
+compatibility: "v8+: .NET 10+ and Elastic.Clients.Elasticsearch. v7: .NET 8+ and NEST."
 ---
 
 # Foundatio Repositories
