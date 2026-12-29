@@ -1045,6 +1045,44 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Theory]
+    [InlineData(91)]
+    [InlineData(92)]
+    public async Task ReindexAsync_WhenCopyingAChangeFailsAndTheWorkItemRunsAgain_CopiesEveryChange(int failingProgress)
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("changed", "original"));
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("rejected", "original"));
+        var workItem = version2Index.CreateReindexWorkItem(1) with { Script = "if (ctx._source.name == 'invalid') { throw new Exception('Random Error') }" };
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        bool isRejected = false;
+
+        // Act & Assert - the alias hasn't moved, so the work item isn't treated as done when it runs again
+        await Assert.ThrowsAsync<RepositoryException>(() => reindexer.ReindexAsync(workItem, async (progress, _) =>
+        {
+            if (progress is 91)
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("changed", "change during the copy", updatedUtc: DateTime.UtcNow));
+
+            if (progress == failingProgress && !isRejected)
+            {
+                isRejected = true;
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("rejected", "invalid", updatedUtc: DateTime.UtcNow));
+            }
+        }));
+        Assert.True(isRejected);
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+
+        // Act
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("rejected", "corrected", updatedUtc: DateTime.UtcNow));
+        await reindexer.ReindexAsync(workItem);
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("change during the copy", await GetEmployeeNameAsync(version2Index.VersionedName, "changed"));
+        Assert.Equal("corrected", await GetEmployeeNameAsync(version2Index.VersionedName, "rejected"));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ReindexAsync_WhenTheAliasUpdateHasNoValidResponse_ChecksIfItWasApplied(bool isApplied)
