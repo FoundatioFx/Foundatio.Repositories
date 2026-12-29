@@ -20,8 +20,16 @@ Run them on a schedule with `AddCronJob` from the `Foundatio.Extensions.Hosting`
 ```csharp
 // The jobs get these from dependency injection
 services.AddSingleton<IElasticConfiguration>(sp => sp.GetRequiredService<MyElasticConfiguration>());
-services.AddSingleton<ElasticsearchClient>(sp => sp.GetRequiredService<IElasticConfiguration>().Client);
-services.AddSingleton<ILockProvider>(sp => sp.GetRequiredService<IElasticConfiguration>().LockProvider);
+services.AddSingleton<ElasticsearchClient>(sp =>
+{
+    var configuration = sp.GetRequiredService<IElasticConfiguration>();
+    return configuration.Client;
+});
+services.AddSingleton<ILockProvider>(sp =>
+{
+    var configuration = sp.GetRequiredService<IElasticConfiguration>();
+    return configuration.LockProvider;
+});
 services.AddSingleton(TimeProvider.System);
 
 services.AddCronJob<MaintainIndexesJob>("0 * * * *");  // Every hour

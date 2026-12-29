@@ -38,7 +38,10 @@ services.AddSingleton<IMessageBus>(new InMemoryMessageBus());
 
 // Redis
 services.AddSingleton<IMessageBus>(sp =>
-    new RedisMessageBus(o => o.Subscriber(sp.GetRequiredService<ConnectionMultiplexer>().GetSubscriber())));
+{
+    var connection = sp.GetRequiredService<ConnectionMultiplexer>();
+    return new RedisMessageBus(o => o.Subscriber(connection.GetSubscriber()));
+});
 
 // RabbitMQ
 services.AddSingleton<IMessageBus>(sp =>
