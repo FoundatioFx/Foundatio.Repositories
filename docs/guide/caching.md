@@ -666,6 +666,8 @@ See [Required Fields](querying.md#required-fields) for full details on injection
 The repository automatically registers these as required fields:
 - `Id` (always required)
 - `CreatedUtc` (if entity implements `IHaveCreatedDate`)
+- `UpdatedUtc` (if entity implements `IHaveDates`)
+- `IsDeleted` (if entity implements `ISupportSoftDeletes`), so that ID reads can leave out soft-deleted documents
 
 ### Use Cases
 

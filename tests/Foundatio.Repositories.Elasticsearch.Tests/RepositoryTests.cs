@@ -2255,6 +2255,22 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAsync_WithActiveOnlyAndProjectionWithoutIsDeleted_KeepsSoftDeletedDocument()
+    {
+        // Arrange
+        var deleted = EmployeeGenerator.Generate();
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync(deleted, o => o.ImmediateConsistency());
+        await _cache.RemoveAllAsync();
+
+        // Act
+        await _employeeRepository.RemoveAsync(deleted.Id, o => o.Include(e => e.Name).SoftDeleteMode(SoftDeleteQueryMode.ActiveOnly));
+
+        // Assert
+        Assert.NotNull(await _employeeRepository.GetByIdAsync(deleted.Id, o => o.IncludeSoftDeletes()));
+    }
+
+    [Fact]
     public async Task PatchAsync_ScriptWithChange_ReturnsTrue()
     {
         // Arrange
