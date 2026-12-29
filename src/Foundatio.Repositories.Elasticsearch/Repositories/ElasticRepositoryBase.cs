@@ -1431,7 +1431,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 [
                     new TermQuery("_index", g.Key.Index),
                     new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(g.Select(h => h.Id!)) },
-                    .. g.Key.Routing is null ? Array.Empty<Query>() : [new TermQuery("_routing", g.Key.Routing)]
+                    g.Key.Routing is null ? new BoolQuery { MustNot = [new ExistsQuery("_routing")] } : new TermQuery("_routing", g.Key.Routing)
                 ]
             });
 
