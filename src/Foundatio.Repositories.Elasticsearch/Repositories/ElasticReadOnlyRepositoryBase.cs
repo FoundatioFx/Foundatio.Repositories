@@ -365,7 +365,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             if (callerQuery is null && systemQuery.Values.Any(o => query.Values.Contains(o.Key) && !ReferenceEquals(query.Values.Get<object>(o.Key), o.Value)))
                 callerQuery = query.Clone();
 
-            query.MergeFrom(systemQuery);
+            query.MergeFrom(systemQuery).BuildOption(AllowedFieldsVisitor.SystemQueryKey, systemQuery);
         }
 
         if (BeforeQuery is { HasHandlers: true })
@@ -380,12 +380,12 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     {
         var result = query.Clone();
         result.Values.Remove(QueryExpressionsExtensions.CallerQueryKey);
-        foreach (var option in systemQuery.Values)
+        foreach (string key in systemQuery.Values.Select(o => o.Key).Append(AllowedFieldsVisitor.SystemQueryKey))
         {
-            if (callerQuery.Values.Get<object>(option.Key) is { } value)
-                result.Values.Set(option.Key, value);
+            if (callerQuery.Values.Get<object>(key) is { } value)
+                result.Values.Set(key, value);
             else
-                result.Values.Remove(option.Key);
+                result.Values.Remove(key);
         }
 
         // The query itself still has the expressions that were not replaced, so don't parse them twice.

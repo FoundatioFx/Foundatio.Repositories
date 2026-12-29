@@ -48,6 +48,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             if (String.IsNullOrEmpty(aggregations))
                 return;
 
+            AllowedFieldsVisitor.ExemptSystemExpression(ctx, AggregationQueryExtensions.AggregationsKey);
             var result = await elasticIndex.QueryParser.BuildAggregationsAsync(aggregations, ctx).AnyContext();
             if (result is not null)
                 ctx.Search.Aggregations(result);
