@@ -29,7 +29,9 @@ public enum MigrationType
 | `VersionedAndResumable` | Once | Auto-retry | Long-running migrations |
 | `Repeatable` | Multiple times | Retry | Maintenance tasks |
 
-On a store with no migration history, the highest configured version is recorded as completed without running any versioned migrations. Repeatable migrations still run.
+On a store with no migration history, `RunMigrationsAsync` records the highest configured version as completed without running any versioned migrations, and logs a warning that lists the versions it skipped. Repeatable migrations still run.
+
+`GetMigrationStatus` never changes the store. Until that version is recorded, `NeedsMigration` is `true` even if `PendingMigrations` is empty, so check `NeedsMigration` to decide whether to run migrations.
 
 ## Creating Migrations
 

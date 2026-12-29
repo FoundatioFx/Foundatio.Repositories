@@ -66,8 +66,11 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
 
         var migrationStatus = await _migrationManager.GetMigrationStatus();
         Assert.Empty(migrationStatus.PendingMigrations);
-        Assert.False(migrationStatus.NeedsMigration);
+        Assert.True(migrationStatus.NeedsMigration);
         Assert.Equal(3, migrationStatus.CurrentVersion);
+
+        Assert.Equal(MigrationResult.Success, await _migrationManager.RunMigrationsAsync(TestCancellationToken));
+        Assert.False((await _migrationManager.GetMigrationStatus()).NeedsMigration);
 
         await _client.Indices.RefreshAsync(cancellationToken: TestCancellationToken);
 
@@ -177,6 +180,24 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.NotEqual(DateTime.MinValue, migrationState.CompletedUtc);
         Assert.Equal(1, migrationState.Version);
         Assert.Null(migrationState.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task GetMigrationStatus_OnNewStore_LeavesTheStoreUnchanged()
+    {
+        // Arrange
+        _migrationManager.AddMigration<Version3Migration>();
+        _migrationManager.AddMigration<RepeatableMigration>();
+
+        // Act
+        var status = await _migrationManager.GetMigrationStatus();
+
+        // Assert
+        Assert.True(status.NeedsMigration);
+        Assert.Equal(3, status.CurrentVersion);
+        Assert.IsType<RepeatableMigration>(Assert.Single(status.PendingMigrations).Migration);
+        await _client.Indices.RefreshAsync(cancellationToken: TestCancellationToken);
+        Assert.Equal(0, await _migrationStateRepository.CountAsync());
     }
 
     [Theory]

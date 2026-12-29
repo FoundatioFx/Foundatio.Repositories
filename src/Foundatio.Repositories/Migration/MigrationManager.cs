@@ -89,6 +89,13 @@ public class MigrationManager
 
     public ICollection<IMigration> Migrations => _migrations;
 
+    /// <summary>
+    /// Runs pending migrations while holding the migration lock.
+    /// </summary>
+    /// <remarks>
+    /// On a store with no migration history, the highest version is recorded as completed without running any versioned
+    /// migrations, and a warning lists the versions that weren't run. Repeatable migrations still run.
+    /// </remarks>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
         if (Migrations.Count == 0)
@@ -101,6 +108,9 @@ public class MigrationManager
         try
         {
             var migrationStatus = await GetMigrationStatus().AnyContext();
+            if (migrationStatus.Baseline is not null)
+                await SaveBaselineAsync(migrationStatus.Baseline).AnyContext();
+
             if (!migrationStatus.NeedsMigration)
                 return MigrationResult.Success;
 
@@ -159,6 +169,14 @@ public class MigrationManager
         return MigrationResult.Success;
     }
 
+    private async Task SaveBaselineAsync(MigrationState baseline)
+    {
+        await _migrationStatusRepository.SaveAsync(baseline).AnyContext();
+
+        var versions = Migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue).Select(m => m.Version).Order();
+        _logger.LogWarning("No migration history was found, so version {Version} was recorded as completed without running these versions: {SkippedVersions}. This is expected on a new store, but a store that already has data may need them.", baseline.Version, String.Join(", ", versions));
+    }
+
     private Task MarkMigrationStartedAsync(MigrationInfo info)
     {
         _logger.LogInformation("Starting migration {Id}...", info.Migration.GetId());
@@ -191,6 +209,13 @@ public class MigrationManager
         _logger.LogInformation("Completed migration {Id}", info.State.Id);
     }
 
+    /// <summary>
+    /// Gets the current version and the pending migrations without changing the store.
+    /// </summary>
+    /// <remarks>
+    /// On a store with no migration history, <see cref="MigrationStatus.CurrentVersion"/> is the highest version, which
+    /// <see cref="RunMigrationsAsync"/> will record as completed. Until then, <see cref="MigrationStatus.NeedsMigration"/> is <c>true</c>.
+    /// </remarks>
     public async Task<MigrationStatus> GetMigrationStatus()
     {
         var migrations = Migrations.OrderBy(m => m.Version).ToList();
@@ -212,12 +237,13 @@ public class MigrationManager
 
         var versioned = migrationInfos.Where(i => i.Migration.MigrationType != MigrationType.Repeatable && i.Migration.Version.HasValue).ToArray();
 
-        // if migrations have never run before, mark highest version as completed
+        // if migrations have never run before, RunMigrationsAsync marks highest version as completed
+        MigrationState? baseline = null;
         if (migrationStates.Count is 0 && versioned.Length > 0)
         {
             var now = _timeProvider.GetUtcNow().UtcDateTime;
             int max = versioned.Max(v => v.Migration.Version!.Value);
-            var state = new MigrationState
+            baseline = new MigrationState
             {
                 Id = max.ToString(),
                 Version = max,
@@ -226,8 +252,7 @@ public class MigrationManager
                 CompletedUtc = now
             };
 
-            await _migrationStatusRepository.SaveAsync(state).AnyContext();
-            migrationStates.Add(state);
+            migrationStates.Add(baseline);
         }
 
         var completedVersionedMigrations = migrationStates.Where(i => i.MigrationType != MigrationType.Repeatable && i.CompletedUtc.HasValue).ToList();
@@ -241,7 +266,7 @@ public class MigrationManager
         // repeatable migrations that haven't run or have a newer version
         pendingMigrations.AddRange(migrationInfos.Where(i => i.Migration.MigrationType == MigrationType.Repeatable && (i.State == null || i.State.Version < i.Migration.Version)));
 
-        return new MigrationStatus(pendingMigrations, currentVersion);
+        return new MigrationStatus(pendingMigrations, currentVersion) { Baseline = baseline };
     }
 
     private IEnumerable<Type> GetDerivedTypes<TAction>(IList<Assembly>? assemblies = null)
@@ -292,6 +317,16 @@ public class MigrationStatus
 
     public IReadOnlyCollection<MigrationInfo> PendingMigrations { get; }
     public int CurrentVersion { get; }
-    public bool NeedsMigration => PendingMigrations.Count > 0;
+
+    /// <summary>
+    /// Whether <see cref="MigrationManager.RunMigrationsAsync"/> needs to be called. This is also <c>true</c> with no
+    /// pending migrations on a store that has no migration history, because the current version isn't recorded yet.
+    /// </summary>
+    public bool NeedsMigration => PendingMigrations.Count > 0 || Baseline is not null;
     public bool RequiresOffline => PendingMigrations.Any(m => m.Migration.RequiresOffline);
+
+    /// <summary>
+    /// The state to record on a store that has no migration history.
+    /// </summary>
+    internal MigrationState? Baseline { get; init; }
 }
