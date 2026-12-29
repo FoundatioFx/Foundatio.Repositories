@@ -1334,7 +1334,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
         int maxRetries = options.GetRetryCount();
-        int attempt = 0;
+        long attempt = 0; // An int could not exceed a budget of Int32.MaxValue and would overflow.
         long totalDeleted = 0;
         long lastConflicts;
 
