@@ -287,6 +287,49 @@ public sealed class PipelineTests : ElasticRepositoryTestBase
         Assert.Equal("kept", result.Data["other"]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialPatch_WithArrayAndNull_StoresSameJsonWithAndWithoutPipeline(bool isByQuery)
+    {
+        // Arrange
+        var patch = new PartialPatch(new Dictionary<string, object?>
+        {
+            ["companyName"] = null,
+            ["data"] = new Dictionary<string, object?> { ["cleared"] = null, ["list"] = new[] { "c" } }
+        });
+
+        async Task<JsonObject> PatchAndGetStoredAsync(ElasticRepositoryBase<Employee> repository, string companyId)
+        {
+            var employee = EmployeeGenerator.Generate(name: "original", companyId: companyId, companyName: "OriginalCo");
+            employee.Data["cleared"] = "old";
+            employee.Data["list"] = new[] { "a", "b" };
+            employee.Data["other"] = "kept";
+            employee = await repository.AddAsync(employee, o => o.ImmediateConsistency());
+
+            if (isByQuery)
+                Assert.Equal(1, await repository.PatchAllAsync(q => q.Company(companyId), patch, o => o.ImmediateConsistency()));
+            else
+                Assert.True(await repository.PatchAsync(employee.Id, patch));
+
+            var response = await _client.GetAsync<JsonObject>(_configuration.Employees.Name, employee.Id, TestCancellationToken);
+            Assert.NotNull(response.Source);
+            return response.Source;
+        }
+
+        // Act
+        var withPipeline = await PatchAndGetStoredAsync(_employeeRepository, "1");
+        var withoutPipeline = await PatchAndGetStoredAsync(new EmployeeRepository(_configuration), "2");
+
+        // Assert
+        foreach (var stored in new[] { withPipeline, withoutPipeline })
+        {
+            Assert.True(stored.TryGetPropertyValue("companyName", out var companyName));
+            Assert.Null(companyName);
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"cleared":null,"list":["c"],"other":"kept"}"""), stored["data"]), stored.ToJsonString());
+        }
+    }
+
     public override async ValueTask DisposeAsync()
     {
         await _client.Ingest.DeletePipelineAsync(PipelineId);
