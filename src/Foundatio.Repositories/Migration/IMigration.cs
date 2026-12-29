@@ -56,7 +56,8 @@ public class MigrationContext
     public ILogger Logger { get; }
 
     /// <summary>
-    /// Cancelled when the run is cancelled or the migration lock is lost. Work done after losing the lock is not recorded.
+    /// Cancelled when the migration lock is lost, after which nothing is recorded. Also cancelled when the run is cancelled, except
+    /// for <see cref="MigrationType.Versioned">Versioned</see> migrations, which can't be resumed and have to finish.
     /// </summary>
     public CancellationToken CancellationToken { get; }
 }
