@@ -199,7 +199,11 @@ Only one runner can hold the migration lock. A second runner returns `UnableToAc
 
 ```csharp
 // MyElasticConfiguration adds the index with AddIndex(Migrations = new MigrationIndex(this))
-services.AddSingleton<MigrationIndex>(sp => sp.GetRequiredService<MyElasticConfiguration>().Migrations);
+services.AddSingleton<MigrationIndex>(sp =>
+{
+    var configuration = sp.GetRequiredService<MyElasticConfiguration>();
+    return configuration.Migrations;
+});
 services.AddSingleton<IMigrationStateRepository, MigrationStateRepository>();
 
 // Use a cache client and message bus that all instances share, such as Redis, when you run more than one

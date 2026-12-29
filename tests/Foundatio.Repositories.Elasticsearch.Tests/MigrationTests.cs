@@ -451,9 +451,10 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
             .AddScoped<MigrationManager>()
             .BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         await using var scope = serviceProvider.CreateAsyncScope();
+        var migrationManager = scope.ServiceProvider.GetRequiredService<MigrationManager>();
 
         // Act
-        var result = await scope.ServiceProvider.GetRequiredService<MigrationManager>().RunMigrationsAsync(TestCancellationToken);
+        var result = await migrationManager.RunMigrationsAsync(TestCancellationToken);
 
         // Assert
         Assert.Equal(MigrationResult.Success, result);
