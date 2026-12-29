@@ -371,6 +371,23 @@ if (existsResponse.Exists)
 }
 ```
 
+## Waiting for Tasks and Snapshots
+
+`ElasticUtility` starts and waits for work outside of a job. Check the returned value, because these methods return `false` when the work ended without success:
+
+```csharp
+var utility = new ElasticUtility(client, logger);
+
+if (!await utility.WaitForTaskAsync(taskId))
+    logger.LogError("Task {TaskId} did not succeed", taskId);
+
+if (!await utility.CreateSnapshotAsync(new CreateSnapshotOptions { Repository = "backups", Name = "before-upgrade" }))
+    logger.LogError("The snapshot did not succeed");
+```
+
+- `WaitForTaskAsync` returns `true` only when the task succeeded. A completed task returns `false` when it ended with an error, was canceled, or reported failures for single documents. It also returns `false` when the task doesn't complete within `maxWaitTime`, which is five minutes by default. `GET _tasks/{id}` shows what happened.
+- `CreateSnapshotAsync` returns `true` only when the snapshot that it created ends as `SUCCESS`. It returns `false` when the snapshot can't be created, ends as `PARTIAL` or `FAILED`, is gone before it ends, or doesn't end within two hours. The snapshot can still be running after those two hours. The method throws a `RepositoryException` when the repository doesn't exist, or when other snapshots are still running after 30 minutes. The two-hour limit is separate from the one-hour limit of `SnapshotJob`.
+
 ## Running Jobs
 
 ### Manual Execution
