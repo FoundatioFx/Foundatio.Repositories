@@ -20,6 +20,9 @@ public struct ElasticDocumentVersion : IEquatable<ElasticDocumentVersion>, IComp
 
     public override string ToString() => $"{PrimaryTerm}:{SequenceNumber}";
 
+    /// <summary>
+    /// Also accepts a string or an <see cref="IVersioned"/> document. A string is parsed first, so one that isn't a version equals an empty version.
+    /// </summary>
     public override bool Equals(object? obj)
     {
         if (obj is ElasticDocumentVersion version)
