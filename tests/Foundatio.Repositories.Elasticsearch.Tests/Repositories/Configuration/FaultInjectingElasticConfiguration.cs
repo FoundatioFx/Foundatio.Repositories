@@ -67,7 +67,7 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
         where TResponse : TransportResponse, new()
     {
         var response = await GetInvoker(endpoint).RequestAsync<TResponse>(endpoint, boundConfiguration, postData, cancellationToken);
-        if (_droppedResponses.TryPeek(out var dropped) && endpoint.Method == dropped.Method && endpoint.Uri.AbsolutePath.Contains(dropped.Path, StringComparison.Ordinal) && _droppedResponses.TryDequeue(out _))
+        if (TryTake(_droppedResponses, dropped => endpoint.Method == dropped.Method && endpoint.Uri.AbsolutePath.Contains(dropped.Path, StringComparison.Ordinal), out _))
             throw new IOException("The response ended prematurely.");
 
         return response;
@@ -77,10 +77,19 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     {
         string path = endpoint.Uri.AbsolutePath;
         _requests.Enqueue((endpoint.Method, path));
-        if (!_responses.TryPeek(out var response) || endpoint.Method != response.Method || !path.Contains(response.Path, StringComparison.Ordinal) || !_responses.TryDequeue(out response))
+        if (!TryTake(_responses, r => endpoint.Method == r.Method && path.Contains(r.Path, StringComparison.Ordinal), out var response))
             return _inner;
 
         return new InMemoryRequestInvoker(Encoding.UTF8.GetBytes(response.Body), response.StatusCode, exception: null, contentType: "application/json", headers: _headers);
+    }
+
+    /// <summary>Takes the next fault if it matches. Checking and taking is one step, so a concurrent request can't take a fault meant for another path.</summary>
+    private static bool TryTake<T>(ConcurrentQueue<T> faults, Func<T, bool> matches, out T? fault)
+    {
+        lock (faults)
+        {
+            return faults.TryPeek(out fault) && matches(fault) && faults.TryDequeue(out fault);
+        }
     }
 
     public void Dispose() => ((IDisposable)_inner).Dispose();
