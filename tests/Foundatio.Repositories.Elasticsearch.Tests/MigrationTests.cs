@@ -235,8 +235,10 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.Throws<ArgumentException>(() => _migrationManager.AddMigration<FailingMigration>());
     }
 
-    [Fact]
-    public async Task RunMigrationsAsync_WhileAnotherRunnerScansForMigrations_RunsAllOfThemInOrder()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_WhileMigrationsAreBeingAdded_RunsAllOfThemInOrder(bool addedExplicitly)
     {
         // Arrange
         await _migrationStateRepository.AddAsync(new MigrationState
@@ -251,7 +253,13 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         var manager = new MigrationManager(services, _migrationStateRepository, _lockProvider, Log);
 
         // Act
-        var firstRun = Task.Run(() => manager.RunMigrationsAsync(TestCancellationToken), TestCancellationToken);
+        var firstRun = Task.Run(async () =>
+        {
+            if (addedExplicitly)
+                manager.AddMigrationsFromAssembly<Version1Migration>();
+            else
+                await manager.RunMigrationsAsync(TestCancellationToken);
+        }, TestCancellationToken);
         await services.Paused.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
         var secondRun = Task.Run(() => manager.RunMigrationsAsync(TestCancellationToken), TestCancellationToken);
         await Task.WhenAny(secondRun, Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken));
@@ -261,6 +269,34 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         // Assert
         Assert.NotNull((await _migrationStateRepository.GetByIdAsync("2"))?.CompletedUtc);
         Assert.NotNull((await _migrationStateRepository.GetByIdAsync("3"))?.CompletedUtc);
+    }
+
+    [Fact]
+    public async Task GetMigrationStatus_WhileMigrationsAreBeingAdded_IncludesAllOfThem()
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        using var services = new PausingServiceProvider();
+        var manager = new MigrationManager(services, _migrationStateRepository, _lockProvider, Log);
+
+        // Act
+        var adding = Task.Run(() => manager.AddMigrationsFromAssembly<Version1Migration>(), TestCancellationToken);
+        await services.Paused.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+        var reading = Task.Run(manager.GetMigrationStatus, TestCancellationToken);
+        await Task.WhenAny(reading, Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken));
+        services.Resume.Set();
+        await adding;
+        var status = await reading;
+
+        // Assert
+        Assert.Equal([2, 3], status.PendingMigrations.Select(m => m.Migration.Version));
     }
 
     /// <summary>

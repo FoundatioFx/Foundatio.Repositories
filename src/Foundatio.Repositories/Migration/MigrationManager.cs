@@ -94,8 +94,12 @@ public class MigrationManager
 
     public void AddMigration(IEnumerable<Type> migrationTypes)
     {
-        foreach (var migrationType in migrationTypes)
-            AddMigration(migrationType);
+        // a run or status read waits until all of them are added
+        lock (_migrations)
+        {
+            foreach (var migrationType in migrationTypes)
+                AddMigration(migrationType);
+        }
     }
 
     public ICollection<IMigration> Migrations => _migrations;
@@ -208,7 +212,12 @@ public class MigrationManager
 
     public async Task<MigrationStatus> GetMigrationStatus()
     {
-        var migrations = Migrations.OrderBy(m => m.Version).ToList();
+        List<IMigration> migrations;
+        lock (_migrations)
+        {
+            migrations = Migrations.OrderBy(m => m.Version).ToList();
+        }
+
         string[] migrationIds = migrations.Select(m => m.GetId()!).ToArray();
 
         // get by id to ensure latest document versions

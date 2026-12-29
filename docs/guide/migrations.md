@@ -185,6 +185,8 @@ var result = await manager.RunMigrationsAsync();
 Console.WriteLine($"Success: {result == MigrationResult.Success}");
 ```
 
+Add all migrations before you run them or read the status. `AddMigrationsFromAssembly` adds an assembly as a whole, so a run that starts in the meantime waits for it. With separate `AddMigration` calls, a run in between sees only the migrations added so far. If it completes a higher version, a lower one that is added later never runs.
+
 ### Migration Result
 
 ```csharp
