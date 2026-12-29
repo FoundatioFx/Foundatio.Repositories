@@ -459,13 +459,15 @@ public class BackfillFullNameMigration : MigrationBase
 
 ### Data Cleanup
 
+A lookup that finds nothing doesn't prove that a document is gone: `GetByIdsAsync` leaves out documents it couldn't read, and `ExistsAsync` returns `false` when the whole index is missing. So this example only reports orphaned employees. Check the list before you delete them.
+
 ```csharp
-public class RemoveOrphanedRecordsMigration : MigrationBase
+public class ReportOrphanedRecordsMigration : MigrationBase
 {
     private readonly IEmployeeRepository _employeeRepo;
     private readonly ICompanyRepository _companyRepo;
 
-    public RemoveOrphanedRecordsMigration(
+    public ReportOrphanedRecordsMigration(
         IEmployeeRepository employeeRepo,
         ICompanyRepository companyRepo)
     {
@@ -476,28 +478,20 @@ public class RemoveOrphanedRecordsMigration : MigrationBase
 
     public override async Task RunAsync(MigrationContext context)
     {
-        // Remove employees whose company no longer exists
+        // Report employees whose company wasn't found
         await _employeeRepo.BatchProcessAsync(
             q => q.FieldHasValue(e => e.CompanyId),
             async batch =>
             {
                 context.CancellationToken.ThrowIfCancellationRequested();
 
-                // Look the companies up by ID for each batch: this also finds one that was added just now
-                var companyIds = batch.Documents.Select(e => e.CompanyId).Distinct().ToArray();
-                var companies = await _companyRepo.GetByIdsAsync(companyIds, o => o.IncludeSoftDeletes());
-                var existingCompanyIds = companies.Select(c => c.Id).ToHashSet();
-
-                var orphaned = batch.Documents
-                    .Where(e => !existingCompanyIds.Contains(e.CompanyId))
-                    .ToList();
-                
-                if (orphaned.Any())
+                foreach (var employees in batch.Documents.GroupBy(e => e.CompanyId))
                 {
-                    await _employeeRepo.RemoveAsync(orphaned);
-                    _logger.LogInformation("Removed {Count} orphaned employees", orphaned.Count);
+                    // Throws if the lookup fails, which stops the migration
+                    if (!await _companyRepo.ExistsAsync(employees.Key, o => o.IncludeSoftDeletes()))
+                        context.Logger.LogWarning("Company {CompanyId} not found for employees {EmployeeIds}", employees.Key, employees.Select(e => e.Id));
                 }
-                
+
                 return true;
             });
     }
