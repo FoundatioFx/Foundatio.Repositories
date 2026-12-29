@@ -621,6 +621,26 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheProgressCallbackFails_StopsTheCopy()
+    {
+        // Arrange - throttled so that the copy is still running when the callback fails
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.GenerateEmployees(20), o => o.ImmediateConsistency());
+        await version2Index.ConfigureAsync();
+        var workItem = version2Index.CreateReindexWorkItem(1) with { ReindexBatchSize = 1, ReindexRequestsPerSecond = 1 };
+
+        // Act
+        await Assert.ThrowsAsync<ApplicationException>(() => new ElasticReindexer(_client, _serializer, _logger).ReindexAsync(workItem, (progress, _) =>
+            progress > 0 ? throw new ApplicationException("Random Error") : Task.CompletedTask));
+
+        // Assert - otherwise it would write to the new index while the next run copies
+        var response = await _client.Tasks.ListAsync(d => d.Actions("*reindex"), TestCancellationToken);
+        Assert.Empty(response.Nodes!.Values.SelectMany(n => n.Tasks.Keys));
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheScriptDeletesDocuments_Completes()
     {
         // Arrange
