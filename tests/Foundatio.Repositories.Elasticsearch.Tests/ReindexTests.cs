@@ -897,6 +897,30 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         await IndexAsync(version2Index.Name, GenerateEmployee("after the failure", DateTime.UtcNow));
     }
 
+    [Fact]
+    public async Task ReindexAsync_WhenAWriteIsAcceptedDuringTheSwitch_KeepsTheAlias()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+
+        // Act - neither the document counts nor the block show that a document has changed
+        await Assert.ThrowsAsync<RepositoryException>(() => version2Index.ReindexAsync(async (_, message) =>
+        {
+            if (!message!.StartsWith("Old Docs"))
+                return;
+
+            await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(version1Index.VersionedName, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), TestCancellationToken);
+            await IndexAsync(version1Index.VersionedName, EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow));
+            await _client.Indices.AddBlockAsync(version1Index.VersionedName, IndicesBlockOptions.Write, TestCancellationToken);
+        }));
+
+        // Assert
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("changed", await GetEmployeeNameAsync(version2Index.Name, employee.Id));
+    }
+
     [Theory]
     [InlineData(50)]
     [InlineData(15_000)]
