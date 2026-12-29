@@ -15,6 +15,14 @@ public record ReindexWorkItem
     /// </summary>
     public string? TimestampField { get; init; }
 
+    /// <summary>
+    /// Only copies documents whose <see cref="TimestampField"/> is at or after this time, or whose ObjectId is if there is no such field.
+    /// Defaults to null, which copies every document.
+    /// </summary>
+    /// <remarks>
+    /// Documents that change during the reindex are copied even if they are older, because their changes would be lost otherwise.
+    /// If the alias has already moved, they are only copied if they are in the range.
+    /// </remarks>
     public DateTime? StartUtc { get; init; }
 
     /// <summary>

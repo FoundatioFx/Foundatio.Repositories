@@ -229,11 +229,13 @@ public class ReindexWorkItem
     public string Script { get; set; }        // Painless script for data transformation
     public bool DeleteOld { get; set; }       // Delete old index after successful reindex
     public string TimestampField { get; set; } // Field for StartUtc
-    public DateTime? StartUtc { get; set; }   // Only copy documents changed since then
+    public DateTime? StartUtc { get; set; }   // Only copy documents dated since then (see below)
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
     public float? ReindexRequestsPerSecond { get; set; } // Throttle in docs/sec (default: unlimited)
 }
 ```
+
+`StartUtc` limits the copy to documents whose `TimestampField` is at or after that time, or whose ObjectId is if there is no such field. Documents that change during the reindex are copied even if they are older, because their changes would be lost otherwise. If the alias has already moved, they are only copied if they are in the range.
 
 **Features:**
 - **Automatic Lock Renewal**: The handler sets `AutoRenewLockOnProgress = true`, which automatically renews the distributed lock whenever progress is reported
