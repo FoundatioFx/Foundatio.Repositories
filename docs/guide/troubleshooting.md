@@ -566,7 +566,7 @@ When a write gets a 502, 503 or 504, or the connection drops before a response a
 What you can do:
 
 - Write patches that can safely run twice: set a value instead of incrementing it, or store an ID of the operation in the document and [skip the update](/guide/patch-operations#script-noop-example) when it's already there.
-- After one of these exceptions, read the document again with `o.Cache(false)` before you repeat the write. It may already contain your change.
+- After one of these exceptions, read the document again with `o => o.Cache(false)` before you repeat the write. It may already contain your change. Don't reuse the options of the failed write: if they contain `ReadCache()`, `Cache(false)` doesn't turn it off and you can get the old document from the cache.
 
 Setting `MaximumRetries(0)` in `ConfigureSettings` doesn't prevent this with Elastic.Transport 1.1.0.
 
