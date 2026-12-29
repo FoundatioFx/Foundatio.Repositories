@@ -109,6 +109,8 @@ var employee = await repository.GetByIdAsync(id,
     o => o.Cache().CacheExpiresIn(TimeSpan.FromMinutes(30)));
 ```
 
+Use a separate cache key for each soft delete mode. If a `FindOneAsync` that leaves out soft-deleted documents finds nothing first, "not found" is cached under its key. A later read with that key and `IncludeSoftDeletes()` then finds nothing either, until the entry expires.
+
 ### Cache Options
 
 ```csharp
