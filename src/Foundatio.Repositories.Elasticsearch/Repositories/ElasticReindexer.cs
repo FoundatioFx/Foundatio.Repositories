@@ -191,7 +191,7 @@ public class ElasticReindexer
                 await BlockWritesAsync(workItem).AnyContext();
 
             // This copy isn't throttled, because the application can't write until it is done.
-            var (skipped, _, _) = await CopyChangesAsync(workItem with { ReindexRequestsPerSecond = null }, progressCallbackAsync, 93, 96, copied, changesFilter).AnyContext();
+            (long skipped, _, copied) = await CopyChangesAsync(workItem with { ReindexRequestsPerSecond = null }, progressCallbackAsync, 93, 96, copied, changesFilter).AnyContext();
             skippedCount += skipped;
 
             await RefreshAsync(workItem.NewIndex).AnyContext();
@@ -202,8 +202,10 @@ public class ElasticReindexer
             if (!workItem.StartUtc.HasValue && newCount + skippedCount < oldCount)
                 throw new RepositoryException($"Reindex {workItem.OldIndex} -> {workItem.NewIndex} is incomplete: only {newCount:N0} of {oldCount:N0} documents are in the new index");
 
-            // Another reindex takes over the block if this one has lost its lock.
-            if (!await RefusesWritesAsync(workItem).AnyContext())
+            // Another reindex takes over the block if this one has lost its lock. It may have set it again after a write.
+            bool refusesWrites = await RefusesWritesAsync(workItem).AnyContext();
+            var current = await GetSequenceNumbersAsync(workItem.OldIndex).AnyContext();
+            if (!refusesWrites || current.Zip(copied).Any(s => s.First.MaxSeqNo > s.Second.MaxSeqNo))
                 throw new RepositoryException($"Reindex {workItem.OldIndex} -> {workItem.NewIndex} is incomplete: {workItem.OldIndex} accepted writes during the switch");
 
             await MoveAliasesAsync(workItem).AnyContext();
@@ -280,7 +282,7 @@ public class ElasticReindexer
         catch (Exception ex)
         {
             // Don't hide the error that stopped the reindex.
-            _logger.LogError(ex, "{OldIndex} may still refuse writes. Run the reindex again or set index.blocks.write to false in its settings to allow them: {Message}", workItem.OldIndex, ex.Message);
+            _logger.LogError(ex, "{OldIndex} may still refuse writes. Run the reindex again to allow them, or set index.blocks.write to false in its settings if alias {Alias} still points to it: {Message}", workItem.OldIndex, workItem.Alias, ex.Message);
         }
     }
 

@@ -1325,7 +1325,7 @@ This is short because the [catch-up passes](#catch-up-passes) have copied the ot
 - **If anything fails before the aliases have moved**, the old index accepts writes again.
 - **An old index that is kept** still refuses writes, because they would be missing from the new index. To go back to it, set `index.blocks.write` to `false` in its settings first.
 - **If you blocked writes to the old index yourself**, the reindex works and leaves the block alone.
-- **If the process stops during the switch**, the block stays until the reindex runs again. The next run allows writes before it copies anything. It recognizes the block by the entry `foundatio_reindex_block` in the `_meta` of the old index's mapping. Nothing runs the reindex again automatically, and another process can have to wait up to 20 minutes for the lock. To allow writes sooner, set `index.blocks.write` to `false`.
+- **If the process stops during the switch**, the block stays until the reindex runs again. The next run allows writes before it copies anything. It recognizes the block by the entry `foundatio_reindex_block` in the `_meta` of the old index's mapping. Nothing runs the reindex again automatically, and another process can have to wait up to 20 minutes for the lock. To allow writes sooner, first check that the alias still points to the old index, then set `index.blocks.write` to `false`. If the alias has already moved, leave the block: writes to the old index would be missing from the new one.
 
 ### Catch-Up Passes
 
