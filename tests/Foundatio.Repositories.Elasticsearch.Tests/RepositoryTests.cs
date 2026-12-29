@@ -3139,6 +3139,7 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     [InlineData("field")]
     [InlineData("distance")]
     [InlineData("script")]
+    [InlineData("score")]
     public async Task BatchProcessAsync_WithSearchBefore_ProcessesEachEarlierDocumentOnce(string sortType)
     {
         // Arrange
@@ -3156,6 +3157,53 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal([4, 5, 2, 3, 1], ages);
+    }
+
+    [Theory]
+    [InlineData("distance")]
+    [InlineData("script")]
+    [InlineData("score")]
+    public async Task FindAsync_WithSearchBeforeAndReusedQuery_ReturnsTheSamePage(string sortType)
+    {
+        // Arrange
+        var query = await AddEmployeesSortedByAgeAsync(8, sortType);
+        string? beforeSixth = await GetTokenBeforeAsync(query, 6);
+
+        // Act
+        var first = await _employeeRepository.FindAsync(query, new CommandOptions<Employee>().PageLimit(2).SearchBeforeToken(beforeSixth, _serializer));
+        var orderAfterFirst = GetOrder(Assert.Single(query.GetSorts()));
+        var second = await _employeeRepository.FindAsync(query, new CommandOptions<Employee>().PageLimit(2).SearchBeforeToken(beforeSixth, _serializer));
+
+        // Assert
+        Assert.Equal([4, 5], first.Documents.Select(e => e.Age));
+        Assert.Equal([4, 5], second.Documents.Select(e => e.Age));
+
+        // All scores are equal, so the pages can't show a changed direction.
+        Assert.Equal(sortType is "score" ? SortOrder.Desc : null, orderAfterFirst);
+        Assert.Equal(orderAfterFirst, GetOrder(Assert.Single(query.GetSorts())));
+
+        static SortOrder? GetOrder(SortOptions sort)
+        {
+            return sort.GeoDistance?.Order ?? sort.Script?.Order ?? sort.Score?.Order;
+        }
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithSearchBeforeAndScriptPatch_PatchesEachEarlierDocumentOnce()
+    {
+        // Arrange
+        var utcNow = DateTime.UtcNow;
+        var logs = Enumerable.Range(0, 8).Select(_ => LogEventGenerator.Generate(createdUtc: utcNow)).ToList();
+        await _dailyRepository.AddAsync(logs, o => o.ImmediateConsistency());
+        string[] ids = logs.Select(l => l.Id).Order(StringComparer.Ordinal).ToArray();
+
+        // Act
+        long patched = await _dailyRepository.PatchAllAsync(q => q, new ScriptPatch("ctx._source.value += 1;"), o => o.ImmediateConsistency().PageLimit(2).SearchBefore(ids[5]));
+
+        // Assert
+        Assert.Equal(5, patched);
+        var results = await _dailyRepository.FindAsync(q => q);
+        Assert.Equal([1, 1, 1, 1, 1, 0, 0, 0], results.Documents.OrderBy(l => l.Id, StringComparer.Ordinal).Select(l => l.Value));
     }
 
     [Fact]
@@ -3184,9 +3232,13 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         if (sortType is "field")
             return query.SortAscending(e => e.Age);
 
-        SortOptions sort = sortType is "distance"
-            ? new GeoDistanceSort { Field = Infer.Field<Employee>(e => e.Location), Location = [GeoLocation.Text("0,0")] }
-            : new ScriptSort { Type = ScriptSortType.Number, Script = new Script { Source = "doc['age'].value" } };
+        SortOptions sort = sortType switch
+        {
+            "distance" => new GeoDistanceSort { Field = Infer.Field<Employee>(e => e.Location), Location = [GeoLocation.Text("0,0")] },
+            "script" => new ScriptSort { Type = ScriptSortType.Number, Script = new Script { Source = "doc['age'].value" } },
+            "score" => new SortOptions { Score = new ScoreSort { Order = SortOrder.Desc } },
+            _ => throw new ArgumentOutOfRangeException(nameof(sortType), sortType, null)
+        };
         return query.AddCollectionOptionValue<IRepositoryQuery<Employee>, SortOptions>(SortQueryExtensions.SortsKey, sort);
     }
 
