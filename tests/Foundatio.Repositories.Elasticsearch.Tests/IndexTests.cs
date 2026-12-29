@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.IndexManagement;
@@ -629,19 +630,24 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     public async Task ConfigureAsync_WhenExistingIndexHasNoConfiguredSettings_Succeeds(bool isVersioned)
     {
         // Arrange
-        IIndex CreateIndex() => isVersioned
-            ? new VersionedIndex<Employee>(_configuration, "employees-without-settings", 1)
-            : new Index<Employee>(_configuration, "employees-without-settings");
-
-        await using AsyncDisposableAction _ = new(() => CreateIndex().DeleteAsync());
-        await CreateIndex().ConfigureAsync();
+        const string name = "employees-without-settings";
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        IIndex index = isVersioned ? new VersionedIndex(configuration, name) : new Elasticsearch.Configuration.Index(configuration, name);
+        IIndex indexWithMapping = isVersioned ? new VersionedIndex<Employee>(configuration, name) : new Index<Employee>(configuration, name);
+        configuration.AddIndex(indexWithMapping);
+        await using AsyncDisposableAction _ = new(() => indexWithMapping.DeleteAsync());
+        await index.ConfigureAsync();
 
         // Act
-        await CreateIndex().ConfigureAsync();
+        await indexWithMapping.ConfigureAsync();
 
         // Assert
-        var response = await _client.Indices.ExistsAsync("employees-without-settings", cancellationToken: TestCancellationToken);
-        Assert.True(response.Exists);
+        var response = await _client.Indices.GetMappingAsync((Indices)name, cancellationToken: TestCancellationToken);
+        Assert.True(response.IsValidResponse, response.DebugInformation);
+        var properties = Assert.Single(response.Mappings).Value.Mappings.Properties;
+        Assert.NotNull(properties);
+        Expression<Func<Employee, object?>> newField = e => e.CreatedUtc;
+        Assert.True(properties.TryGetProperty(configuration.Client.Infer.PropertyName(newField), out var _));
     }
 
     [Fact]
