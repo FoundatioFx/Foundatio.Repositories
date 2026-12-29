@@ -1,11 +1,16 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Mapping;
+using Elastic.Transport;
 using Foundatio.AsyncEx;
 using Foundatio.Lock;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -616,6 +621,26 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task ReindexAsync_WhenTheProgressCallbackFails_StopsTheCopy()
+    {
+        // Arrange - throttled so that the copy is still running when the callback fails
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await new EmployeeRepository(_configuration).AddAsync(EmployeeGenerator.GenerateEmployees(20), o => o.ImmediateConsistency());
+        await version2Index.ConfigureAsync();
+        var workItem = version2Index.CreateReindexWorkItem(1) with { ReindexBatchSize = 1, ReindexRequestsPerSecond = 1 };
+
+        // Act
+        await Assert.ThrowsAsync<ApplicationException>(() => new ElasticReindexer(_client, _serializer, _logger).ReindexAsync(workItem, (progress, _) =>
+            progress > 0 ? throw new ApplicationException("Random Error") : Task.CompletedTask));
+
+        // Assert - otherwise it would write to the new index while the next run copies
+        var response = await _client.Tasks.ListAsync(d => d.Actions("*reindex"), TestCancellationToken);
+        Assert.Empty(response.Nodes!.Values.SelectMany(n => n.Tasks.Keys));
+    }
+
+    [Fact]
     public async Task ReindexAsync_WhenTheScriptDeletesDocuments_Completes()
     {
         // Arrange
@@ -705,6 +730,438 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         // Assert - a work item describes a single index, so it would always fail
         Assert.Equal(0, (await _workItemQueue.GetQueueStatsAsync()).Enqueued);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenADocumentChangesAfterTheAliasMoved_KeepsTheChange()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+
+        // Act
+        await version2Index.ReindexAsync(async (progress, message) =>
+        {
+            if (progress is 91)
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate(employee.Id, "changed during the copy", updatedUtc: DateTime.UtcNow));
+            else if (message!.StartsWith("Updated aliases"))
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate(employee.Id, "changed after the switch", updatedUtc: DateTime.UtcNow));
+        });
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("changed after the switch", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAChangeBeforeTheReindexIsNotRefreshedYet_CopiesTheChange()
+    {
+        // Arrange - the change is older than the start of the reindex, so the second pass doesn't look for it
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1, idx => idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(1).RefreshInterval(Duration.MinusOne)));
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+        var changedEmployee = EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow.AddMinutes(-1));
+        Assert.Equal(200, await TryIndexAsync(version1Index.VersionedName, changedEmployee));
+
+        // Act
+        await version2Index.ReindexAsync();
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("changed", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAWriteDuringTheCopyHasAnOlderDate_CopiesTheChange()
+    {
+        // Arrange - the application set the date before the reindex started, but the write arrived later
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+
+        // Act
+        await version2Index.ReindexAsync(async (progress, _) =>
+        {
+            if (progress is 91)
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow.AddMinutes(-1)));
+        });
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("changed", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WhenAWriteDuringTheCopyIsOlderThanStartUtc_CopiesItOnlyBeforeTheAliasMoves(bool hasAliasMoved)
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-10));
+        await IndexAsync(version1Index.VersionedName, employee);
+        var workItem = version2Index.CreateReindexWorkItem(1) with { StartUtc = DateTime.UtcNow.AddDays(-1) };
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        if (hasAliasMoved)
+        {
+            await reindexer.ReindexAsync(workItem with { StartUtc = null, DeleteOld = false });
+            await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(version1Index.VersionedName, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), TestCancellationToken);
+            await IndexAsync(version2Index.Name, EmployeeGenerator.Generate(employee.Id, "in use", updatedUtc: DateTime.UtcNow));
+        }
+
+        // Act
+        await reindexer.ReindexAsync(workItem, async (progress, _) =>
+        {
+            if (progress is 91)
+                await IndexAsync(version1Index.VersionedName, EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow.AddDays(-10)));
+        });
+
+        // Assert
+        Assert.Equal(hasAliasMoved ? "in use" : "changed", await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhileItCatchesUp_AcceptsWrites()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+        var statusCodes = new List<int?>();
+        string? lastAccepted = null;
+
+        // Act
+        await version2Index.ReindexAsync(async (progress, _) =>
+        {
+            if (progress is not (91 or 92))
+                return;
+
+            string name = $"change {statusCodes.Count}";
+            int? statusCode = await TryIndexAsync(version2Index.Name, EmployeeGenerator.Generate(employee.Id, name, updatedUtc: DateTime.UtcNow));
+            statusCodes.Add(statusCode);
+            if (statusCode is 200)
+                lastAccepted = name;
+        });
+
+        // Assert
+        Assert.True(statusCodes.Count > 1);
+        Assert.All(statusCodes, statusCode => Assert.Equal(200, statusCode));
+        Assert.Equal(lastAccepted, await GetEmployeeNameAsync(version2Index.VersionedName, employee.Id));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAnEarlierRunDiedDuringTheSwitch_AllowsWritesBeforeItCopies()
+    {
+        // Arrange - the first run never continues after it has blocked the writes
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1, createMappings: m => m.Meta(d => d.Add("owner", "application")));
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("original", DateTime.UtcNow.AddDays(-1)));
+        var workItem = version2Index.CreateReindexWorkItem(1);
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        var isBlocked = new TaskCompletionSource();
+        _ = reindexer.ReindexAsync(workItem, (_, message) =>
+        {
+            if (!message!.StartsWith("Old Docs"))
+                return Task.CompletedTask;
+
+            isBlocked.SetResult();
+            return new TaskCompletionSource().Task;
+        });
+        await isBlocked.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+        Assert.Equal(403, await TryIndexAsync(version2Index.Name, GenerateEmployee("refused", DateTime.UtcNow)));
+        int? statusCode = null;
+        IDictionary<string, object>? meta = null;
+
+        // Act
+        await reindexer.ReindexAsync(workItem, async (_, message) =>
+        {
+            if (message is not "Starting reindex...")
+                return;
+
+            statusCode = await TryIndexAsync(version2Index.Name, GenerateEmployee("accepted", DateTime.UtcNow));
+            var response = await _client.Indices.GetMappingAsync((Indices)version1Index.VersionedName, TestCancellationToken);
+            meta = response.Mappings[version1Index.VersionedName].Mappings.Meta;
+        });
+
+        // Assert
+        Assert.Equal(201, statusCode);
+        Assert.Equal("application", Assert.Single(meta!, m => m.Key is "owner").Value.ToString());
+        Assert.Single(meta!);
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        var countResponse = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName), TestCancellationToken);
+        Assert.Equal(2, countResponse.Count);
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenSomeoneAllowsWritesDuringTheSwitch_KeepsTheAlias()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("original", DateTime.UtcNow.AddDays(-1)));
+
+        // Act - a write that is accepted now would be missing from the new index
+        await Assert.ThrowsAsync<RepositoryException>(() => version2Index.ReindexAsync(async (_, message) =>
+        {
+            if (message!.StartsWith("Old Docs"))
+                await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(version1Index.VersionedName, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), TestCancellationToken);
+        }));
+
+        // Assert
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        await IndexAsync(version2Index.Name, GenerateEmployee("after the failure", DateTime.UtcNow));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenAWriteIsAcceptedDuringTheSwitch_KeepsTheAlias()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        var employee = GenerateEmployee("original", DateTime.UtcNow.AddDays(-1));
+        await IndexAsync(version1Index.VersionedName, employee);
+
+        // Act - neither the document counts nor the block show that a document has changed
+        await Assert.ThrowsAsync<RepositoryException>(() => version2Index.ReindexAsync(async (_, message) =>
+        {
+            if (!message!.StartsWith("Old Docs"))
+                return;
+
+            await _client.Indices.PutSettingsAsync(new PutIndicesSettingsRequest(version1Index.VersionedName, new IndexSettings { Blocks = new IndexSettingBlocks { Write = false } }), TestCancellationToken);
+            await IndexAsync(version1Index.VersionedName, EmployeeGenerator.Generate(employee.Id, "changed", updatedUtc: DateTime.UtcNow));
+            await _client.Indices.AddBlockAsync(version1Index.VersionedName, IndicesBlockOptions.Write, TestCancellationToken);
+        }));
+
+        // Assert
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("changed", await GetEmployeeNameAsync(version2Index.Name, employee.Id));
+    }
+
+    [Theory]
+    [InlineData(50)]
+    [InlineData(15_000)]
+    [InlineData(25_000)]
+    public async Task ReindexAsync_WhenShardsHaveDifferentSequenceNumbers_CopiesEveryChange(int count)
+    {
+        // Arrange - one shard has many more writes than the other one
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1, idx => idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(2)));
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        async Task WriteAsync(IEnumerable<string> ids, string name)
+        {
+            var response = await _client.IndexManyAsync(ids.Select(id => EmployeeGenerator.Generate(id, name, updatedUtc: DateTime.UtcNow)), version2Index.Name, TestCancellationToken);
+            Assert.True(response.IsValidResponse);
+        }
+
+        var ids = Enumerable.Range(0, count).Select(i => $"employee-{i}").ToList();
+        await WriteAsync(ids, "original");
+        await WriteAsync(Enumerable.Repeat(ids[0], count), "original");
+
+        // Act
+        await version2Index.ReindexAsync(async (progress, _) =>
+        {
+            if (progress is 91)
+                await WriteAsync(ids, "changed");
+        });
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        var response = await _client.CountAsync<Employee>(d => d.Indices(version2Index.VersionedName).Query(q => q.Match(m => m.Field(e => e.Name).Query("changed"))), TestCancellationToken);
+        Assert.Equal(count, response.Count);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task ReindexAsync_WhileOthersWrite_KeepsEveryAcceptedWrite(int shards)
+    {
+        // Arrange - every document is added, and updated once a little later
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1, idx => idx.Settings(s => s.NumberOfReplicas(0).NumberOfShards(shards)));
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        var accepted = new ConcurrentDictionary<string, string?>();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        async Task WriteAsync(string id, string name)
+        {
+            int? statusCode = await TryIndexAsync(version2Index.Name, EmployeeGenerator.Generate(id, name, updatedUtc: DateTime.UtcNow));
+            if (statusCode is 200 or 201)
+                accepted[id] = name;
+            else
+                Assert.Equal(403, statusCode);
+        }
+
+        var writers = Enumerable.Range(0, 8).Select(writer => Task.Run(async () =>
+        {
+            for (int i = 0; !stop.IsCancellationRequested; i++)
+            {
+                await WriteAsync($"{writer}-{i}", "added");
+                if (i >= 10)
+                    await WriteAsync($"{writer}-{i - 10}", "updated");
+                await Task.Delay(TimeSpan.FromMilliseconds(2), TestCancellationToken);
+            }
+        }, TestCancellationToken)).ToList();
+
+        // Act
+        try
+        {
+            await version2Index.ReindexAsync();
+            await Task.Delay(TimeSpan.FromMilliseconds(200), TestCancellationToken);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await Task.WhenAll(writers);
+        }
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        await _client.Indices.RefreshAsync(version2Index.VersionedName, cancellationToken: TestCancellationToken);
+        var response = await _client.SearchAsync<Employee>(d => d.Indices(version2Index.VersionedName).Size(10_000), TestCancellationToken);
+        Assert.Empty(accepted.Except(response.Documents.Select(e => KeyValuePair.Create(e.Id, e.Name))));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhileItSwitches_RefusesWrites()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        version2Index.DiscardIndexesOnReindex = false;
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("original", DateTime.UtcNow.AddDays(-1)));
+        int? statusCodeDuringSwitch = null;
+
+        // Act
+        await version2Index.ReindexAsync(async (_, message) =>
+        {
+            if (message!.StartsWith("Old Docs"))
+                statusCodeDuringSwitch = await TryIndexAsync(version2Index.Name, GenerateEmployee("during the switch", DateTime.UtcNow));
+        });
+
+        // Assert - the old index still refuses writes, because they would be missing from the new one
+        Assert.Equal(403, statusCodeDuringSwitch);
+        Assert.Equal(403, await TryIndexAsync(version1Index.VersionedName, GenerateEmployee("too late", DateTime.UtcNow)));
+        await IndexAsync(version2Index.Name, GenerateEmployee("after the switch", DateTime.UtcNow));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenItFailsDuringTheSwitch_AllowsWritesAgain()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("original", DateTime.UtcNow.AddDays(-1)));
+
+        // Act
+        await Assert.ThrowsAsync<ApplicationException>(() => version2Index.ReindexAsync((_, message) =>
+            message!.StartsWith("Old Docs") ? throw new ApplicationException("Random Error") : Task.CompletedTask));
+
+        // Assert
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        await IndexAsync(version2Index.Name, GenerateEmployee("after the failure", DateTime.UtcNow));
+    }
+
+    [Theory]
+    [InlineData(91)]
+    [InlineData(92)]
+    public async Task ReindexAsync_WhenCopyingAChangeFailsAndTheWorkItemRunsAgain_CopiesEveryChange(int failingProgress)
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("changed", "original"));
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("rejected", "original"));
+        var workItem = version2Index.CreateReindexWorkItem(1) with { Script = "if (ctx._source.name == 'invalid') { throw new Exception('Random Error') }" };
+        var reindexer = new ElasticReindexer(_client, _serializer, _logger);
+        bool isRejected = false;
+
+        // Act & Assert - the alias hasn't moved, so the work item isn't treated as done when it runs again
+        await Assert.ThrowsAsync<RepositoryException>(() => reindexer.ReindexAsync(workItem, async (progress, _) =>
+        {
+            if (progress is 91)
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("changed", "change during the copy", updatedUtc: DateTime.UtcNow));
+
+            if (progress == failingProgress && !isRejected)
+            {
+                isRejected = true;
+                await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("rejected", "invalid", updatedUtc: DateTime.UtcNow));
+            }
+        }));
+        Assert.True(isRejected);
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+
+        // Act
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("rejected", "corrected", updatedUtc: DateTime.UtcNow));
+        await reindexer.ReindexAsync(workItem);
+
+        // Assert
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        Assert.Equal("change during the copy", await GetEmployeeNameAsync(version2Index.VersionedName, "changed"));
+        Assert.Equal("corrected", await GetEmployeeNameAsync(version2Index.VersionedName, "rejected"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReindexAsync_WhenTheAliasUpdateHasNoValidResponse_ChecksIfItWasApplied(bool isApplied)
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("original", DateTime.UtcNow.AddDays(-1)));
+        var requestInvoker = new HttpRequestInvoker((handler, _) => new UnavailableAliasUpdateHandler(handler, isApplied));
+        using var settings = new ElasticsearchClientSettings(new SingleNodePool(_client.ElasticsearchClientSettings.NodePool.Nodes.First().Uri), requestInvoker);
+        var reindexer = new ElasticReindexer(new ElasticsearchClient(settings), _serializer, _logger);
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => reindexer.ReindexAsync(version2Index.CreateReindexWorkItem(1)));
+
+        // Assert - the index in use accepts writes either way
+        Assert.Equal(isApplied, ex is null);
+        Assert.Equal(isApplied ? 2 : 1, await version2Index.GetCurrentVersionAsync());
+        await IndexAsync(version2Index.Name, GenerateEmployee("after the switch", DateTime.UtcNow));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenTheOldIndexAlreadyRefusesWrites_KeepsTheBlockIfItFails()
+    {
+        // Arrange - blocked by an operator, or by an earlier reindex that was interrupted
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version1Index.VersionedName, GenerateEmployee("original", DateTime.UtcNow.AddDays(-1)));
+        var response = await _client.Indices.AddBlockAsync(version1Index.VersionedName, IndicesBlockOptions.Write, TestCancellationToken);
+        Assert.True(response.IsValidResponse);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ApplicationException>(() => version2Index.ReindexAsync((_, message) =>
+            message!.StartsWith("Old Docs") ? throw new ApplicationException("Random Error") : Task.CompletedTask));
+        Assert.Equal(403, await TryIndexAsync(version2Index.Name, GenerateEmployee("refused", DateTime.UtcNow)));
+
+        // Act & Assert - running it again finishes the reindex
+        await version2Index.ReindexAsync();
+        Assert.Equal(2, await version2Index.GetCurrentVersionAsync());
+        await IndexAsync(version2Index.Name, GenerateEmployee("after the switch", DateTime.UtcNow));
+    }
+
+    [Fact]
+    public async Task ReindexAsync_WhenADocumentIsMissingFromTheNewIndex_KeepsTheAlias()
+    {
+        // Arrange
+        var (version1Index, version2Index) = await ConfigureVersionsAsync();
+        await IndexAsync(version1Index.VersionedName, EmployeeGenerator.Generate("first", "original"));
+        await IndexAsync(version1Index.VersionedName, EmployeeGenerator.Generate("second", "original"));
+
+        // Act
+        var ex = await Assert.ThrowsAsync<RepositoryException>(() => version2Index.ReindexAsync(async (progress, _) =>
+        {
+            if (progress is 91)
+                await _client.DeleteAsync<Employee>("second", d => d.Index(version2Index.VersionedName), TestCancellationToken);
+        }));
+
+        // Assert
+        Assert.Contains("only 1 of 2 documents", ex.Message);
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+        await IndexAsync(version2Index.Name, EmployeeGenerator.Generate("third", "after the failure"));
     }
 
     [Fact]
@@ -1603,7 +2060,9 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         _client.ElasticsearchClientSettings.RequestResponseSerializer.Serialize(data, stream);
         stream.Position = 0;
         using var reader = new System.IO.StreamReader(stream);
-        return reader.ReadToEnd();
+
+        // An index that was reindexed keeps empty metadata, because Elasticsearch can't remove it.
+        return reader.ReadToEnd().Replace("\"_meta\":{},", String.Empty);
     }
 
     [Fact]
@@ -1648,6 +2107,22 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
         return EmployeeGenerator.Generate(ObjectId.GenerateNewId(updatedUtc).ToString(), name, createdUtc: updatedUtc, updatedUtc: updatedUtc);
     }
 
+    private async Task<(VersionedEmployeeIndex Version1Index, VersionedEmployeeIndex Version2Index)> ConfigureVersionsAsync()
+    {
+        var version1Index = new VersionedEmployeeIndex(_configuration, 1);
+        var version2Index = new VersionedEmployeeIndex(_configuration, 2);
+        await version1Index.ConfigureAsync();
+        await version2Index.ConfigureAsync();
+        return (version1Index, version2Index);
+    }
+
+    /// <summary>Returns the status code of the write, which is 403 if the index refuses it.</summary>
+    private async Task<int?> TryIndexAsync(string index, Employee employee)
+    {
+        var response = await _client.IndexAsync(employee, d => d.Index(index).Id(employee.Id), TestCancellationToken);
+        return response.ApiCallDetails.HttpStatusCode;
+    }
+
     private async Task IndexAsync(string index, Employee employee)
     {
         var response = await _client.IndexAsync(employee, d => d.Index(index).Id(employee.Id).Refresh(Refresh.True), TestCancellationToken);
@@ -1665,5 +2140,20 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     {
         var client = new ElasticsearchClient(new ElasticsearchClientSettings(_client.ElasticsearchClientSettings.NodePool));
         return new ElasticReindexer(client, _serializer, _logger);
+    }
+
+    /// <summary>Answers an alias update with 503, either before or after Elasticsearch has applied it.</summary>
+    private sealed class UnavailableAliasUpdateHandler(HttpMessageHandler innerHandler, bool isApplied) : DelegatingHandler(innerHandler)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath is not "/_aliases")
+                return await base.SendAsync(request, cancellationToken);
+
+            if (isApplied)
+                (await base.SendAsync(request, cancellationToken)).Dispose();
+
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { RequestMessage = request };
+        }
     }
 }

@@ -9,7 +9,20 @@ public record ReindexWorkItem
     public required string Alias { get; init; }
     public string? Script { get; init; }
     public bool DeleteOld { get; set; }
+
+    /// <summary>
+    /// The date field that is compared with <see cref="StartUtc"/>. Changes during the reindex are found without it.
+    /// </summary>
     public string? TimestampField { get; init; }
+
+    /// <summary>
+    /// Only copies documents whose <see cref="TimestampField"/> is at or after this time, or whose ObjectId is if there is no such field.
+    /// Defaults to null, which copies every document.
+    /// </summary>
+    /// <remarks>
+    /// Documents that change during the reindex are copied even if they are older, because their changes would be lost otherwise.
+    /// If the alias has already moved, they are only copied if they are in the range.
+    /// </remarks>
     public DateTime? StartUtc { get; init; }
 
     /// <summary>
