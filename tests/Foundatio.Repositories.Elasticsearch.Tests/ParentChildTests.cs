@@ -81,6 +81,68 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         Assert.Equal(2, resultsWithRouting.Count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetByIdAsync_WithCacheAndUnroutedChild_CachesItOnlyWhenConsistent(bool immediateConsistency)
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = await repository.AddAsync(ChildGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        var found = await repository.GetByIdAsync(child.Id, o => o.Cache().Consistency(immediateConsistency ? Consistency.Immediate : Consistency.Eventual));
+        _cache.ResetStats();
+        var foundAgain = await repository.GetByIdAsync(child.Id, o => o.ReadCache());
+
+        // Assert
+        Assert.Equal(child.Id, found?.Id);
+        Assert.Equal(child.Id, foundAgain?.Id);
+        Assert.Equal(immediateConsistency, _cache.Hits > 0);
+    }
+
+    [Fact]
+    public async Task GetByIdAsync_WithCacheAndMissingUnroutedChild_ReturnsNull()
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+
+        // Act
+        var child = await repository.GetByIdAsync("missing", o => o.Cache());
+
+        // Assert
+        Assert.Null(child);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithCacheAndProjectionFromBeforeQuery_DoesNotCachePartialChild(bool useGetByIds)
+    {
+        // Arrange
+        var repository = new ChildRepository(_configuration, hasParent: true);
+        await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var child = ChildGenerator.Default;
+        child.ChildProperty = "value";
+        await repository.AddAsync(child, o => o.ImmediateConsistency());
+
+        // Act
+        Child? partial;
+        using (repository.BeforeQuery.AddSyncHandler((_, args) => args.Query.Include("parentId")))
+        {
+            partial = useGetByIds
+                ? Assert.Single(await repository.GetByIdsAsync(new Ids(child.Id), o => o.Cache().ImmediateConsistency()))
+                : await repository.GetByIdAsync(child.Id, o => o.Cache().ImmediateConsistency());
+        }
+        var full = await repository.GetByIdAsync(child.Id, o => o.Cache().ImmediateConsistency());
+
+        // Assert
+        Assert.NotNull(partial);
+        Assert.Null(partial.ChildProperty);
+        Assert.Equal("value", full?.ChildProperty);
+    }
+
     [Fact]
     public async Task DeletedParentWillFilterChild()
     {

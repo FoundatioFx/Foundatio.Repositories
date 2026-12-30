@@ -12,8 +12,9 @@ public interface IChildRepository : ISearchableRepository<Child> { }
 
 public class ChildRepository : ElasticRepositoryBase<Child>, IChildRepository
 {
-    public ChildRepository(MyAppElasticConfiguration elasticConfiguration) : base(elasticConfiguration.ParentChild)
+    public ChildRepository(MyAppElasticConfiguration elasticConfiguration, bool hasParent = false) : base(elasticConfiguration.ParentChild)
     {
+        HasParent = hasParent;
         BeforeQuery.AddHandler(OnBeforeQuery);
         DocumentsChanging.AddHandler(OnDocumentsChanging);
         GetParentIdFunc = d => d.ParentId;
