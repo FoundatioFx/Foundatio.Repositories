@@ -121,6 +121,7 @@ public class JsonPatcher : AbstractPatcher<JsonNode>
                         tokenParentObj.Remove(key);
                 }
             }
+
             return;
         }
 
@@ -264,6 +265,7 @@ public static class JsonNodeExtensions
                         next.Add(value);
                 }
             }
+
             current = next;
         }
 
