@@ -35,7 +35,7 @@ var employee = hit?.Document;
 | `.FieldOr(g => g.FieldEquals(...).FieldEquals(...))` | OR grouping |
 | `.FieldAnd(g => g.FieldEquals(...).FieldEquals(...))` | AND grouping (explicit) |
 | `.FieldNot(g => g.FieldEquals(...))` | NOT grouping (AND-NOT semantics) |
-| `.DateRange(start, end, e => e.DateField)` | Date range filter |
+| `.DateRange(start, end, e => e.DateField)` | Date range filter, both ends included; pass `null` for an open end. On a query without a document type, such as `new RepositoryQuery()`, write the type: `(Employee e) => e.DateField` |
 | `.SortAscending(e => e.Field)` | Sort ascending |
 | `.SortDescending(e => e.Field)` | Sort descending |
 | `.Include(e => e.Field)` | Return only specific fields |

@@ -263,10 +263,7 @@ var results = await repository.FindAsync(q => q.FieldHasValue(e => e.ManagerId))
 
 ```csharp
 var results = await repository.FindAsync(q => q
-    .DateRange(
-        start: DateTime.UtcNow.AddDays(-30),
-        end: DateTime.UtcNow,
-        field: e => e.CreatedUtc));
+    .DateRange(DateTime.UtcNow.AddDays(-30), DateTime.UtcNow, e => e.CreatedUtc));
 ```
 
 #### Time-Series Indexes (DailyIndex / MonthlyIndex)
