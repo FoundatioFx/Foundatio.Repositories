@@ -1019,7 +1019,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     /// <summary>
     /// Patches all documents matching the query. A <see cref="ScriptPatch"/> uses Elasticsearch's update by query when caching is
-    /// disabled. Everything else is searched for and patched one page at a time, like
+    /// disabled and the query has no runtime fields. Everything else is searched for and patched one page at a time, like
     /// <see cref="PatchAsync(Ids, IPatchOperation, ICommandOptions?)"/>.
     /// </summary>
     /// <remarks>
@@ -1043,7 +1043,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         operation = PreparePatch(operation);
 
         if (!IsCacheEnabled && operation is ScriptPatch script)
-            return await UpdateByQueryAsync(query, script, options).AnyContext();
+        {
+            var (indices, esQuery) = await PrepareByQueryAsync(query, options).AnyContext();
+            if (esQuery is not null)
+                return await UpdateByQueryAsync(indices, esQuery, query, script, options).AnyContext();
+        }
 
         long total = 0, modified = 0;
         var sortedDocuments = new HashSet<(Id, string)>();
@@ -1115,9 +1119,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return modified;
     }
 
-    private async Task<long> UpdateByQueryAsync(IRepositoryQuery query, ScriptPatch script, ICommandOptions options)
+    private async Task<long> UpdateByQueryAsync(Indices indices, Query esQuery, IRepositoryQuery query, ScriptPatch script, ICommandOptions options)
     {
-        var (indices, esQuery) = await PrepareByQueryAsync(query, options).AnyContext();
         var notificationQuery = await GetNotificationQueryAsync(query, options).AnyContext();
         var request = new UpdateByQueryRequest(indices)
         {
@@ -1251,8 +1254,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         return affectedRecords;
     }
 
-    /// <summary>Selects the same documents as a search. Update and delete by query don't go through one, so they need its filters, such as the ones of BeforeQuery handlers.</summary>
-    private async Task<(Indices Indices, Query Query)> PrepareByQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    /// <summary>
+    /// Selects the same documents as a search. Update and delete by query don't go through one, so they need its filters, such as the ones of BeforeQuery handlers.
+    /// The query is null when only a search can select the documents.
+    /// </summary>
+    private async Task<(Indices Indices, Query? Query)> PrepareByQueryAsync(IRepositoryQuery query, ICommandOptions options)
     {
         query = query.Clone<RepositoryQuery<T>>();
         await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
@@ -1260,7 +1266,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         await RefreshForConsistency(query, options).AnyContext();
 
         var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
-        return (indices, await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext());
+        var searchDescriptor = new SearchRequestDescriptor<T>();
+        var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, searchDescriptor).AnyContext();
+
+        // Update and delete by query have no runtime fields, so a condition on one would select other documents.
+        SearchRequest search = searchDescriptor;
+        bool requiresSearch = search.RuntimeMappings is { Count: > 0 };
+
+        return (indices, requiresSearch ? null : esQuery);
     }
 
     /// <summary>
@@ -1357,7 +1370,19 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         try
         {
-            long conflicts = await DeleteAsync(esQuery).AnyContext();
+            long conflicts = 0;
+            if (esQuery is not null)
+            {
+                conflicts = await DeleteAsync(esQuery).AnyContext();
+            }
+            else
+            {
+                await BatchProcessAsync(query.Clone<RepositoryQuery<T>>().OnlyIds(), async page =>
+                {
+                    conflicts += await DeleteAsync(MatchDocuments(page)).AnyContext();
+                    return true;
+                }, options.Clone()).AnyContext();
+            }
 
             for (int retry = 1; conflicts > 0 && retry <= options.GetRetryCount() && !DisposedCancellationToken.IsCancellationRequested; retry++)
             {
@@ -1381,7 +1406,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
                     hasExpired = selected.GetPointInTimeId() is null;
                     if (selected.Hits.Count > 0)
-                        remainingConflicts += await DeleteAsync(new BoolQuery { Filter = [esQuery, MatchDocuments(selected)] }).AnyContext();
+                        remainingConflicts += await DeleteAsync(esQuery is null ? MatchDocuments(selected) : new BoolQuery { Filter = [esQuery, MatchDocuments(selected)] }).AnyContext();
 
                     return !hasExpired;
                 }, options.Clone().ImmediateConsistency().SearchAfterPaging(SearchAfterPagingMode.PointInTime)).AnyContext();

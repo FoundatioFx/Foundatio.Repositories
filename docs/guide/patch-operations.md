@@ -362,11 +362,14 @@ await repository.PatchAllAsync(
 
 A `ScriptPatch` in a repository without a cache runs as one update-by-query request instead. That is faster for many documents. Elasticsearch skips documents that change while it runs, and stops after the first batch with a document it can't store. In both cases the call throws after announcing the documents it did patch. See [Query-based writes](/guide/versioning#query-based-writes-check-against-a-snapshot) for how to patch those too.
 
+An update-by-query request has no runtime fields. If the query uses any, the `ScriptPatch` is therefore patched one page at a time as well. It doesn't matter whether they come from `RuntimeField(...)`, a runtime field resolver, a system filter or a `BeforeQuery` handler. Every page computes the runtime fields again, so set a larger page with `o.PageLimit(...)` for many documents.
+
 ::: warning Changed behavior
 `PatchAllAsync` used to only log these failures, or to stop at the first page that had one:
 
 - It now throws `VersionConflictDocumentException` or `DocumentException` when a document can't be patched, or when Elasticsearch lost the update-by-query task.
 - An uncached `ScriptPatch` now applies the filters of `BeforeQuery` handlers and `ConfigureQuery` overrides, as `FindAsync` does. Before, it also patched the documents that they hide.
+- An uncached `ScriptPatch` now selects documents by the runtime fields of the query. Before, a condition on such a field matched nothing, or every document when it was negated.
 - A cached `ScriptPatch` now runs the default pipeline, with one request per document. A script that skips documents with `ctx.op = 'none'` fails there. Use `'noop'`, which works everywhere.
 - `ActionPatch` and `JsonPatch` get the complete document. Field includes and excludes don't apply.
 - A null query throws `ArgumentNullException`. Before, it patched every document. Use `q => q` for that.
@@ -601,13 +604,13 @@ Patches never compare against a version **you** read. They're applied to the lat
 - **Update API (Script/Partial):** no version check at all; conflicts are retried server-side.
 - **JsonPatch/ActionPatch/pipeline PartialPatch:** for `IVersioned` entities without `SkipVersionCheck()`, the write is checked against the version from the fetch inside the same attempt, so a concurrent change between that fetch and the write is detected and the attempt is retried. With several IDs or a query, only the documents that conflicted are fetched and written again, together. For entities that don't implement `IVersioned` there is no check, and a change made between the fetch and the write (including to unrelated fields) is silently overwritten.
 - **ScriptPatch with a default pipeline:** update-by-query, one request per ID. A conflict is detected and retried after an index refresh.
-- **`PatchAllAsync` with a ScriptPatch and no cache:** one update-by-query request. A conflict is detected and reported, but not retried.
+- **`PatchAllAsync` with a ScriptPatch, no cache and no runtime fields:** one update-by-query request. A conflict is detected and reported, but not retried.
 
 See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full table.
 
 ### Automatic Retry Behavior
 
-These rules are the same for one ID, for several and for `PatchAllAsync`. Only a `ScriptPatch` in `PatchAllAsync` without a cache is different: it is one update-by-query request, which is never retried.
+These rules are the same for one ID, for several and for `PatchAllAsync`. Only a `ScriptPatch` in `PatchAllAsync` without a cache and runtime fields is different: it is one update-by-query request, which is never retried.
 
 - `o.Retry(n)` means n retries after the first attempt. The default is 10.
 - Version conflicts are retried. The Update API retries them on the server, the other patches read the document again and patch the new version.
@@ -724,7 +727,7 @@ await repository.PatchAllAsync(
 ```
 
 ::: warning Type-level notifications apply only to uncached update-by-query
-When `PatchAllAsync` uses an uncached `ScriptPatch` with a filter-only query (no explicit IDs), subscribers receive a single `EntityChanged` message with `Id = null`. The other `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, `PartialPatch` or a cached `ScriptPatch`) send per-ID notifications for each modified document. If your subscriber needs specific document IDs, either use a cached patch type or restructure the query to include explicit IDs.
+When `PatchAllAsync` uses an uncached `ScriptPatch` with a filter-only query (no explicit IDs), subscribers receive a single `EntityChanged` message with `Id = null`. The other `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, `PartialPatch`, or a `ScriptPatch` with a cache or runtime fields) send per-ID notifications for each modified document. If your subscriber needs specific document IDs, either use a cached patch type or restructure the query to include explicit IDs.
 :::
 
 ### DocumentsSaving / DocumentsSaved Events

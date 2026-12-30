@@ -755,6 +755,21 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAllAsync_WithRuntimeFieldAndConflicts_RetriesOnlyDocumentsThatASearchFinds()
+    {
+        // Arrange: every document conflicts with the first pass
+        var logs = new[] { "first", "second", "third" }.Select(message => LogEventGenerator.Generate(message: message, date: DateTimeOffset.UtcNow)).ToList();
+        await AddThenSaveUnsearchableAsync(logs);
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q.RuntimeField("message").FilterExpression("message:(first OR third)"), o => o.Retry(1).PageLimit(1));
+
+        // Assert
+        Assert.Equal(2, removed);
+        Assert.Equal("second", Assert.Single((await _logRepository.GetAllAsync(o => o.ImmediateConsistency())).Documents).Message);
+    }
+
+    [Fact]
     public async Task RemoveAllAsync_WhenDocumentsAreAddedDuringRetry_Ends()
     {
         // Arrange: the first document conflicts, and each page of the retry adds two more

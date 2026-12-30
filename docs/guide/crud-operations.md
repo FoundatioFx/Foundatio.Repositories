@@ -213,13 +213,17 @@ When no event listeners are registered and caching is disabled, `RemoveAllAsync`
 
 That first selection is kept in a point in time, which expires after `o.SnapshotPagingLifetime(...)` (default 1 minute). If the first pass takes longer than that, there are no more passes.
 
+A `delete_by_query` request has no runtime fields. If the query uses any, `RemoveAllAsync` searches for the documents first and deletes exactly those, one page at a time. Every page computes the runtime fields again, so set a larger page with `o.PageLimit(...)` for many documents.
+
 The returned count is the cumulative number of documents deleted across all attempts. If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown. Check the logs, or re-query, if you need to know that everything matching was deleted. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 
-With event listeners or a cache, `RemoveAllAsync` searches and removes one page at a time instead. A matching document that is added while it runs can then be removed too.
+With event listeners or a cache, `RemoveAllAsync` also searches and removes one page at a time. Whenever it does, a matching document that is added while it runs can be removed too.
 :::
 
 ::: warning Changed behavior
 `delete_by_query` now also applies the filters of `BeforeQuery` handlers and `ConfigureQuery` overrides, as `FindAsync` does. Before, `RemoveAllAsync` also deleted the documents that they hide.
+
+`RemoveAllAsync` now selects documents by the runtime fields of the query. Before, a condition on such a field deleted nothing, or every document when it was negated.
 
 A null query throws `ArgumentNullException`. Before, `RemoveAllAsync` deleted every document. Use `q => q` or `RemoveAllAsync()` for that. `BatchProcessAsync` throws as well.
 :::
