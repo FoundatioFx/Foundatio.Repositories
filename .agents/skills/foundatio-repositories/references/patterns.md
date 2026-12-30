@@ -173,6 +173,10 @@ do
 } while (!cancellationToken.IsCancellationRequested && await results.NextPageAsync());
 ```
 
+To page backward, start with `SearchBefore` or `SearchBeforeToken`. `NextPageAsync()` and `BatchProcessAsync` then continue with the documents before the previous page, without overlap. Each page keeps the original sort order: backward from 6 in an ascending sort, with a page limit of 2, the pages are `[4, 5]`, `[2, 3]` and `[1]`.
+
+Earlier versions repeated documents and returned later pages in reverse order. Remove code that skips the repeated documents or reverses those pages.
+
 ## Patch Operations
 
 Four patch types are available. All automatically set `UpdatedUtc` on models implementing `IHaveDates`. `ScriptPatch` only moves `UpdatedUtc` forward: when the stored value is newer, for example because this writer's clock is behind, the script keeps it. A null, missing, or unparseable stored value is overwritten. `PartialPatch`, `JsonPatch`, and `ActionPatch` always assign the current time.
