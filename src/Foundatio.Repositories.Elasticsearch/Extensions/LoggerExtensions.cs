@@ -106,6 +106,7 @@ internal class JsonUtility
                 {
                     Write(x, writer);
                 }
+
                 writer.WriteEndArray();
                 break;
 

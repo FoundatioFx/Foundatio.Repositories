@@ -676,6 +676,7 @@ public static class ElasticIndexExtensions
             logger?.LogWarning("Terms aggregation {AggregationName} has doc_count_error_upper_bound of {DocCountErrorUpperBound}. Results may be inaccurate. Consider increasing shard_size.", name, aggregate.DocCountErrorUpperBound);
             data.Add(nameof(aggregate.DocCountErrorUpperBound), aggregate.DocCountErrorUpperBound.GetValueOrDefault());
         }
+
         if (aggregate.SumOtherDocCount.GetValueOrDefault() > 0)
             data.Add(nameof(aggregate.SumOtherDocCount), aggregate.SumOtherDocCount.GetValueOrDefault());
 
@@ -702,6 +703,7 @@ public static class ElasticIndexExtensions
             logger?.LogWarning("Terms aggregation {AggregationName} has doc_count_error_upper_bound of {DocCountErrorUpperBound}. Results may be inaccurate. Consider increasing shard_size.", name, aggregate.DocCountErrorUpperBound);
             data.Add(nameof(aggregate.DocCountErrorUpperBound), aggregate.DocCountErrorUpperBound.GetValueOrDefault());
         }
+
         if (aggregate.SumOtherDocCount.GetValueOrDefault() > 0)
             data.Add(nameof(aggregate.SumOtherDocCount), aggregate.SumOtherDocCount.GetValueOrDefault());
 
@@ -728,6 +730,7 @@ public static class ElasticIndexExtensions
             logger?.LogWarning("Terms aggregation {AggregationName} has doc_count_error_upper_bound of {DocCountErrorUpperBound}. Results may be inaccurate. Consider increasing shard_size.", name, aggregate.DocCountErrorUpperBound);
             data.Add(nameof(aggregate.DocCountErrorUpperBound), aggregate.DocCountErrorUpperBound.GetValueOrDefault());
         }
+
         if (aggregate.SumOtherDocCount.GetValueOrDefault() > 0)
             data.Add(nameof(aggregate.SumOtherDocCount), aggregate.SumOtherDocCount.GetValueOrDefault());
 
