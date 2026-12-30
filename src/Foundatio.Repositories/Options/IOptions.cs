@@ -26,6 +26,9 @@ public class OptionsDictionary : IOptionsDictionary
 {
     protected readonly IDictionary<string, object> _options = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
+    // Collections that no other options use, so values can be added to them without a copy.
+    private List<object>? _ownCollections;
+
     public void Set(string name, object value)
     {
         _options[name] = value;
@@ -68,14 +71,30 @@ public class OptionsDictionary : IOptionsDictionary
         return (T)data;
     }
 
+    /// <summary>Gets the collection of the option, or null if it is missing or other options may use it too.</summary>
+    internal T? GetOwnCollection<T>(string name) where T : class
+    {
+        return _options.TryGetValue(name, out object? value) && _ownCollections?.Contains(value) is true ? value as T : null;
+    }
+
+    internal void SetOwnCollection(string name, object collection)
+    {
+        _options[name] = collection;
+        _ownCollections ??= [];
+        if (!_ownCollections.Contains(collection))
+            _ownCollections.Add(collection);
+    }
+
     public IEnumerator<KeyValuePair<string, object>> GetEnumerator()
     {
+        // Options are cloned and merged by enumerating them, and the copy then uses the same collections.
+        _ownCollections = null;
         return _options.GetEnumerator();
     }
 
     IEnumerator IEnumerable.GetEnumerator()
     {
-        return _options.GetEnumerator();
+        return GetEnumerator();
     }
 }
 
@@ -126,9 +145,9 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        var setOption = options.GetOwnCollection<List<TValue>>(name) ?? new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.Add(value);
-        options.Values.Set(name, setOption);
+        options.SetOwnCollection(name, setOption);
 
         return options;
     }
@@ -138,9 +157,9 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        var setOption = options.GetOwnCollection<List<TValue>>(name) ?? new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.AddRange(values);
-        options.Values.Set(name, setOption);
+        options.SetOwnCollection(name, setOption);
 
         return options;
     }
@@ -158,9 +177,9 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = options.GetOwnCollection<HashSet<string>>(name) ?? new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
         setOption.Add(value);
-        options.Values.Set(name, setOption);
+        options.SetOwnCollection(name, setOption);
 
         return options;
     }
@@ -170,17 +189,31 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = options.GetOwnCollection<HashSet<string>>(name) ?? new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
         setOption.AddRange(values);
-        options.Values.Set(name, setOption);
+        options.SetOwnCollection(name, setOption);
 
         return options;
+    }
+
+    private static T? GetOwnCollection<T>(this IOptions options, string name) where T : class
+    {
+        return (options.Values as OptionsDictionary)?.GetOwnCollection<T>(name);
+    }
+
+    private static void SetOwnCollection(this IOptions options, string name, object collection)
+    {
+        if (options.Values is OptionsDictionary values)
+            values.SetOwnCollection(name, collection);
+        else
+            options.Values.Set(name, collection);
     }
 
     public static T Clone<T>(this IOptions source) where T : IOptions, new()
     {
         var clone = new T();
 
+        // The clone shares the collections until a value is added to one of them, which copies it first.
         if (source != null)
             foreach (var kvp in source.Values)
                 clone.Values.Set(kvp.Key, kvp.Value);
@@ -200,7 +233,7 @@ public static class OptionsExtensions
 
     public static IRepositoryQuery Clone(this IRepositoryQuery source)
     {
-        return source.Clone<RepositoryQuery>();
+        return source.Unwrap() is RepositoryQuery query ? query.Copy() : source.Clone<RepositoryQuery>();
     }
 
     public static T MergeFrom<T>(this T target, IOptions source, bool overrideExisting = true) where T : IOptions

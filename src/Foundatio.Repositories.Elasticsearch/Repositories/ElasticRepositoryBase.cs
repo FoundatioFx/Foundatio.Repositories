@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
+using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Transport.Extensions;
 using Foundatio.Messaging;
 using Foundatio.Parsers.ElasticQueries.Extensions;
@@ -869,6 +870,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         long affectedRecords = 0;
         bool notifiedPerBatch = false;
+        IRepositoryQuery? filteredQuery = null;
         if (operation is JsonPatch jsonOperation)
         {
             var patcher = new JsonPatcher();
@@ -1070,9 +1072,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             if (!IsCacheEnabled && operation is ScriptPatch scriptOperation)
             {
-                var request = new UpdateByQueryRequest(Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query))))
+                var (indices, esQuery, preparedQuery) = await PrepareByQueryAsync(query, options).AnyContext();
+                filteredQuery = preparedQuery;
+                var request = new UpdateByQueryRequest(indices)
                 {
-                    Query = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext(),
+                    Query = esQuery,
                     Conflicts = Conflicts.Proceed,
                     Script = new Script { Source = scriptOperation.Script, Params = scriptOperation.Params },
                     Pipeline = DefaultPipeline,
@@ -1284,18 +1288,43 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         if (affectedRecords > 0)
         {
+            if (IsCacheEnabled || !notifiedPerBatch)
+                filteredQuery ??= await GetFilteredQueryAsync(query, options).AnyContext();
+
             if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+                await InvalidateCacheByQueryAsync(filteredQuery!.As<T>()).AnyContext();
 
             // Empty list: batch callbacks handle per-document cache invalidation for ActionPatch/JsonPatch.
             // This fires the DocumentsChanged event so subscribers know documents were modified.
             await OnDocumentsChangedAsync(ChangeType.Saved, EmptyList, options).AnyContext();
 
             if (!notifiedPerBatch)
-                await SendQueryNotificationsAsync(ChangeType.Saved, query, options).AnyContext();
+                await SendQueryNotificationsAsync(ChangeType.Saved, filteredQuery!, options).AnyContext();
         }
 
         return affectedRecords;
+    }
+
+    /// <summary>Selects the same documents as a search. Update and delete by query don't go through one, so they need its filters, such as the system filter and the ones of BeforeQuery handlers.</summary>
+    private async Task<(Indices Indices, Query Query, IRepositoryQuery FilteredQuery)> PrepareByQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        query = query.Clone();
+
+        // A repository without soft deletes that gets the same options while this waits would turn off the soft delete filter.
+        options = options.Clone();
+        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        query = ConfigureQuery(query.As<T>()).Unwrap();
+
+        var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
+        return (indices, await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext(), query);
+    }
+
+    /// <summary>Gets the query with the conditions of the system filter and of BeforeQuery handlers. Cache invalidation can need them, such as the tenant, and notifications need the IDs that they add.</summary>
+    private async Task<IRepositoryQuery> GetFilteredQueryAsync(IRepositoryQuery query, ICommandOptions options)
+    {
+        query = query.Clone();
+        await OnBeforeQueryAsync(query, options, typeof(T)).AnyContext();
+        return query;
     }
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
@@ -1332,8 +1361,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         // whose version changed before the delete executes (counted as a version conflict via Conflicts.Proceed).
         // Unlike single-document updates, delete-by-query does not support retry_on_conflict, so we re-run the
         // query at the application level until no conflicts remain or the retry budget is exhausted.
-        var esQuery = await ElasticIndex.QueryBuilder.BuildQueryAsync(query, options, new SearchRequestDescriptor<T>()).AnyContext();
-        var indices = Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query)));
+        var (indices, esQuery, filteredQuery) = await PrepareByQueryAsync(query, options).AnyContext();
         int maxAttempts = options.GetRetryCount() + 1;
         int attempt = 0;
         long totalDeleted = 0;
@@ -1363,10 +1391,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         if (totalDeleted > 0)
         {
             if (IsCacheEnabled)
-                await InvalidateCacheByQueryAsync(query.As<T>()).AnyContext();
+                await InvalidateCacheByQueryAsync(filteredQuery.As<T>()).AnyContext();
 
             await OnDocumentsRemovedAsync(EmptyList, options).AnyContext();
-            await SendQueryNotificationsAsync(ChangeType.Removed, query, options).AnyContext();
+            await SendQueryNotificationsAsync(ChangeType.Removed, filteredQuery, options).AnyContext();
         }
 
         if (lastConflicts > 0)
@@ -1420,6 +1448,10 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
             recordsProcessed += results.Documents.Count;
         } while (await results.NextPageAsync().AnyContext());
+
+        // The system filter and BeforeQuery handlers can replace the indexes that the searches used.
+        if (options.GetConsistency(DefaultConsistency) is not Consistency.Eventual)
+            query = await GetFilteredQueryAsync(query, options).AnyContext();
 
         await RefreshForConsistency(query, options).AnyContext();
 
@@ -2182,6 +2214,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
         var delay = NotificationDeliveryDelay;
         var ids = query.GetIds();
+
+        // If the system filter also sets IDs, only documents in both lists can have changed.
+        if (query.GetCallerQuery()?.GetIds() is { Count: > 0 } callerIds)
+            ids = ids.Intersect(callerIds).ToHashSet();
+
         if (ids.Count > 0)
         {
             var tasks = new List<Task>(ids.Count);

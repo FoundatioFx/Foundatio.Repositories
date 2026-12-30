@@ -117,6 +117,18 @@ public static class ElasticQueryBuilderExtensions
     public static async Task<Query> BuildQueryAsync<T>(this IElasticQueryBuilder builder, IRepositoryQuery query, ICommandOptions options, SearchRequestDescriptor<T> search) where T : class, new()
     {
         var ctx = new QueryBuilderContext<T>(query, options, search);
+        var callerQuery = query.GetCallerQuery();
+        if (callerQuery is not null)
+        {
+            var callerCtx = new QueryBuilderContext<T>(callerQuery, options);
+            await builder.BuildAsync(callerCtx).AnyContext();
+
+            ctx.Query = callerCtx.Query;
+            ctx.Filter = callerCtx.Filter;
+            foreach (var field in ((IElasticQueryVisitorContext)callerCtx).RuntimeFields)
+                ((IElasticQueryVisitorContext)ctx).RuntimeFields.Add(field);
+        }
+
         await builder.BuildAsync(ctx).AnyContext();
 
         return new BoolQuery

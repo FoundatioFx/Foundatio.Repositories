@@ -26,9 +26,16 @@ namespace Foundatio.Repositories
     {
         internal const string SystemFilterKey = "@SystemFilter";
 
+        internal const string CallerQueryKey = "@CallerQuery";
+
         /// <summary>
         /// System filter that will be applied to the repository query to enforce tenancy or system rules
         /// </summary>
+        /// <remarks>
+        /// Only documents that match both the query and the system filter are used. For options that are not conditions,
+        /// such as the sort or the included fields, the value of the system filter replaces the value of the query.
+        /// Set the system filter on the main query: child and parent queries ignore it.
+        /// </remarks>
         public static T SystemFilter<T>(this T query, ISystemFilter filter) where T : IRepositoryQuery
         {
             return query.BuildOption(SystemFilterKey, filter);
@@ -91,6 +98,11 @@ namespace Foundatio.Repositories.Options
         public static ISystemFilter? GetSystemFilter(this IRepositoryQuery query)
         {
             return query.SafeGetOption<ISystemFilter>(QueryExpressionsExtensions.SystemFilterKey);
+        }
+
+        internal static IRepositoryQuery? GetCallerQuery(this IRepositoryQuery query)
+        {
+            return query.SafeGetOption<IRepositoryQuery>(QueryExpressionsExtensions.CallerQueryKey);
         }
 
         public static string? GetFilterExpression(this IRepositoryQuery query)
