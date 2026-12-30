@@ -3284,6 +3284,69 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(0, await _identityRepositoryWithNoCaching.CountAsync());
     }
 
+    [Fact]
+    public async Task RemoveAllAsync_WithNullQuery_ThrowsAndKeepsDocuments()
+    {
+        // Arrange
+        var identity = await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.RemoveAllAsync((RepositoryQueryDescriptor<Identity>)null!));
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.RemoveAllAsync((IRepositoryQuery)null!));
+        Assert.True(await _identityRepositoryWithNoCaching.ExistsAsync(identity.Id));
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithNullQuery_ThrowsAndKeepsDocuments()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Original"), o => o.ImmediateConsistency());
+        var patch = new ScriptPatch("ctx._source.name = 'Patched';");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _employeeRepository.PatchAllAsync((RepositoryQueryDescriptor<Employee>)null!, patch));
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _employeeRepository.PatchAllAsync((IRepositoryQuery)null!, patch));
+        employee = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.Equal("Original", employee?.Name);
+    }
+
+    [Fact]
+    public async Task PatchAllAsync_WithNullQueryAndActionPatch_ThrowsBeforeSearching()
+    {
+        // Arrange
+        await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+        bool isSearched = false;
+        using var _ = _identityRepositoryWithNoCaching.BeforeQuery.AddSyncHandler((_, _) => isSearched = true);
+        bool isPatched = false;
+        var patch = new ActionPatch<Identity>(_ => isPatched = true);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.PatchAllAsync((RepositoryQueryDescriptor<Identity>)null!, patch));
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.PatchAllAsync((IRepositoryQuery)null!, patch));
+        Assert.False(isSearched);
+        Assert.False(isPatched);
+    }
+
+    [Fact]
+    public async Task BatchProcessAsync_WithNullQuery_ThrowsAndProcessesNothing()
+    {
+        // Arrange
+        await _identityRepositoryWithNoCaching.AddAsync(IdentityGenerator.Generate(), o => o.ImmediateConsistency());
+        bool isProcessed = false;
+        Task<bool> ProcessAsync(FindResults<Identity> _)
+        {
+            isProcessed = true;
+            return Task.FromResult(true);
+        }
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.BatchProcessAsync((RepositoryQueryDescriptor<Identity>)null!, ProcessAsync));
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.BatchProcessAsync((IRepositoryQuery)null!, ProcessAsync));
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.BatchProcessAsAsync<Identity>((RepositoryQueryDescriptor<Identity>)null!, ProcessAsync));
+        await Assert.ThrowsAsync<ArgumentNullException>("query", () => _identityRepositoryWithNoCaching.BatchProcessAsAsync<Identity>((IRepositoryQuery)null!, ProcessAsync));
+        Assert.False(isProcessed);
+    }
+
     private Task StartConflictWriterAsync(string[] ids, CancellationToken cancellationToken)
     {
         // Patches (rather than saves) the given documents in a tight loop to bump their versions and induce

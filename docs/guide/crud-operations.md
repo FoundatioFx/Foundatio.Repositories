@@ -208,6 +208,8 @@ long deleted = await repository.RemoveAllAsync(
     q => q.FieldEquals(e => e.Department, "Sales"));
 ```
 
+`RemoveAllAsync`, `PatchAllAsync`, and `BatchProcessAsync` throw an `ArgumentNullException` when the query is `null`, so a missing filter can't select every document. To select every document on purpose, pass `q => q`.
+
 ::: tip Version Conflicts and Retries
 When no event listeners are registered and caching is disabled, `RemoveAllAsync` uses Elasticsearch's `delete_by_query`. This API snapshots document versions when it begins and skips any document modified before the delete executes, counting it as a version conflict. Because `delete_by_query` does not support `retry_on_conflict`, the repository re-runs the query up to `Retry(n) + 1` times (default `10`, so 11 passes), with no delay between passes, until no conflicts remain.
 

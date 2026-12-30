@@ -24,6 +24,7 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <param name="operation">The patch operation to apply (e.g., <see cref="PartialPatch"/>, <see cref="JsonPatch"/>, <see cref="ScriptPatch"/>).</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
     /// <returns>The number of documents patched.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="query"/> is <see langword="null"/>. Use <c>q => q</c> to patch every document.</exception>
     /// <remarks>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and <see cref="JsonPatch"/> use
     /// document-based cache invalidation per batch. <see cref="ScriptPatch"/> and <see cref="PartialPatch"/>
@@ -40,6 +41,7 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <param name="query">An object containing filter criteria used to enforce tenancy or other system-level filters.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
     /// <returns>The number of documents removed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="query"/> is <see langword="null"/>. Use <see cref="IRepository{T}.RemoveAllAsync(ICommandOptions)"/> to remove every document.</exception>
     /// <remarks>
     /// <para>When no event listeners are registered and caching is disabled, removal uses Elasticsearch's
     /// delete-by-query, which snapshots document versions and skips any document modified before the delete
@@ -62,6 +64,7 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <param name="processFunc">A function that processes each batch and returns <c>true</c> to continue or <c>false</c> to stop.</param>
     /// <param name="options">Options to control paging, caching, and other behaviors.</param>
     /// <returns>The total number of documents processed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="query"/> is <see langword="null"/>. Use <c>q => q</c> to process every document.</exception>
     Task<long> BatchProcessAsync(RepositoryQueryDescriptor<T> query, Func<FindResults<T>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null);
 
     /// <inheritdoc cref="BatchProcessAsync(RepositoryQueryDescriptor{T}, Func{FindResults{T}, Task{bool}}, CommandOptionsDescriptor{T})"/>
@@ -75,6 +78,7 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <param name="processFunc">A function that processes each batch and returns <c>true</c> to continue or <c>false</c> to stop.</param>
     /// <param name="options">Options to control paging, caching, and other behaviors.</param>
     /// <returns>The total number of documents processed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="query"/> is <see langword="null"/>. Use <c>q => q</c> to process every document.</exception>
     Task<long> BatchProcessAsAsync<TResult>(RepositoryQueryDescriptor<T> query, Func<FindResults<TResult>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null) where TResult : class, new();
 
     /// <inheritdoc cref="BatchProcessAsAsync{TResult}(RepositoryQueryDescriptor{T}, Func{FindResults{TResult}, Task{bool}}, CommandOptionsDescriptor{T})"/>

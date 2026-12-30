@@ -832,6 +832,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public Task<long> PatchAllAsync(RepositoryQueryDescriptor<T> query, IPatchOperation operation, CommandOptionsDescriptor<T>? options = null)
     {
+        ArgumentNullException.ThrowIfNull(query);
+
         return PatchAllAsync(query.Configure(), operation, options?.Configure());
     }
 
@@ -849,6 +851,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     /// </remarks>
     public virtual async Task<long> PatchAllAsync(IRepositoryQuery query, IPatchOperation operation, ICommandOptions? options = null)
     {
+        ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(operation);
 
         if (operation is JsonPatch { Patch: null or { Operations: null or { Count: 0 } } })
@@ -1300,11 +1303,15 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null)
     {
+        ArgumentNullException.ThrowIfNull(query);
+
         return RemoveAllAsync(query.Configure(), options?.Configure());
     }
 
     public virtual async Task<long> RemoveAllAsync(IRepositoryQuery query, ICommandOptions? options = null)
     {
+        ArgumentNullException.ThrowIfNull(query);
+
         options = ConfigureOptions(options?.As<T>());
         bool hasRemoveListeners = DocumentsChanging.HasHandlers || DocumentsChanged.HasHandlers || DocumentsRemoving.HasHandlers || DocumentsRemoved.HasHandlers;
         if (hasRemoveListeners || (IsCacheEnabled && options.ShouldUseCache(true)))
@@ -1377,6 +1384,8 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public Task<long> BatchProcessAsync(RepositoryQueryDescriptor<T> query, Func<FindResults<T>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null)
     {
+        ArgumentNullException.ThrowIfNull(query);
+
         return BatchProcessAsync(query.Configure(), processFunc, options?.Configure());
     }
 
@@ -1387,12 +1396,16 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
 
     public Task<long> BatchProcessAsAsync<TResult>(RepositoryQueryDescriptor<T> query, Func<FindResults<TResult>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null) where TResult : class, new()
     {
+        ArgumentNullException.ThrowIfNull(query);
+
         return BatchProcessAsAsync<TResult>(query.Configure(), processFunc, options?.Configure());
     }
 
     public virtual async Task<long> BatchProcessAsAsync<TResult>(IRepositoryQuery query, Func<FindResults<TResult>, Task<bool>> processFunc, ICommandOptions? options = null)
         where TResult : class, new()
     {
+        ArgumentNullException.ThrowIfNull(query);
+
         if (processFunc == null)
             throw new ArgumentNullException(nameof(processFunc));
 
