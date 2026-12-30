@@ -1,9 +1,13 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using Elastic.Clients.Elasticsearch;
 using Foundatio.Caching;
+using Foundatio.Jobs;
 using Foundatio.Lock;
 using Foundatio.Messaging;
+using Foundatio.Repositories.Elasticsearch.Configuration;
+using Foundatio.Repositories.Elasticsearch.Jobs;
 using Foundatio.Repositories.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -265,6 +269,117 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.NotNull(migrationState.CompletedUtc);
         Assert.Null(migrationState.ErrorMessage);
     }
+
+    [Fact]
+    public async Task RunMigrationsAsync_WhileAnotherRunnerIsActive_ReturnsUnableToAcquireLock()
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        var secondRunner = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, Log);
+        secondRunner.AddMigration<Version3Migration>();
+        MigrationResult? secondResult = null;
+        _migrationManager.Migrations.Add(new CallbackMigration(async () => secondResult = await secondRunner.RunMigrationsAsync(TestCancellationToken)));
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(MigrationResult.UnableToAcquireLock, secondResult);
+        Assert.Null(await _migrationStateRepository.GetByIdAsync("3"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ElasticMigrationJob_ReindexesOnlyWhenMigrationsSucceed(bool migrationFails)
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        _migrationManager.Migrations.Add(new CallbackMigration(() => migrationFails ? Task.FromException(new ApplicationException("Boom")) : Task.CompletedTask));
+        using var configuration = new MigrationJobConfiguration(_client);
+        var index = await AddOutdatedIndexAsync(configuration);
+
+        // Act
+        var result = await new TestMigrationJob(_migrationManager, configuration).RunAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal((!migrationFails, false), (result.IsSuccess, result.IsCancelled));
+        Assert.Equal(migrationFails ? 1 : 2, await index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
+    public async Task ElasticMigrationJob_WhileAnotherRunnerIsActive_IsCancelledWithoutReindexing()
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        using var configuration = new MigrationJobConfiguration(_client);
+        var index = await AddOutdatedIndexAsync(configuration);
+        var secondRunner = new MigrationManager(_serviceProvider, _migrationStateRepository, _lockProvider, Log);
+        secondRunner.AddMigration<Version3Migration>();
+        JobResult? jobResult = null;
+        _migrationManager.Migrations.Add(new CallbackMigration(async () => jobResult = await new TestMigrationJob(secondRunner, configuration).RunAsync(TestCancellationToken)));
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.True(jobResult?.IsCancelled);
+        Assert.Equal(1, await index.GetCurrentVersionAsync());
+    }
+
+    private async Task<VersionedIndex> AddOutdatedIndexAsync(ElasticConfiguration configuration)
+    {
+        const string indexName = "migration-job-test";
+        await DeleteWildcardIndicesAsync($"{indexName}-v*");
+        await new VersionedIndex(_configuration, indexName, 1).ConfigureAsync();
+
+        var index = new VersionedIndex(configuration, indexName, 2);
+        configuration.AddIndex(index);
+        return index;
+    }
+
+    private sealed class CallbackMigration : MigrationBase
+    {
+        private readonly Func<Task> _callback;
+
+        public CallbackMigration(Func<Task> callback)
+        {
+            _callback = callback;
+            Version = 2;
+        }
+
+        public override Task RunAsync(MigrationContext context) => _callback();
+    }
+
+    private sealed class MigrationJobConfiguration(ElasticsearchClient client) : ElasticConfiguration
+    {
+        protected override ElasticsearchClient CreateElasticClient() => client;
+    }
+
+    private sealed class TestMigrationJob(MigrationManager manager, IElasticConfiguration configuration) : ElasticMigrationJobBase(manager, configuration);
 }
 
 public class VersionedWithoutVersionMigration : MigrationBase

@@ -89,13 +89,16 @@ public class MigrationManager
 
     public ICollection<IMigration> Migrations => _migrations;
 
+    /// <summary>
+    /// Runs the pending migrations. Returns <see cref="MigrationResult.UnableToAcquireLock"/> without waiting if another runner is active.
+    /// </summary>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
         if (Migrations.Count == 0)
             AddMigrationsFromLoadedAssemblies();
 
-        var migrationsLock = await _lockProvider.AcquireAsync("migration-manager", TimeSpan.FromMinutes(30), TimeSpan.Zero).AnyContext();
-        if (migrationsLock == null)
+        var migrationsLock = await _lockProvider.TryAcquireAsync("migration-manager", TimeSpan.FromMinutes(30), TimeSpan.Zero).AnyContext();
+        if (migrationsLock is null)
             return MigrationResult.UnableToAcquireLock;
 
         try
