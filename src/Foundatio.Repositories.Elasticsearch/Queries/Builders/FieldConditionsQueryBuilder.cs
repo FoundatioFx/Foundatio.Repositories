@@ -193,6 +193,7 @@ public class FieldConditionsQueryBuilder : IElasticQueryBuilder
                     {
                         eqQuery = new TermQuery { Field = resolvedField, Value = ToFieldValue(conditionValue) };
                     }
+
                     return eqQuery;
                 }
             case ComparisonOperator.NotEquals:
@@ -210,6 +211,7 @@ public class FieldConditionsQueryBuilder : IElasticQueryBuilder
                     {
                         neQuery = new TermQuery { Field = resolvedField, Value = ToFieldValue(conditionValue) };
                     }
+
                     return new BoolQuery { MustNot = new Query[] { neQuery } };
                 }
             case ComparisonOperator.Contains:
@@ -341,6 +343,7 @@ public class FieldConditionsQueryBuilder : IElasticQueryBuilder
                 query.Lte = value;
                 break;
         }
+
         return query;
     }
 
@@ -362,6 +365,7 @@ public class FieldConditionsQueryBuilder : IElasticQueryBuilder
                 query.Lte = value;
                 break;
         }
+
         return query;
     }
 
@@ -383,6 +387,7 @@ public class FieldConditionsQueryBuilder : IElasticQueryBuilder
                 query.Lte = value;
                 break;
         }
+
         return query;
     }
 

@@ -607,6 +607,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (await PatchAsync(id, operation, options).AnyContext())
                     pipelineModified++;
             }
+
             return pipelineModified;
         }
 
