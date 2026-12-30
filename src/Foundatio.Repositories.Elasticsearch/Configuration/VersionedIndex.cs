@@ -277,6 +277,10 @@ public class VersionedIndex : Index, IVersionedIndex
 
         var reindexWorkItem = CreateReindexWorkItem(currentVersion);
 
+        // Without this, Elasticsearch creates the index and guesses its mapping. Creating one that exists would skip its next mapping update.
+        if (!await IndexExistsAsync(reindexWorkItem.NewIndex).AnyContext())
+            await CreateIndexAsync(reindexWorkItem.NewIndex, ConfigureIndex).AnyContext();
+
         Func<int, string?, Task> wrappedCallback = async (progress, message) =>
         {
             await reindexLock.RenewAsync().AnyContext();
