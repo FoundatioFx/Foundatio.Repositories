@@ -729,6 +729,63 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task MaintainAsync_WhenAReindexKeptTheOldPartition_KeepsAliasesOnTheNewOne()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new DailyEmployeeIndex(_configuration, 2) { DiscardIndexesOnReindex = false };
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction version1Scope = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        var utcNow = DateTime.UtcNow;
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        await version2Index.ReindexAsync();
+
+        // Act
+        await version2Index.MaintainAsync();
+
+        // Assert
+        var oldPartition = await _client.Indices.GetAsync((Indices)version1Index.GetVersionedIndex(utcNow, 1), TestCancellationToken);
+        Assert.Empty(Assert.Single(oldPartition.Indices).Value.Aliases?.Keys ?? []);
+        var newPartition = await _client.Indices.GetAsync((Indices)version2Index.GetVersionedIndex(utcNow, 2), TestCancellationToken);
+        Assert.Contains(version2Index.Name, Assert.Single(newPartition.Indices).Value.Aliases!.Keys);
+    }
+
+    [Fact]
+    public async Task MaintainAsync_WhenAReindexRejectedDocuments_LeavesTheErrorIndexAlone()
+    {
+        // Arrange
+        var version1Index = new DailyEmployeeIndex(_configuration, 1);
+        await version1Index.DeleteAsync();
+
+        var version2Index = new DailyEmployeeIndex(_configuration, 2);
+        await version2Index.DeleteAsync();
+
+        await using AsyncDisposableAction version1Scope = new(() => version1Index.DeleteAsync());
+        await version1Index.ConfigureAsync();
+        var utcNow = DateTime.UtcNow;
+        await new EmployeeRepository(version1Index).AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
+
+        await using AsyncDisposableAction version2Scope = new(() => version2Index.DeleteAsync());
+        string version2IndexName = version2Index.GetVersionedIndex(utcNow, 2);
+        await _client.Indices.CreateAsync(version2IndexName, d => d.Mappings<Employee>(map => map.Properties(p => p.IntegerNumber(e => e.Id))), cancellationToken: TestCancellationToken);
+        await version2Index.ReindexAsync();
+
+        // Act
+        await version2Index.MaintainAsync();
+
+        // Assert
+        var errorIndex = await _client.Indices.GetAsync((Indices)$"{version2IndexName}-error", TestCancellationToken);
+        Assert.Empty(Assert.Single(errorIndex.Indices).Value.Aliases?.Keys ?? []);
+        Assert.Equal(1, await version2Index.GetCurrentVersionAsync());
+    }
+
+    [Fact]
     public async Task CanReindexTimeSeriesIndexAsync()
     {
         var version1Index = new DailyEmployeeIndex(_configuration, 1);
