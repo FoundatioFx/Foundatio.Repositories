@@ -84,6 +84,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <item><see cref="JsonPatch"/>: Always returns <c>true</c> (uses get-modify-reindex). Empty operations return <c>false</c>.</item>
     /// </list>
     /// </returns>
+    /// <exception cref="System.ArgumentException">Thrown when the ID is empty.</exception>
     /// <exception cref="Exceptions.DocumentNotFoundException">Thrown when the document does not exist.</exception>
     /// <exception cref="Exceptions.VersionConflictDocumentException">Thrown when the document version conflicts (HTTP 409).</exception>
     /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails.</exception>
@@ -119,6 +120,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="id">The identifier of the document to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <exception cref="System.ArgumentException">Thrown when the ID is empty.</exception>
     Task RemoveAsync(Id id, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(Id, CommandOptionsDescriptor{T})"/>
