@@ -166,6 +166,21 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithEmptyIdList_ReturnsNothing()
+    {
+        // Arrange
+        await _identityRepository.AddAsync(IdentityGenerator.GenerateIdentities(3), o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _identityRepository.FindAsync(q => q.Id(Array.Empty<string>()));
+
+        // Assert
+        Assert.Equal(0, results.Total);
+        Assert.Empty(results.Documents);
+        Assert.Equal(0, await _identityRepository.CountAsync(q => q.Id(Array.Empty<string>())));
+    }
+
+    [Fact]
     public async Task InvalidateCacheWithInvalidArgumentsAsync()
     {
         await Assert.ThrowsAsync<ArgumentNullException>(async () => await _identityRepository.InvalidateCacheAsync((Identity)null!));

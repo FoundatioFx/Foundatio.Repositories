@@ -11,8 +11,9 @@ public class IdentityQueryBuilder : IElasticQueryBuilder
 {
     public Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
     {
+        // An empty list matches nothing. Without a filter it would match every document.
         var ids = ctx.Source.GetIds();
-        if (ids.Count > 0)
+        if (ctx.Source.HasIds())
             ctx.Filter &= new IdsQuery { Values = new ElasticIds(ids.Select(id => new ElasticId(id))) };
 
         var excludesIds = ctx.Source.GetExcludedIds();

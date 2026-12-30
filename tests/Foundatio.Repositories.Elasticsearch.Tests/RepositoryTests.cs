@@ -3148,6 +3148,40 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
         Assert.Equal(0, count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAllAsync_WithEmptyIdList_RemovesNothing(bool cached)
+    {
+        // Arrange
+        var repository = cached ? _identityRepository : _identityRepositoryWithNoCaching;
+        await repository.AddAsync(IdentityGenerator.GenerateIdentities(3), o => o.ImmediateConsistency());
+
+        // Act
+        long removed = await repository.RemoveAllAsync(q => q.Id(Array.Empty<string>()), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(0, removed);
+        Assert.Equal(3, await repository.CountAsync(o => o.ImmediateConsistency()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PatchAllAsync_WithEmptyIdList_PatchesNothing(bool cached)
+    {
+        // Arrange
+        var repository = cached ? _dailyRepository : _dailyRepositoryWithNoCaching;
+        await repository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+
+        // Act
+        long patched = await repository.IncrementValueAsync(q => q.Id(new List<string>()));
+
+        // Assert
+        Assert.Equal(0, patched);
+        Assert.Equal(0, Assert.Single((await repository.GetAllAsync()).Documents).Value);
+    }
+
     [Fact]
     public async Task RemoveAllAsync_WithExplicitEventualConsistency_OverridesDefaultConsistency()
     {
