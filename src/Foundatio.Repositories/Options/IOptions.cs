@@ -2,6 +2,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 using Foundatio.Repositories.Extensions;
 using Foundatio.Repositories.Utility;
 
@@ -82,6 +83,16 @@ public class OptionsDictionary : IOptionsDictionary
 public abstract class OptionsBase : IOptions
 {
     public IOptionsDictionary Values { get; internal set; } = new OptionsDictionary();
+
+    internal OptionsBase Copy()
+    {
+        var copy = (OptionsBase)MemberwiseClone();
+        copy.Values = new OptionsDictionary();
+        foreach (var kvp in Values)
+            copy.Values.Set(kvp.Key, kvp.Value is ICollection<IRepositoryQuery> queries ? queries.Select(q => q.Clone()).ToList() : kvp.Value);
+
+        return copy;
+    }
 }
 
 public static class OptionsExtensions
@@ -126,7 +137,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        var setOption = new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.Add(value);
         options.Values.Set(name, setOption);
 
@@ -138,7 +149,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new List<TValue>());
+        var setOption = new List<TValue>(options.SafeGetCollection<TValue>(name));
         setOption.AddRange(values);
         options.Values.Set(name, setOption);
 
@@ -158,7 +169,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
         setOption.Add(value);
         options.Values.Set(name, setOption);
 
@@ -170,7 +181,7 @@ public static class OptionsExtensions
         if (options == null)
             throw new ArgumentNullException(nameof(options));
 
-        var setOption = options.SafeGetOption(name, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var setOption = new HashSet<string>(options.SafeGetSet<string>(name), StringComparer.OrdinalIgnoreCase);
         setOption.AddRange(values);
         options.Values.Set(name, setOption);
 
@@ -181,6 +192,7 @@ public static class OptionsExtensions
     {
         var clone = new T();
 
+        // The clone shares the collections. That is safe because adding a value to one copies it first.
         if (source != null)
             foreach (var kvp in source.Values)
                 clone.Values.Set(kvp.Key, kvp.Value);
@@ -188,19 +200,27 @@ public static class OptionsExtensions
         return clone;
     }
 
+    /// <summary>Copies the options and keeps their type, including a derived one.</summary>
     public static ICommandOptions Clone(this ICommandOptions source)
     {
-        return source.Clone<CommandOptions>();
+        return source is CommandOptions options ? (ICommandOptions)options.Copy() : source.Clone<CommandOptions>();
     }
 
+    /// <inheritdoc cref="Clone(ICommandOptions)"/>
     public static ICommandOptions<T> Clone<T>(this ICommandOptions<T> source) where T : class
     {
-        return source.Clone<CommandOptions<T>>();
+        return source is CommandOptions options ? (ICommandOptions<T>)options.Copy() : source.Clone<CommandOptions<T>>();
     }
 
+    /// <summary>Copies the query and keeps its type, including a derived one and its document type.</summary>
     public static IRepositoryQuery Clone(this IRepositoryQuery source)
     {
-        return source.Clone<RepositoryQuery>();
+        return source switch
+        {
+            RepositoryQuery query => (IRepositoryQuery)query.Copy(),
+            WrappedRepositoryQuery wrapped => wrapped.Copy(),
+            _ => source.Clone<RepositoryQuery>()
+        };
     }
 
     public static T MergeFrom<T>(this T target, IOptions source, bool overrideExisting = true) where T : IOptions

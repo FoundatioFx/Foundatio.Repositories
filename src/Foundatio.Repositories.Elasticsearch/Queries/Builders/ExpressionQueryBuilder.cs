@@ -129,7 +129,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             _logger = logger ?? NullLogger<FieldResolverQueryBuilder>.Instance;
         }
 
-        public Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
+        public async Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
         {
             string? filter = ctx.Source.GetFilterExpression();
             string? search = ctx.Source.GetSearchExpression();
@@ -138,10 +138,10 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             if (!String.IsNullOrEmpty(filter))
             {
                 var result = _parser.Parse(filter);
-                var resolved = FieldResolverQueryVisitor.Run(result, _resolver, ctx);
+                var resolved = await FieldResolverQueryVisitor.RunAsync(result, _resolver, ctx).AnyContext();
                 if (resolved is not null)
                 {
-                    filter = GenerateQueryVisitor.Run(resolved, ctx);
+                    filter = await GenerateQueryVisitor.RunAsync(resolved, ctx).AnyContext();
 
                     ctx.Filter &= new QueryStringQuery
                     {
@@ -159,10 +159,10 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             if (!String.IsNullOrEmpty(search))
             {
                 var result = _parser.Parse(search);
-                var resolved = FieldResolverQueryVisitor.Run(result, _resolver, ctx);
+                var resolved = await FieldResolverQueryVisitor.RunAsync(result, _resolver, ctx).AnyContext();
                 if (resolved is not null)
                 {
-                    search = GenerateQueryVisitor.Run(resolved, ctx);
+                    search = await GenerateQueryVisitor.RunAsync(resolved, ctx).AnyContext();
 
                     ctx.Query &= new QueryStringQuery
                     {
@@ -180,15 +180,15 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             if (!String.IsNullOrEmpty(sort))
             {
                 var result = _parser.Parse(sort);
-                TermToFieldVisitor.Run(result, ctx);
-                var resolved = FieldResolverQueryVisitor.Run(result, _resolver, ctx);
+                await TermToFieldVisitor.RunAsync(result, ctx).AnyContext();
+                var resolved = await FieldResolverQueryVisitor.RunAsync(result, _resolver, ctx).AnyContext();
                 if (resolved is null)
                 {
                     _logger.LogWarning("No resolved query root; sort omitted for: {Expression}", sort);
                 }
                 else
                 {
-                    var sortFields = GetSortFieldsVisitor.Run(resolved, ctx).ToList();
+                    var sortFields = (await GetSortFieldsVisitor.RunAsync(resolved, ctx).AnyContext()).ToList();
 
                     if (ctx.Data.TryGetValue(SortQueryBuilder.SortFieldsKey, out var existingSorts) && existingSorts is List<SortOptions> existing)
                         existing.AddRange(sortFields);
@@ -196,8 +196,6 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                         ctx.Data[SortQueryBuilder.SortFieldsKey] = sortFields;
                 }
             }
-
-            return Task.CompletedTask;
         }
     }
 
@@ -205,7 +203,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
     {
         private readonly LuceneQueryParser _parser = new();
 
-        public Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
+        public async Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
         {
             string? filter = ctx.Source.GetFilterExpression();
             string? search = ctx.Source.GetSearchExpression();
@@ -230,17 +228,15 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
             if (!String.IsNullOrEmpty(sort))
             {
                 var result = _parser.Parse(sort);
-                TermToFieldVisitor.Run(result, ctx);
+                await TermToFieldVisitor.RunAsync(result, ctx).AnyContext();
 
-                var sortFields = GetSortFieldsVisitor.Run(result, ctx).ToList();
+                var sortFields = (await GetSortFieldsVisitor.RunAsync(result, ctx).AnyContext()).ToList();
 
                 if (ctx.Data.TryGetValue(SortQueryBuilder.SortFieldsKey, out var existingSorts) && existingSorts is List<SortOptions> existing)
                     existing.AddRange(sortFields);
                 else
                     ctx.Data[SortQueryBuilder.SortFieldsKey] = sortFields;
             }
-
-            return Task.CompletedTask;
         }
     }
 

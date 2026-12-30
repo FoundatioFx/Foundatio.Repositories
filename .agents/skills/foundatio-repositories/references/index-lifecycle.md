@@ -342,6 +342,8 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 | `_ensuredDates` (DailyIndex) | Process lifetime per-date | `DeleteAsync(name)` or `Dispose()` |
 | `ConfigureIndexesAsync` cache marker | 5 minutes (distributed) | Expires automatically; or `ConfigureIndexesAsync(force: true)` |
 
+Queries, `GetByIdAsync` and `GetByIdsAsync` await field resolution. Synchronous resolver calls block the caller while a mapping loads, including for fields added in a `ConfigureGetRequest`/`ConfigureMultiGetRequest` override.
+
 ## Index Operations
 
 ### ConfigureIndexesAsync
