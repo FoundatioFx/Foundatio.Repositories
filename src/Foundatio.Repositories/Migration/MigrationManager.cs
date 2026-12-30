@@ -62,6 +62,10 @@ public class MigrationManager
         AddMigration(typeof(T));
     }
 
+    /// <summary>
+    /// Adds the migration, or does nothing if it was already added.
+    /// </summary>
+    /// <exception cref="ArgumentException">The type isn't a registered migration, or another migration has the same version.</exception>
     public void AddMigration(Type migrationType)
     {
         if (migrationType == null)
@@ -74,25 +78,40 @@ public class MigrationManager
         if (migrationInstance is not IMigration migration)
             throw new ArgumentException($"Type '{migrationType.Name}' must implement interface '{nameof(IMigration)}'.", nameof(migrationType));
 
-        var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
-        if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
-            throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
+        // job instances that share this manager each add their migrations, possibly at the same time
+        lock (_migrations)
+        {
+            if (_migrations.Any(m => m.GetType() == migrationType && String.Equals(m.GetId(), migration.GetId())))
+                return;
 
-        _migrations.Add(migration);
+            var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
+            if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
+                throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
+
+            _migrations.Add(migration);
+        }
     }
 
     public void AddMigration(IEnumerable<Type> migrationTypes)
     {
-        foreach (var migrationType in migrationTypes)
-            AddMigration(migrationType);
+        // a run or status read waits until all of them are added
+        lock (_migrations)
+        {
+            foreach (var migrationType in migrationTypes)
+                AddMigration(migrationType);
+        }
     }
 
     public ICollection<IMigration> Migrations => _migrations;
 
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
-        if (Migrations.Count == 0)
-            AddMigrationsFromLoadedAssemblies();
+        // wait for a job instance that shares this manager and is still scanning, or this run would miss migrations
+        lock (_migrations)
+        {
+            if (Migrations.Count == 0)
+                AddMigrationsFromLoadedAssemblies();
+        }
 
         var migrationsLock = await _lockProvider.AcquireAsync("migration-manager", TimeSpan.FromMinutes(30), TimeSpan.Zero).AnyContext();
         if (migrationsLock == null)
@@ -193,7 +212,12 @@ public class MigrationManager
 
     public async Task<MigrationStatus> GetMigrationStatus()
     {
-        var migrations = Migrations.OrderBy(m => m.Version).ToList();
+        List<IMigration> migrations;
+        lock (_migrations)
+        {
+            migrations = Migrations.OrderBy(m => m.Version).ToList();
+        }
+
         string[] migrationIds = migrations.Select(m => m.GetId()!).ToArray();
 
         // get by id to ensure latest document versions
