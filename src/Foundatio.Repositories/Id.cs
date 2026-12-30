@@ -94,7 +94,7 @@ public class Ids : List<Id>
     {
         var result = new List<string>();
         for (int i = 0; i < ids.Count; i++)
-            result[i] = ids[i].ToString();
+            result.Add(ids[i].ToString());
 
         return result;
     }
@@ -103,7 +103,7 @@ public class Ids : List<Id>
     {
         var result = new Collection<string>();
         for (int i = 0; i < ids.Count; i++)
-            result[i] = ids[i].ToString();
+            result.Add(ids[i].ToString());
 
         return result;
     }
