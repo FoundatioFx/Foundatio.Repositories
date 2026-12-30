@@ -83,6 +83,7 @@ classDiagram
     
     class DocumentNotFoundException {
         +string Id
+        +IReadOnlyList~string~ Ids
     }
 ```
 
@@ -112,12 +113,14 @@ Thrown when a document is not found:
 ```csharp
 public class DocumentNotFoundException : DocumentException
 {
-    public string Id { get; }
-    
-    public DocumentNotFoundException(string id) : base($"Document \"{id}\" could not be found")
-    {
-        Id = id;
-    }
+    // The missing ID, or null when several documents are missing
+    public string? Id { get; }
+
+    // All missing IDs
+    public IReadOnlyList<string> Ids { get; }
+
+    public DocumentNotFoundException(string id);
+    public DocumentNotFoundException(IReadOnlyList<string> ids);
 }
 ```
 
