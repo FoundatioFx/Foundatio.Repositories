@@ -101,13 +101,13 @@ When caching is enabled, cached reads return the `FindHit` (and its `Version`) a
 | Operation | Mechanism | Uses your `Version`? | Retries |
 | --- | --- | --- | --- |
 | `AddAsync` | `op_type=create` | No (a duplicate id raises `DuplicateDocumentException`) | 429/503/write block: `Retry(n)` times (default 10) |
-| `SaveAsync` | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | 429/503/write block: `Retry(n)` times (default 10). 409 is never retried |
+| `SaveAsync` | index with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` | 429/503: `Retry(n)` times (default 10). 409 is never retried, and neither is a write block when the version is checked |
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch / PartialPatch | Update API with `retry_on_conflict` | No: last write wins | 409: server-side, `Retry(n)` times (default 10). 429/503/write block: `Retry(n)` times (default 10) |
 | `PatchAsync(id)` / `PatchAsync(ids)` JsonPatch / ActionPatch, or Partial with a default pipeline | Read by ID, apply, index in the same place. `if_seq_no` **from that read** only for `IVersioned` entities without `SkipVersionCheck()` | No: checks against the fresh read (versioned only). **Non-versioned entities:** no check, so a change between the read and the write is silently overwritten | `Retry(n)` times (default 10), only the documents that conflicted, were rejected or couldn't be read |
 | `PatchAsync(id)` / `PatchAsync(ids)` ScriptPatch with a default pipeline | update-by-query, one request per ID | No | `Retry(n)` times (default 10), with an index refresh before each retry of a conflict |
 | `PatchAllAsync`, except the next row | Searches for the IDs one page at a time, then the same as `PatchAsync(ids)` | No | The same as `PatchAsync(ids)` |
 | `PatchAllAsync` ScriptPatch with caching disabled | update-by-query, `conflicts=proceed` | No | None. Throws after the other documents are patched |
-| `RemoveAsync(document)` / `RemoveAsync(documents)` | delete with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` or the document has no version | 429/503/write block: `Retry(n)` times (default 10). 409 is never retried |
+| `RemoveAsync(document)` / `RemoveAsync(documents)` | delete with `if_seq_no`/`if_primary_term` from `Version` | **Yes**, unless `SkipVersionCheck()` or the document has no version | 429/503: `Retry(n)` times (default 10). 409 is never retried, and neither is a write block when the version is checked |
 | `RemoveAsync(id)` / `RemoveAsync(ids)` | delete | No | 429/503/write block: `Retry(n)` times (default 10) |
 | `RemoveAllAsync` (no listeners, no cache) | delete-by-query, `conflicts=proceed` | No | Up to `Retry(n)` more passes (default 10) while conflicts remain, only over the documents that matched at the start. Leftovers are only logged |
 
@@ -143,7 +143,7 @@ The marker has to be a property of the entity, or the next `SaveAsync` drops it,
 
 `o.Retry(n)` allows n retries after the first attempt. What is retried depends on the path:
 
-- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID**: documents rejected with 429 or 503, or because the index is blocked for writes. Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
+- **`AddAsync`/`SaveAsync`/`RemoveAsync`, and patches by ID**: documents rejected with 429 or 503, or because the index is blocked for writes (unless a save or remove checks the version). Default **10**, but only the first starts later than 30 seconds after the first request. See [Automatic Retry Behavior](/guide/crud-operations#automatic-retry-behavior).
 - **Update API** (Script/Partial patches): version conflicts, on the server (`retry_on_conflict = n`). Default **10**.
 - **JsonPatch, ActionPatch and pipeline Partial patches**: version conflicts and failed reads too. The documents that failed are read, changed and written again together. Default **10**, with a delay that doubles from 50 ms up to 2 seconds and the same time limit of 30 seconds.
 - **ScriptPatch with a default pipeline**: version conflicts, with the same default, delay and time limit. The index is refreshed first, because update-by-query finds the document by searching.
@@ -211,11 +211,11 @@ This is last-write-wins at the document level. Elasticsearch re-runs the script 
 await repository.SaveAsync(employee, o => o.SkipVersionCheck());
 ```
 
-::: warning VersionCheck(bool) is obsolete
-Up to 8.0.1, `VersionCheck(bool)` did the opposite of what its parameter says. It now does what it says and gives a compiler warning, so replace it when you upgrade:
+::: warning VersionCheck(bool) no longer compiles
+`VersionCheck(bool)` does the opposite of what its parameter says, so calling it is now a compiler error. Libraries that were compiled against 8.0.1 or older keep working as before. To keep the behavior of your code:
 
-- `VersionCheck(false)` used to keep the check. It now **overwrites the stored document without checking**. If you want to skip the check, use `SkipVersionCheck()`. Otherwise remove the call, because the check is on by default.
-- `VersionCheck(true)` used to skip the check. It now checks. Use `SkipVersionCheck()` if you relied on skipping it.
+- Remove `VersionCheck(false)`. It keeps the check, which is on by default. If you wanted to skip the check, use `SkipVersionCheck()`.
+- Replace `VersionCheck(true)` with `SkipVersionCheck()`. It skips the check. If you wanted to check the version, remove the call.
 :::
 
 `SkipVersionCheck()` applies to `SaveAsync`, to `RemoveAsync(document)` and to JsonPatch, ActionPatch and pipeline Partial patches, by ID or by query.

@@ -544,7 +544,7 @@ catch (VersionConflictDocumentException ex)
 
 - **HTTP 429** (Too Many Requests) — retried with exponential backoff
 - **HTTP 503** (Service Unavailable) — retried with exponential backoff if Elasticsearch reported it. The repository doesn't retry a 503 from a gateway or proxy, because the write may have been applied. The Elasticsearch client does send it to the next node when it is configured with several nodes
-- **HTTP 403** (Forbidden) — retried with exponential backoff only if the index is blocked for writes (`index.blocks.write`). Missing permissions and other blocks are **not** retried
+- **HTTP 403** (Forbidden) — retried with exponential backoff only if the index is blocked for writes (`index.blocks.write`) and the write doesn't check a version. Missing permissions and other blocks are **not** retried
 - **HTTP 409** (Version Conflict) — **not** retried; the caller must handle conflict resolution
 - `DuplicateDocumentException` — **not** retried
 

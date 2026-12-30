@@ -58,6 +58,7 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     private static readonly Dictionary<string, IEnumerable<string>> _headers = new() { ["x-elastic-product"] = ["Elasticsearch"] };
     private readonly HttpRequestInvoker _inner = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path, int StatusCode, string Body)> _responses = new();
+    private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _droppedResponses = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path, int? StatusCode)> _lostResponses = new();
     private readonly ConcurrentQueue<(HttpMethod Method, string Path)> _requests = new();
 
@@ -69,6 +70,9 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
         for (int i = 0; i < count; i++)
             _responses.Enqueue((method, path, statusCode, body));
     }
+
+    /// <summary>Sends the next request with this method whose path contains <paramref name="path"/>, but drops the connection in the middle of the answer.</summary>
+    public void DropResponse(HttpMethod method, string path) => _droppedResponses.Enqueue((method, path));
 
     /// <summary>
     /// Sends the next request with this method whose path contains <paramref name="path"/>, but replaces its response with the error
@@ -86,6 +90,9 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
         where TResponse : TransportResponse, new()
     {
         var response = await GetInvoker(endpoint).RequestAsync<TResponse>(endpoint, boundConfiguration, postData, cancellationToken);
+        if (_droppedResponses.TryPeek(out var dropped) && endpoint.Method == dropped.Method && endpoint.Uri.AbsolutePath.Contains(dropped.Path, StringComparison.Ordinal) && _droppedResponses.TryDequeue(out _))
+            throw new IOException("The response ended prematurely.");
+
         if (!_lostResponses.TryPeek(out var lost) || endpoint.Method != lost.Method || !endpoint.Uri.AbsolutePath.Contains(lost.Path, StringComparison.Ordinal) || !_lostResponses.TryDequeue(out lost))
             return response;
 

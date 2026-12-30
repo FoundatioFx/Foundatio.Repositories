@@ -19,8 +19,11 @@ internal enum WriteStatus
     /// <summary>Any failure not listed below. The write may have been applied, for example when the request timed out.</summary>
     Failed,
 
-    /// <summary>Nothing was written, because of load, a write block or a document that couldn't be read, so it is safe to send again.</summary>
+    /// <summary>Nothing was written, because of load or a document that couldn't be read, so it is safe to send again.</summary>
     Rejected,
+
+    /// <summary>Nothing was written, because the index is blocked for writes. A reindex does that for a moment, until the alias points to the new index.</summary>
+    Blocked,
 
     /// <summary>The ID is taken (create), or the stored document is not the version the write was based on.</summary>
     Conflict,
@@ -40,6 +43,9 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
 
     /// <summary>The stored document may not be the cached one: a failed write can still have been applied, and a conflict means that something else wrote it.</summary>
     public bool IsStoredDocumentUnknown => Status is WriteStatus.Failed or WriteStatus.Conflict;
+
+    /// <summary>No index or alias has the name that was used, so the document can still be in an index with another name.</summary>
+    public bool IsMissingIndex => Status is WriteStatus.NotFound && Error?.Contains("index_not_found_exception", StringComparison.Ordinal) is true;
 
     /// <summary>A version-checked write found no document. Elasticsearch reports it as a conflict and only the reason tells them apart.</summary>
     public bool IsMissingDocument => Status is WriteStatus.Conflict && Error!.EndsWith("no document was found", StringComparison.Ordinal);
@@ -132,8 +138,7 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
         {
             _ when errorType is "document_missing_exception" or "index_not_found_exception" => WriteStatus.NotFound,
             400 when errorType is "o_c_c_not_supported_exception" or "occ_not_supported_exception" => WriteStatus.VersioningNotSupported,
-            // A reindex blocks the old index for a moment, until the alias points to the new one.
-            403 when errorType is "cluster_block_exception" && reason?.Contains("index write (api)") is true => WriteStatus.Rejected,
+            403 when errorType is "cluster_block_exception" && reason?.Contains("index write (api)") is true => WriteStatus.Blocked,
             409 => WriteStatus.Conflict,
             429 => WriteStatus.Rejected,
             // The documents of a multi get have an error without a status.

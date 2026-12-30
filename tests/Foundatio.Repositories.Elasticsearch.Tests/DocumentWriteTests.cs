@@ -7,11 +7,14 @@ using Elastic.Clients.Elasticsearch.QueryDsl;
 using Elastic.Transport;
 using Foundatio.Caching;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
+using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.Indexes;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Exceptions;
 using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
+using Foundatio.Repositories.Queries;
 using Foundatio.Repositories.Utility;
+using Foundatio.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -130,8 +133,8 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var write = changeType switch
         {
             ChangeType.Added => _repository.AddAsync(employees),
-            ChangeType.Saved => _repository.SaveAsync(employees),
-            _ => _repository.RemoveAsync(employees)
+            ChangeType.Saved => _repository.SaveAsync(employees, o => o.SkipVersionCheck()),
+            _ => _repository.RemoveAsync(employees, o => o.SkipVersionCheck())
         };
         await Task.Delay(500, TestCancellationToken);
         Assert.False(write.IsCompleted);
@@ -140,6 +143,49 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(changeType is ChangeType.Removed ? 0 : count, (await _repository.GetByIdsAsync(new Ids(employees.Select(e => e.Id)), o => o.Cache(false))).Count);
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Saved, 1)]
+    [InlineData(ChangeType.Removed, 1)]
+    [InlineData(ChangeType.Saved, 2)]
+    [InlineData(ChangeType.Removed, 2)]
+    public async Task WriteAsync_WhenReindexReplacesTheBlockedIndex_KeepsTheNewerChange(ChangeType changeType, int count)
+    {
+        // Arrange
+        await _client.Indices.DeleteAsync(_configuration.Employees.Name, TestCancellationToken);
+        var oldIndex = new VersionedEmployeeIndex(_faultConfiguration, 1);
+        var newIndex = new VersionedEmployeeIndex(_faultConfiguration, 2);
+        await using AsyncDisposableAction _ = new(async () =>
+        {
+            await oldIndex.DeleteAsync();
+            await newIndex.DeleteAsync();
+        });
+        await oldIndex.ConfigureAsync();
+        using var repository = new EmployeeRepository(oldIndex);
+        var employees = Enumerable.Range(0, count).Select(_ => NewEmployee("newer")).ToList();
+        await repository.AddAsync(employees);
+        var ids = new Ids(employees.Select(e => e.Id));
+        var staleEmployees = await repository.GetByIdsAsync(ids, o => o.Cache(false));
+        await repository.SaveAsync(employees, o => o.ImmediateConsistency());
+        await BlockWritesAsync(true, oldIndex.VersionedName);
+
+        // Act: sequence numbers start again in the new index, so there the newer documents get the versions of the stale ones
+        var write = changeType is ChangeType.Saved ? repository.SaveAsync(staleEmployees) : repository.RemoveAsync(staleEmployees);
+        await newIndex.ConfigureAsync();
+        var reindex = await _client.ReindexAsync(r => r.Source(s => s.Indices(oldIndex.VersionedName)).Dest(d => d.Index(newIndex.VersionedName)), TestCancellationToken);
+        Assert.Equal(count, reindex.Created);
+        var alias = await _client.Indices.UpdateAliasesAsync(a => a.Actions(
+            s => s.Remove(r => r.Index(oldIndex.VersionedName).Alias(oldIndex.Name)),
+            s => s.Add(r => r.Index(newIndex.VersionedName).Alias(newIndex.Name))), TestCancellationToken);
+        Assert.True(alias.IsValidResponse, alias.DebugInformation);
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => write);
+
+        // Assert
+        Assert.Contains("index write (api)", exception.Message);
+        var stored = await repository.GetByIdsAsync(ids, o => o.Cache(false));
+        Assert.Equal(staleEmployees.Select(e => e.Version).Order(), stored.Select(e => e.Version).Order());
+        Assert.Equal(employees.Select(e => e.UpdatedUtc).Order(), stored.Select(e => e.UpdatedUtc).Order());
     }
 
     [Theory]
@@ -156,7 +202,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         int requests = _invoker.CountRequests(method, path);
 
         // Act
-        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employees, o => o.Retry(2)));
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.SaveAsync(employees, o => o.SkipVersionCheck().Retry(2)));
 
         // Assert
         Assert.Contains("index write (api)", exception.Message);
@@ -341,6 +387,92 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         // Assert
         Assert.Equal([("saved", "old")], savedNames);
         Assert.Equal([("conflicted", "newer")], failedNames);
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Added, 1)]
+    [InlineData(ChangeType.Saved, 1)]
+    [InlineData(ChangeType.Removed, 1)]
+    [InlineData(ChangeType.Added, 2)]
+    [InlineData(ChangeType.Saved, 2)]
+    [InlineData(ChangeType.Removed, 2)]
+    public async Task WriteAsync_WhenConnectionDropsInTheAnswer_InvalidatesTheCache(ChangeType changeType, int count)
+    {
+        // Arrange
+        var employees = Enumerable.Range(0, count).Select(_ => NewEmployee("old")).ToList();
+        if (changeType is ChangeType.Added)
+            await _cache.SetAsync($"Employee:{employees[0].Id}", new List<FindHit<Employee>> { new(employees[0].Id, null, 0) });
+        else
+            await _repository.AddAsync(employees, o => o.Cache());
+        employees.ForEach(e => e.Name = "new");
+        _notified.Clear();
+        if (count is 1)
+            _invoker.DropResponse(changeType is ChangeType.Removed ? HttpMethod.DELETE : HttpMethod.PUT, "/_doc/");
+        else
+            _invoker.DropResponse(HttpMethod.POST, "/_bulk");
+
+        // Act
+        await Assert.ThrowsAsync<DocumentException>(() => changeType switch
+        {
+            ChangeType.Added => _repository.AddAsync(employees),
+            ChangeType.Saved => _repository.SaveAsync(employees),
+            _ => _repository.RemoveAsync(employees)
+        });
+
+        // Assert
+        Assert.Empty(_notified);
+        Assert.False(await _cache.ExistsAsync($"Employee:{employees[0].Id}"));
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenConnectionDropsDuringARetry_ReportsTheDocumentsAlreadyAdded()
+    {
+        // Arrange
+        Employee[] employees = [NewEmployee("one"), NewEmployee("two")];
+        _invoker.Respond(HttpMethod.POST, "/_bulk", 200, $$"""
+            {"errors":true,"took":1,"items":[
+              {"create":{"_index":"employees","_id":"{{employees[0].Id}}","status":201,"_seq_no":0,"_primary_term":1} },
+              {"create":{"_index":"employees","_id":"{{employees[1].Id}}","status":429,"error":{{RejectedError}} } }
+            ]}
+            """);
+        _invoker.DropResponse(HttpMethod.PUT, "/_doc/");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<DocumentException>(() => _repository.AddAsync(employees));
+
+        // Assert
+        Assert.Contains($"1 of 2 documents (ids: {employees[1].Id})", exception.Message);
+        Assert.Equal(["one"], _notified);
+    }
+
+    [Theory]
+    [InlineData(ChangeType.Added)]
+    [InlineData(ChangeType.Saved)]
+    [InlineData(ChangeType.Removed)]
+    public async Task WriteAsync_WhenCacheFails_RaisesTheEventsAndThrows(ChangeType changeType)
+    {
+        // Arrange
+        var employee = NewEmployee("one");
+        if (changeType is not ChangeType.Added)
+            await _repository.AddAsync(employee);
+        using var repository = new FailingCacheRepository(_configuration);
+        List<string> events = [];
+        repository.DocumentsAdded.AddSyncHandler((_, _) => events.Add("Added"));
+        repository.DocumentsSaved.AddSyncHandler((_, _) => events.Add("Saved"));
+        repository.DocumentsRemoved.AddSyncHandler((_, _) => events.Add("Removed"));
+        repository.DocumentsChanged.AddSyncHandler((_, args) => events.Add($"Changed {args.ChangeType}"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => changeType switch
+        {
+            ChangeType.Added => repository.AddAsync(employee),
+            ChangeType.Saved => repository.SaveAsync(employee),
+            _ => repository.RemoveAsync(employee)
+        });
+
+        // Assert
+        Assert.Equal("Cache is down", exception.Message);
+        Assert.Equal([$"{changeType}", $"Changed {changeType}"], events);
     }
 
     [Theory]
@@ -618,8 +750,28 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Equal(5, removed);
         Assert.Equal(new[] { logs[1].Id, added.Id }.Order(), remaining.Select(l => l.Id).Order());
         Assert.Equal(3, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
-        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_pit") - opened);
-        Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.POST, "/_pit") - opened);
+        Assert.Equal(2, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Fact]
+    public async Task RemoveAllAsync_WhenDocumentsAreAddedDuringRetry_Ends()
+    {
+        // Arrange: the first document conflicts, and each page of the retry adds two more
+        await AddThenSaveUnsearchableAsync([LogEventGenerator.Generate(date: DateTimeOffset.UtcNow)]);
+        int added = 0;
+        _logRepository.BeforeQuery.AddHandler(async (_, _) =>
+        {
+            if (added < 100 && _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query") > 0)
+                added += (await _client.BulkAsync(b => b.Index(_configuration.DailyLogEvents.GetIndex(DateTimeOffset.UtcNow)).Refresh(Refresh.True).IndexMany([LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString()), LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString())]), TestCancellationToken)).Items.Count;
+        });
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q, o => o.Retry(1).PageLimit(1));
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.InRange(added, 2, 99);
     }
 
     [Theory]
@@ -725,6 +877,19 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAllAsync_WhenConnectionDropsDuringDeleteByQuery_ThrowsAndDoesNotDeleteAgain()
+    {
+        // Arrange
+        await _logRepository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency());
+        _invoker.DropResponse(HttpMethod.POST, "/_delete_by_query");
+
+        // Act & Assert
+        await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(q => q));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
+        Assert.Equal(1, _invoker.CountRequests(HttpMethod.DELETE, "/_pit"));
+    }
+
+    [Fact]
     public async Task RemoveAllAsync_WhenDeleteByQueryFailsForOneIndex_NotifiesAndThrows()
     {
         // Arrange
@@ -734,7 +899,11 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         var response = await _client.Indices.PutSettingsAsync(index, r => r.Settings(s => s.Blocks(b => b.Write(true))), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
         var changeTypes = new List<ChangeType>();
-        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) => changeTypes.Add(args.Message.ChangeType));
+        _logRepository.BeforePublishEntityChanged.AddSyncHandler((_, args) =>
+        {
+            changeTypes.Add(args.Message.ChangeType);
+            throw new NotSupportedException();
+        });
 
         // Act
         var exception = await Assert.ThrowsAsync<DocumentException>(() => _logRepository.RemoveAllAsync(o => o.ImmediateConsistency()));
@@ -754,15 +923,18 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         // Arrange
         using var repository = new FilteredLogEventRepository(_faultConfiguration, useConfigureQuery);
         var hidden = await repository.AddAsync(LogEventGenerator.Generate(companyId: "other tenant"), o => o.ImmediateConsistency());
-        await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
-        var query = new RepositoryQuery<LogEvent>();
+        var found = await repository.AddAsync(LogEventGenerator.Generate(companyId: "tenant"), o => o.ImmediateConsistency());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        var query = new RepositoryQuery<LogEvent>().Id(hidden.Id, found.Id);
 
         // Act
         long removed = await repository.RemoveAllAsync(query);
 
         // Assert
         Assert.Equal(1, removed);
-        Assert.Empty(query.Values);
+        Assert.Equal([found.Id], _notified.OfType<string>());
+        Assert.Single(query.Values);
+        Assert.Equal(2, query.GetIds().Count);
         Assert.True(await repository.ExistsAsync(hidden.Id));
     }
 
@@ -824,18 +996,24 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.Contains(Log.LogEntries, l => l.LogLevel is LogLevel.Warning && l.Message.Contains("1 unresolved version conflicts"));
     }
 
-    [Fact]
-    public async Task RemoveAllAsync_WithDeleteByQuery_RemovesDocumentsFromCache()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveAllAsync_WithDeleteByQuery_RemovesDocumentsFromCacheAndNotifies(bool canClosePointInTime)
     {
         // Arrange
         using var repository = new DailyLogEventRepository(_faultConfiguration);
         var log = await repository.AddAsync(LogEventGenerator.Generate(), o => o.ImmediateConsistency().Cache());
+        repository.BeforePublishEntityChanged.AddSyncHandler((_, args) => _notified.Add(args.Message.Id));
+        if (!canClosePointInTime)
+            _invoker.DropResponse(HttpMethod.DELETE, "/_pit");
 
         // Act
         long removed = await repository.RemoveAllAsync(q => q.Id(log.Id), o => o.Cache(false));
 
         // Assert
         Assert.Equal(1, removed);
+        Assert.Contains(log.Id, _notified);
         Assert.Equal(1, _invoker.CountRequests(HttpMethod.POST, "/_delete_by_query"));
         Assert.Null(await repository.GetByIdAsync(log.Id, o => o.Cache()));
     }
@@ -866,17 +1044,15 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task SaveAsync_WithVersionCheckOption_ChecksOnlyWhenTrue()
+    public async Task SaveAsync_WithSkipVersionCheck_OverwritesNewerDocument()
     {
         // Arrange
         var employee = await _repository.AddAsync(NewEmployee("one"));
         employee.Version = "1:9999";
 
         // Act & Assert
-#pragma warning disable CS0618 // Obsolete, but it still has to do what its parameter says.
-        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee, o => o.VersionCheck(true)));
-        await _repository.SaveAsync(employee, o => o.VersionCheck(false));
-#pragma warning restore CS0618
+        await Assert.ThrowsAsync<VersionConflictDocumentException>(() => _repository.SaveAsync(employee));
+        await _repository.SaveAsync(employee, o => o.SkipVersionCheck());
     }
 
     [Fact]
@@ -1028,6 +1204,9 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     {
         var response = await _client.Indices.PutSettingsAsync("daily-logevents-*", r => r.Settings(s => s.RefreshInterval(Duration.MinusOne)), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
+
+        // Waits for a scheduled refresh that is still running, which could otherwise make the next write searchable.
+        await _client.Indices.RefreshAsync("daily-logevents-*", TestCancellationToken);
     }
 
     private static Employee NewEmployee(string name) => EmployeeGenerator.Generate(ObjectId.GenerateNewId().ToString(), name);
@@ -1040,9 +1219,9 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
         Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 
-    private async Task BlockWritesAsync(bool isBlocked)
+    private async Task BlockWritesAsync(bool isBlocked, string? index = null)
     {
-        var response = await _client.Indices.PutSettingsAsync(_configuration.Employees.Name, r => r.Settings(s => s.Blocks(b => b.Write(isBlocked))), TestCancellationToken);
+        var response = await _client.Indices.PutSettingsAsync(index ?? _configuration.Employees.Name, r => r.Settings(s => s.Blocks(b => b.Write(isBlocked))), TestCancellationToken);
         Assert.True(response.IsValidResponse, response.DebugInformation);
     }
 
@@ -1056,6 +1235,13 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
             return base.InvalidateCacheAsync(documents, changeType);
         }
+    }
+
+    /// <summary>Can't remove a written document from the cache.</summary>
+    private sealed class FailingCacheRepository(MyAppElasticConfiguration configuration) : EmployeeRepository(configuration)
+    {
+        protected override Task InvalidateCacheAsync(IReadOnlyCollection<ModifiedDocument<Employee>> documents, ChangeType? changeType = null)
+            => throw new InvalidOperationException("Cache is down");
     }
 
     /// <summary>A clock on which every request takes <paramref name="requestDuration"/>.</summary>

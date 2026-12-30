@@ -87,7 +87,7 @@ Patch operations always use `ChangeType.Saved`. The `Id` field in the `EntityCha
 | `PatchAsync(id, ...)` | Document ID | One message per patched document |
 | `PatchAsync(Ids, ...)` | Document ID | One message **per modified ID** (noop and failed IDs excluded) |
 | `PatchAllAsync`, except an uncached `ScriptPatch` | Document ID | One message **per modified ID** (sent per-batch) |
-| `PatchAllAsync` with an uncached `ScriptPatch` and explicit IDs | Document ID | One message **per ID** in the query |
+| `PatchAllAsync` with an uncached `ScriptPatch` and explicit IDs | Document ID | One message **per ID** that matches the query when the call starts |
 | `PatchAllAsync` with an uncached `ScriptPatch` and a filter-only query | `null` | Single type-level notification |
 
 ::: info
