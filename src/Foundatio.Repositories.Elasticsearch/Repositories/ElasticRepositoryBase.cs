@@ -962,7 +962,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 }
 
                 return true;
-            }, options.Clone()).AnyContext();
+            }, options.Clone().ReadWholeDocuments()).AnyContext();
 
             affectedRecords += modifiedRecords;
         }
@@ -1059,7 +1059,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 }
 
                 return true;
-            }, options.Clone()).AnyContext();
+            }, options.Clone().ReadWholeDocuments()).AnyContext();
 
             affectedRecords += modifiedRecords;
         }

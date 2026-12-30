@@ -759,6 +759,8 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 
 Default excludes are only applied when **no explicit excludes** are set on the query. As soon as the caller specifies any `.Exclude()` call, the defaults are skipped entirely. This prevents unexpected interactions between default and explicit excludes.
 
+A `JsonPatch` or `ActionPatch` on several documents writes back the documents it read, so it always reads every field and ignores includes and excludes.
+
 ### Required Fields
 
 Repositories can register fields that must always be present when any caller-specified `_source` field restrictions are active. This is useful for:
