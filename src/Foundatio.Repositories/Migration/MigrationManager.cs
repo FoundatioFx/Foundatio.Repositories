@@ -109,6 +109,11 @@ public class MigrationManager
                 if (cancellationToken.IsCancellationRequested)
                     return MigrationResult.Cancelled;
 
+                using var migrationScope = _logger.BeginScope(s => s
+                    .Property("MigrationId", migrationInfo.Migration.GetId())
+                    .Property("MigrationType", migrationInfo.Migration.MigrationType)
+                    .PropertyIf("MigrationVersion", migrationInfo.Migration.Version, migrationInfo.Migration.Version.HasValue));
+
                 // stuck on non-resumable versioned migration, must be manually fixed
                 if (migrationInfo.Migration.MigrationType == MigrationType.Versioned && migrationInfo.State != null && migrationInfo.State.StartedUtc > DateTime.MinValue)
                 {

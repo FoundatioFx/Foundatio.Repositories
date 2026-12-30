@@ -55,6 +55,7 @@ public class SnapshotJob : IJob
         }
 
         string snapshotName = _timeProvider.GetUtcNow().UtcDateTime.ToString("'" + Repository + "-'yyyy-MM-dd-HH-mm");
+        using var snapshotScope = _logger.BeginScope(s => s.Property("Repository", Repository).Property("SnapshotName", snapshotName));
         _logger.LogInformation("Starting {Repository} snapshot {SnapshotName}...", Repository, snapshotName);
 
         await _lockProvider.TryUsingAsync("es-snapshot", async lockCancellationToken =>

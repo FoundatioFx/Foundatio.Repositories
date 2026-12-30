@@ -102,6 +102,8 @@ public class CleanupIndexesJob : IJob
                 break;
             }
 
+            using var indexScope = _logger.BeginScope("IndexName", oldIndex.Index);
+
             _logger.LogInformation("Acquiring lock to delete index {OldIndex}", oldIndex.Index);
             try
             {

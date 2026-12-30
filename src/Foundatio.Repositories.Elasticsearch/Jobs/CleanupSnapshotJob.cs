@@ -65,6 +65,8 @@ public class CleanupSnapshotJob : IJob
 
     private async Task DeleteOldSnapshotsAsync(string repo, TimeSpan maxAge, CancellationToken cancellationToken)
     {
+        using var repositoryScope = _logger.BeginScope("Repository", repo);
+
         var sw = Stopwatch.StartNew();
         var result = await _client.Snapshot.GetAsync(
             repo,

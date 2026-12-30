@@ -189,6 +189,8 @@ public class ElasticConfiguration : IElasticConfiguration
 
     private async Task ConfigureIndexInternalAsync(IIndex idx, bool beginReindexingOutdated)
     {
+        using var indexScope = _logger.BeginScope("IndexName", idx.Name);
+
         await idx.ConfigureAsync().AnyContext();
         await idx.MaintainAsync(includeOptionalTasks: false).AnyContext();
 
