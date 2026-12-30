@@ -236,7 +236,7 @@ await repository.FindAsync(query, o => o.SnapshotPagingLifetime(TimeSpan.FromMin
 
 // Search-after paging
 await repository.FindAsync(query, o => o.SearchAfterPaging());
-await repository.FindAsync(query, o => o.SearchAfterToken("token"));
+await repository.FindAsync(query, o => o.SearchAfterToken(token, serializer));
 ```
 
 ### Soft Delete Options

@@ -5,7 +5,6 @@ using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Extensions;
-using Foundatio.Repositories.Models;
 using Foundatio.Repositories.Options;
 using Foundatio.Serializer;
 using Foundatio.Utility;
@@ -196,8 +195,6 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
     /// </remarks>
     public class SearchAfterQueryBuilder : IElasticQueryBuilder
     {
-        private const string Id = nameof(IIdentity.Id);
-
         // Internal Lucene/relevance sort keys that are not stable across index refreshes or
         // segment merges. Using them as a search_after cursor in Live paging mode can silently
         // skip documents or terminate paging early while the index is being written to.
@@ -222,7 +219,6 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                 sortFields ??= new List<SortOptions>();
 
                 var resolver = ctx.GetMappingResolver();
-                string idField = resolver.GetResolvedField(Id) ?? "_id";
 
                 // Live search_after paging with an unstable sort key (e.g. _doc, _score) is only safe
                 // within a Point-In-Time: index refreshes and segment merges can invalidate the cursor,
@@ -235,24 +231,18 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                 // with the same warning for every page of a long-running paging session.
                 bool alreadyWarned = ctx.Options.SafeGetOption<bool>(SearchAfterQueryExtensions.UnstableSortWarnedKey, false);
 
-                // Single pass: resolve each sort's unstable field name (if any) once to check
-                // both for the ID tiebreaker and for unstable sort keys, avoiding redundant
-                // resolver calls. SortOptions is a discriminated union: _doc/_score can arrive
-                // either as a FieldSort with a literal field name, or as the ES client's typed
-                // Doc/Score variants, so both shapes need to be checked.
-                bool hasIdField = false;
+                // SortOptions is a discriminated union: _doc/_score can arrive either as a FieldSort
+                // with a literal field name, or as the ES client's typed Doc/Score variants, so both
+                // shapes need to be checked.
                 foreach (var sort in sortFields)
                 {
                     string? fieldName;
-                    bool isIdField = false;
 
                     if (sort?.Field?.Field is { } sortField)
                     {
                         fieldName = resolver.GetSortFieldName(sortField);
                         if (fieldName is null)
                             continue;
-
-                        isIdField = String.Equals(fieldName, idField, StringComparison.Ordinal);
                     }
                     else if (sort?.Doc is not null)
                     {
@@ -267,9 +257,6 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                         continue;
                     }
 
-                    if (isIdField)
-                        hasIdField = true;
-
                     if (warnOnUnstableSort && !alreadyWarned && UnstableSortFields.Contains(fieldName))
                     {
                         var logger = (ctx.Options.GetElasticIndex() as IHaveLogger)?.Logger ?? NullLogger.Instance;
@@ -279,10 +266,10 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
                     }
                 }
 
-                if (!hasIdField)
-                {
-                    sortFields.Add(new FieldSort { Field = idField });
-                }
+                DefaultSortQueryBuilder.EnsureIdSort(ctx, sortFields);
+
+                // The cursor would move past the documents of a failed shard, so fail the search instead of skipping them.
+                ctx.Search.AllowPartialSearchResults(false);
 
                 // Reverse sort orders if searching before
                 if (ctx.Options.HasSearchBefore())

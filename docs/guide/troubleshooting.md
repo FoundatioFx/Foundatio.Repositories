@@ -499,6 +499,7 @@ curl http://localhost:9200/employees/_stats
 | `mapper_parsing_exception` | Type mismatch | Check field types in mapping |
 | `version_conflict_engine_exception` | Concurrent modification | Implement retry or skip version check |
 | `search_phase_execution_exception` | Query error | Check query syntax |
+| `all shards failed` or `Partial shards failure` when using search-after paging | Often an index that doesn't map `id`; Elasticsearch's response then says `No mapping found for [id] in order to sort on` | Use point-in-time or snapshot paging, see [Indexes without an `id` mapping](/guide/querying#indexes-without-an-id-mapping) |
 | `circuit_breaking_exception` | Memory limit | Reduce batch size |
 | `cluster_block_exception` | Cluster read-only | Check disk space |
 | `es_rejected_execution_exception` ("rejected execution of coordinating operation") | Indexing pressure limit exceeded, often during reindex of large documents | Lower `ReindexBatchSize`/`ReindexRequestsPerSecond`, see [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) |
