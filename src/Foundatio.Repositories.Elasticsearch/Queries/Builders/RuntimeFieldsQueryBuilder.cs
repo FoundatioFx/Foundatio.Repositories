@@ -119,6 +119,7 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
 
                     runtimeMappings[new Field(field.Name)] = runtimeField;
                 }
+
                 ctx.Search.RuntimeMappings(runtimeMappings);
             }
 
