@@ -965,6 +965,7 @@ public sealed class LogEventIndex : DailyIndex<LogEvent>
 1. **Index Expiration**: Each index has an expiration date based on its date + `MaxIndexAge`
 2. **Maintenance Job**: `MaintainIndexesAsync()` checks for expired indexes
 3. **Automatic Deletion**: If `DiscardExpiredIndexes` is true, expired indexes are deleted
+4. **Implausible Dates**: An index whose name reads as a date more than 500 years away, such as `logs-v1-1448.04.24`, was probably named with a non-Gregorian calendar. Maintenance logs a warning and keeps the index and its umbrella alias
 
 ```csharp
 // Index: logs-v1-2024.01.15

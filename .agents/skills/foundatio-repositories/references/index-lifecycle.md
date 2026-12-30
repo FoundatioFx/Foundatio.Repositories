@@ -268,6 +268,7 @@ public LogEventIndex(IElasticConfiguration configuration)
 2. `MaintainIndexesAsync()` checks for expired indexes
 3. If `DiscardExpiredIndexes = true`, expired indexes are deleted
 4. Writes to dates older than `MaxIndexAge` throw `ArgumentException`
+5. An index whose name reads as a date more than 500 years away (a non-Gregorian calendar) is logged as a warning and never expires
 
 ### Running Maintenance
 

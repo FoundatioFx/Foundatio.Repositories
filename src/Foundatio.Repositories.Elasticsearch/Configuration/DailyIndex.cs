@@ -28,6 +28,12 @@ namespace Foundatio.Repositories.Elasticsearch.Configuration;
 public class DailyIndex : VersionedIndex
 {
     protected static readonly CultureInfo EnUs = new("en-US");
+
+    /// <summary>
+    /// The default calendars of all .NET cultures are either Gregorian or at least 543 years away from it.
+    /// </summary>
+    private const int MaxPlausibleYearsFromNow = 500;
+
     private readonly List<IndexAliasAge> _aliases = new();
     private readonly Lazy<IReadOnlyCollection<IndexAliasAge>> _frozenAliases;
     private readonly ICacheClient _aliasCache;
@@ -87,6 +93,17 @@ public class DailyIndex : VersionedIndex
     protected virtual DateTime GetIndexExpirationDate(DateTime utcDate)
     {
         return MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero ? utcDate.EndOfDay().SafeAdd(MaxIndexAge.Value) : DateTime.MaxValue;
+    }
+
+    private bool HasImplausibleDate(DateTime utcDate)
+    {
+        // DateTime.MaxValue means that the index name has no readable date.
+        return utcDate != DateTime.MaxValue && Math.Abs(Configuration.TimeProvider.GetUtcNow().Year - utcDate.Year) > MaxPlausibleYearsFromNow;
+    }
+
+    private DateTime GetRetentionExpirationDate(DateTime utcDate)
+    {
+        return HasImplausibleDate(utcDate) ? DateTime.MaxValue : GetIndexExpirationDate(utcDate);
     }
 
     public IReadOnlyCollection<IndexAliasAge> Aliases => _frozenAliases.Value;
@@ -301,6 +318,12 @@ public class DailyIndex : VersionedIndex
         if (indexes.Count == 0)
             return;
 
+        if (MaxIndexAge.HasValue)
+        {
+            foreach (var index in indexes.Where(i => HasImplausibleDate(i.DateUtc)))
+                _logger.LogWarning("Retention does not apply to index {Index}: its name reads as the year {Year}, so it was probably created with a non-Gregorian calendar", index.Index, index.DateUtc.Year);
+        }
+
         await UpdateAliasesAsync(indexes).AnyContext();
 
         if (includeOptionalTasks && DiscardExpiredIndexes && MaxIndexAge.HasValue && MaxIndexAge > TimeSpan.Zero)
@@ -316,7 +339,7 @@ public class DailyIndex : VersionedIndex
 
         foreach (var indexGroup in indexes.OrderBy(i => i.Version).GroupBy(i => i.DateUtc))
         {
-            var indexExpirationDate = GetIndexExpirationDate(indexGroup.Key);
+            var indexExpirationDate = GetRetentionExpirationDate(indexGroup.Key);
 
             // Ensure the current version is always set.
             if (Configuration.TimeProvider.GetUtcNow().UtcDateTime < indexExpirationDate)
@@ -384,7 +407,7 @@ public class DailyIndex : VersionedIndex
             return;
 
         var sw = new Stopwatch();
-        foreach (var index in indexes.Where(i => Configuration.TimeProvider.GetUtcNow().UtcDateTime > GetIndexExpirationDate(i.DateUtc)))
+        foreach (var index in indexes.Where(i => Configuration.TimeProvider.GetUtcNow().UtcDateTime > GetRetentionExpirationDate(i.DateUtc)))
         {
             sw.Restart();
             try
