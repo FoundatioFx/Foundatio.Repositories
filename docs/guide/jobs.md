@@ -168,6 +168,8 @@ public class CleanupIndexesJob : IJob
 }
 ```
 
+Both cleanup jobs stop when the host shuts down. The run ends as cancelled, no further deletes are sent, and `OnIndexDeleteFailure`, `OnSnapshotDeleteFailure` and `OnCompleted` aren't called for it. A delete that times out is still a failed delete, and the cleanup continues with the next one.
+
 ### ElasticMigrationJob
 
 `ElasticMigrationJobBase` is an **abstract, opt-in** base class for a job that runs pending data migrations and then reindexes every outdated versioned index:
