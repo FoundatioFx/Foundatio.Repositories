@@ -1825,6 +1825,25 @@ public sealed class IndexTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetIndexesAsync_WithVersionedIndex_SetsCurrentVersionOnlyOnTheTargetOfTheAlias()
+    {
+        // Arrange
+        string name = $"list-{Guid.NewGuid():N}";
+        var index = new ListableVersionedIndex(_configuration, name, 2);
+        await using var _ = new AsyncDisposableAction(() => index.DeleteAsync());
+        await _client.Indices.CreateAsync($"{name}-v1", d => d.Aliases(a => a.Add(name, new Alias())), TestCancellationToken);
+        await _client.Indices.CreateAsync($"{name}-v2", TestCancellationToken);
+
+        // Act
+        var currentVersions = await index.GetCurrentVersionsAsync();
+
+        // Assert
+        Assert.Equal(2, currentVersions.Count);
+        Assert.Equal(1, currentVersions[$"{name}-v1"]);
+        Assert.Equal(-1, currentVersions[$"{name}-v2"]);
+    }
+
+    [Fact]
     public async Task DeleteIndexesAsync_WhenMarkerExists_ClearsMarker()
     {
         // Arrange
@@ -1882,5 +1901,14 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         // Act & Assert — VersionedEmployeeIndex uses the same "employees" alias
         var ex = Assert.Throws<ArgumentException>(() => config.AddIndex(new VersionedEmployeeIndex(config, 1)));
         Assert.Contains("employees", ex.Message);
+    }
+
+    private sealed class ListableVersionedIndex(IElasticConfiguration configuration, string name, int version) : VersionedIndex(configuration, name, version)
+    {
+        public async Task<Dictionary<string, int>> GetCurrentVersionsAsync()
+        {
+            var indexes = await GetIndexesAsync();
+            return indexes.ToDictionary(i => i.Index, i => i.CurrentVersion);
+        }
     }
 }
