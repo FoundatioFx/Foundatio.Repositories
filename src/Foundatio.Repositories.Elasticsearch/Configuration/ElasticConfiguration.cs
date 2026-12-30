@@ -227,6 +227,11 @@ public class ElasticConfiguration : IElasticConfiguration
         return Task.WhenAll(tasks);
     }
 
+    public Task<IReadOnlyCollection<IndexCompatibilityInfo>> GetIndexCompatibilityAsync(IEnumerable<IIndex>? indexes = null, CancellationToken cancellationToken = default)
+    {
+        return IndexCompatibilityReader.ReadAsync(Client, indexes ?? Indexes, _logger, cancellationToken);
+    }
+
     public async Task DeleteIndexesAsync(IEnumerable<IIndex>? indexes = null)
     {
         if (indexes is null)

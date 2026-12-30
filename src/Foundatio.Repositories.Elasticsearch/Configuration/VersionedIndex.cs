@@ -345,6 +345,22 @@ public class VersionedIndex : Index, IVersionedIndex
         return -1;
     }
 
+    internal override string PhysicalIndexPattern => $"{Name}-v*";
+
+    internal override bool IsPhysicalIndexName(string name)
+    {
+        int version = GetIndexVersion(name);
+        if (version < 0)
+            return false;
+
+        // A retained version can use another partition format, such as daily partitions left behind by a monthly index.
+        if (HasMultipleIndexes)
+            return true;
+
+        string versionedName = $"{Name}-v{version}";
+        return String.Equals(name, versionedName, StringComparison.Ordinal) || String.Equals(name, $"{versionedName}-error", StringComparison.Ordinal);
+    }
+
     protected virtual int GetIndexVersion(string name)
     {
         if (String.IsNullOrEmpty(name))

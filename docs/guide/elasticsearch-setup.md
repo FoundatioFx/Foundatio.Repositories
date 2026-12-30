@@ -163,6 +163,7 @@ public interface IElasticConfiguration : IDisposable
 
     Task ConfigureIndexesAsync(IEnumerable<IIndex> indexes = null);
     Task MaintainIndexesAsync(IEnumerable<IIndex> indexes = null);
+    Task<IReadOnlyCollection<IndexCompatibilityInfo>> GetIndexCompatibilityAsync(IEnumerable<IIndex> indexes = null, CancellationToken cancellationToken = default);
     Task DeleteIndexesAsync(IEnumerable<IIndex> indexes = null);
     Task ReindexAsync(IEnumerable<IIndex> indexes = null);
 }
