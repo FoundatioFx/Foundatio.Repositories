@@ -173,6 +173,8 @@ Don't use `o.VersionCheck(false)` to skip the check. It's currently inverted: `V
 await repository.RemoveAsync("employee-123");
 ```
 
+This also removes a document that is soft-deleted, unless you set a [soft delete mode](/guide/soft-deletes#removeasync-hard-delete). An ID that doesn't exist is ignored.
+
 ### Remove Document
 
 ```csharp
