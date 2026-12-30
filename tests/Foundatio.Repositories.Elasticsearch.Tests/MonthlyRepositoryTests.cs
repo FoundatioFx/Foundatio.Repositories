@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
@@ -37,6 +39,24 @@ public sealed class MonthlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task BatchProcessAsync_WithSameIdInMultipleIndexes_ProcessesEveryDocument()
+    {
+        // Arrange
+        await AddWithSameIdAsync("id1", "path1", "path2", "path3");
+        var paths = new List<string>();
+
+        // Act
+        await _fileAccessHistoryRepository.BatchProcessAsync(q => q, results =>
+        {
+            paths.AddRange(results.Documents.Select(d => d.Path));
+            return Task.FromResult(true);
+        }, o => o.PageLimit(2));
+
+        // Assert
+        Assert.Equal(["path1", "path2", "path3"], paths);
+    }
+
+    [Fact]
     public async Task AddAsyncWithCurrentDateViaDocumentsAdding()
     {
         _configuration.TimeProvider = new FakeTimeProvider(new DateTimeOffset(2023, 02, 1, 0, 0, 0, TimeSpan.Zero));
@@ -68,5 +88,11 @@ public sealed class MonthlyRepositoryTests : ElasticRepositoryTestBase
         }
 
         return Task.CompletedTask;
+    }
+
+    private Task AddWithSameIdAsync(string id, params string[] paths)
+    {
+        var utcDate = new DateTime(2023, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        return _fileAccessHistoryRepository.AddAsync(paths.Select((path, index) => new FileAccessHistory { Id = id, Path = path, AccessedDateUtc = utcDate.AddMonths(index) }), o => o.ImmediateConsistency());
     }
 }
