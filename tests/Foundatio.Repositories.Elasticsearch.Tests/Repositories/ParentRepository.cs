@@ -1,6 +1,7 @@
 ﻿using System.Linq;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
+using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
 using Foundatio.Repositories.Models;
@@ -11,7 +12,9 @@ public interface IParentRepository : ISearchableRepository<Parent> { }
 
 public class ParentRepository : ElasticRepositoryBase<Parent>, IParentRepository
 {
-    public ParentRepository(MyAppElasticConfiguration elasticConfiguration) : base(elasticConfiguration.ParentChild)
+    public ParentRepository(MyAppElasticConfiguration elasticConfiguration) : this(elasticConfiguration.ParentChild) { }
+
+    public ParentRepository(IIndex index) : base(index)
     {
         BeforeQuery.AddHandler(OnBeforeQuery);
         DocumentsChanging.AddHandler(OnDocumentsChanging);

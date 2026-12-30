@@ -6,12 +6,17 @@ namespace Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration.
 
 public sealed class ParentChildIndex : VersionedIndex
 {
-    public ParentChildIndex(IElasticConfiguration configuration) : base(configuration, "parentchild", 1) { }
+    private readonly int _shards;
+
+    public ParentChildIndex(IElasticConfiguration configuration, string name = "parentchild", int shards = 1) : base(configuration, name, 1)
+    {
+        _shards = shards;
+    }
 
     public override void ConfigureIndex(CreateIndexRequestDescriptor idx)
     {
         base.ConfigureIndex(idx
-            .Settings(s => s.NumberOfReplicas(0).NumberOfShards(1))
+            .Settings(s => s.NumberOfReplicas(0).NumberOfShards(_shards))
             .Mappings<IParentChildDocument>(m => m
                 .Properties(p => p
                     .SetupDefaults()

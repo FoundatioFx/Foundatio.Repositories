@@ -150,7 +150,7 @@ namespace Foundatio.Repositories
     /// If the same field appears in both includes and excludes, the include takes precedence.
     /// </summary>
     /// <remarks>
-    /// ID-based caching is skipped when includes or excludes are active to avoid storing incomplete documents in the cache.
+    /// Results are not cached by ID when includes or excludes are active, to avoid storing incomplete documents in the cache.
     /// </remarks>
     public static class FieldIncludesCommandExtensions
     {

@@ -109,6 +109,17 @@ var employee = await repository.GetByIdAsync(id,
     o => o.Cache().CacheExpiresIn(TimeSpan.FromMinutes(30)));
 ```
 
+### What Is Cached by ID
+
+Entries stored by document ID answer later unfiltered reads and supply the originals that `SaveAsync` and `RemoveAsync` load, so only complete, current documents are stored there:
+
+- **Projected reads** (`Include`, `Exclude`, `IncludeMask`, `ExcludeMask`, `OnlyIds`) are never cached by ID. `GetByIdAsync`, `GetByIdsAsync`, `FindOneAsync` and `FindAsync` only cache them under an explicit cache key, not under the repository's `DefaultCacheKey`. They don't call `AddDocumentsToCacheAsync`, so an override can't store a partial document under its own keys. A projection that `ConfigureOptions` adds to every call turns off caching by ID, so use `AddDefaultExclude` instead.
+- **Projected ID reads can be answered by a complete cached document**. Cached documents may not have the fields that the repository excludes by default (`AddDefaultExclude`, or `Idx` with custom fields). A read that includes one of those fields, or sets its own excludes, which replace the default ones, goes to Elasticsearch unless it has an explicit cache key.
+- **Search results** can lag behind writes, so `FindOneAsync` and ID reads that have to search only cache by ID with `ImmediateConsistency()`. ID reads search for a child document without routing, so pass its routing to read and cache it in real time. `GetByIdsAsync` also searches for a time-series document that isn't in the index its ID maps to. If an eventually consistent search finds a document, none of the documents from that call are cached by ID.
+- **Documents read from a custom cache key** can be outdated because writes don't invalidate it. When `GetByIdsAsync` finds only some IDs under its key, the combined result is stored under that key only.
+- **Routed IDs** only match a cached document with the same routing, and `GetByIdsAsync` doesn't search for them in other routes. An ID without routing matches any document with that ID. Elasticsearch uses routing only to pick the shard, so a routed read can still return a document from another route if both routes share a shard. If that matters, compare the parent ID of the returned document.
+- **Cached reads don't apply search filters**, so a cached child is returned until its entry expires after its parent is soft-deleted.
+
 ### Cache Options
 
 ```csharp
@@ -130,6 +141,9 @@ o.CacheExpiresAt(DateTime.UtcNow.AddHours(1))
 
 // Read from cache only (don't write)
 o.ReadCache()
+
+// Write to cache but don't read from it
+o.Cache().ReadCache(false)
 
 // Disable caching for this operation
 o.Cache(false)
@@ -473,7 +487,8 @@ protected virtual async Task AddDocumentsToCacheAsync(
     }
 
     // Don't add dirty read documents by ID - they may be out of sync
-    if (isDirtyRead)
+    // Don't add partial documents by ID - later reads expect complete ones
+    if (isDirtyRead || HasProjection(options))
         return;
 
     // Only cache by ID for real-time reads
@@ -666,6 +681,8 @@ See [Required Fields](querying.md#required-fields) for full details on injection
 The repository automatically registers these as required fields:
 - `Id` (always required)
 - `CreatedUtc` (if entity implements `IHaveCreatedDate`)
+- `UpdatedUtc` (if entity implements `IHaveDates`)
+- `IsDeleted` (if entity implements `ISupportSoftDeletes`), so that ID reads can leave out soft-deleted documents
 
 ### Use Cases
 

@@ -1960,6 +1960,19 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task RemoveAsync_WithMissingTimeSeriesDocument_RemovesFoundDocuments()
+    {
+        // Arrange
+        var log = await _dailyRepository.AddAsync(LogEventGenerator.Default, o => o.ImmediateConsistency());
+
+        // Act
+        await _dailyRepository.RemoveAsync(new Ids(log.Id, ObjectId.GenerateNewId().ToString()), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Null(await _dailyRepository.GetByIdAsync(log.Id));
+    }
+
+    [Fact]
     public async Task RemoveAllAsync()
     {
         await _identityRepository.RemoveAllAsync();
