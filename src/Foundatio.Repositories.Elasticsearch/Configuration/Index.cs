@@ -319,7 +319,8 @@ public class Index : IIndex, IHaveLogger
         {
             if (name.Contains("*") || name.Contains("?"))
             {
-                var getResponse = await Configuration.Client.Indices.GetAsync(Indices.Parse(name), d => d.LimitToNamesAndAliases().IgnoreUnavailable()).AnyContext();
+                // Closed indexes must be deleted too, but the get index API only matches open indexes by default.
+                var getResponse = await Configuration.Client.Indices.GetAsync(Indices.Parse(name), d => d.ExpandWildcards(ExpandWildcard.Open, ExpandWildcard.Closed).LimitToNamesAndAliases().IgnoreUnavailable()).AnyContext();
                 if (getResponse.IsValidResponse && getResponse.Indices is not null)
                 {
                     foreach (var kvp in getResponse.Indices)
