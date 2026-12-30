@@ -137,6 +137,8 @@ IReadOnlyRepository<T>
 - **Don't trust `_source.version`**: The `version` field stored in the document body is the version the last write started from, not the current one. Repository reads (including `FindAsAsync<TResult>` when `TResult` implements `IVersioned` on a versioned repository) overwrite it from metadata; raw Elasticsearch queries and `top_hits` aggregations don't. Versions captured before a reindex aren't valid against the new index; re-read instead of reusing them.
 - **`PatchAllAsync` ScriptPatch without cache can skip documents**: It uses update-by-query with `conflicts=proceed`; documents modified concurrently are skipped and only a warning is logged.
 - **Register repositories as singletons**: Repository instances maintain internal state (index configuration, cache references).
+- **Soft delete modes need separate cache keys**: "Not found" that a `FindOneAsync` without soft-deleted documents cached first also answers later `IncludeSoftDeletes()` reads with that key, until the entry expires.
+- **Projections of soft-deletable models always include `IsDeleted`**: It is a required field, so that ID reads can leave out soft-deleted documents.
 - **`FieldEquals` with multiple values is OR**: `.FieldEquals(e => e.Field, "A", "B")` produces an OR filter, not AND.
 - **`FieldContains` is token matching, NOT wildcard**: `FieldContains(f => f.Name, "Er")` will NOT match "Eric". Use `FilterExpression("field:pattern*")` for prefix/wildcard matching.
 - **`FieldNot` is AND-NOT**: Multiple conditions inside `FieldNot` mean NOT A AND NOT B. For NOT (A AND B), nest `FieldAnd` inside `FieldNot`.

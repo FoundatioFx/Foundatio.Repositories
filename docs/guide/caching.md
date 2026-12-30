@@ -135,6 +135,8 @@ o.ReadCache()
 o.Cache(false)
 ```
 
+Use a separate cache key for each soft delete mode. If a `FindOneAsync` that leaves out soft-deleted documents finds nothing first, "not found" is cached under its key. A later read with that key and `IncludeSoftDeletes()` then finds nothing either, until the entry expires.
+
 ## Automatic Cache Invalidation
 
 The repository automatically invalidates cache in most scenarios.
@@ -666,6 +668,8 @@ See [Required Fields](querying.md#required-fields) for full details on injection
 The repository automatically registers these as required fields:
 - `Id` (always required)
 - `CreatedUtc` (if entity implements `IHaveCreatedDate`)
+- `UpdatedUtc` (if entity implements `IHaveDates`)
+- `IsDeleted` (if entity implements `ISupportSoftDeletes`), so that ID reads can leave out soft-deleted documents
 
 ### Use Cases
 
