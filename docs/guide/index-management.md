@@ -394,7 +394,11 @@ public sealed class EmployeeIndex : VersionedIndex<Employee>
     }
 }
 
-// Step 2: Run the reindex directly — deterministic and awaitable.
+// Step 2: Create the new index with its mapping. ReindexAsync() doesn't: without this step,
+// Elasticsearch guesses the mapping, and the old index is deleted after the copy.
+await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+
+// Step 3: Run the reindex directly — deterministic and awaitable.
 // ConfigureIndexesAsync()'s default only enqueues a work item; see below.
 await configuration.ReindexAsync();
 ```
@@ -415,7 +419,7 @@ Trigger a time-series version upgrade explicitly with `configuration.ReindexAsyn
 
 ```csharp
 // After bumping the index version (e.g. new MonthlyIndex<AuditLog>(configuration, version: 2)):
-await configuration.ReindexAsync((progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: (progress, message) =>
 {
     logger.LogInformation("Reindex {Progress:F0}%: {Message}", progress, message);
     return Task.CompletedTask;
@@ -478,7 +482,7 @@ If any condition fails, the old partition is **retained** so you can inspect or 
 
 No mechanism in the library starts a reindex automatically — there is no background timer, hosted service, or auto-discovered job. A version bump only takes effect once something explicitly calls it. There are three ways to do that:
 
-1. **Call `configuration.ReindexAsync()` / `index.ReindexAsync()` directly.** This is the deterministic, inline, awaitable path described throughout this section — one partition at a time — and it's what every reindex test in this repo uses. Run it from a deploy step, an admin endpoint, a one-off console command, or a job you write and schedule yourself. **This is the recommended way to run a version upgrade**, time-series or not.
+1. **Call `configuration.ReindexAsync()` / `index.ReindexAsync()` directly.** This is the deterministic, inline, awaitable path described throughout this section — one partition at a time — and it's what every reindex test in this repo uses. Run it from a deploy step, an admin endpoint, a one-off console command, or a job you write and schedule yourself. **This is the recommended way to run a version upgrade**, time-series or not. For a `VersionedIndex<T>`, call `ConfigureIndexesAsync(beginReindexingOutdated: false)` first, because only that creates the new index with its mapping. Time-series indexes create their own.
 
 2. **The `beginReindexingOutdated: true` default on `ConfigureIndexesAsync()`.** This does **not** perform a reindex itself — it only *enqueues* a `ReindexWorkItem` (see [Configure Indexes](#configure-indexes)). For that work item to actually run, two more things must be true: (a) a real `IQueue<WorkItemData>` was passed into `ElasticConfiguration`'s constructor, and (b) something in the app is dequeuing work items with `ReindexWorkItemHandler` registered to handle `ReindexWorkItem`s. **Neither is wired up by the library.** If no queue is configured and an index turns out to be outdated, `ConfigureIndexesAsync()` throws `InvalidOperationException: Must specify work item queue and lock provider in order to migrate index versions.` — which is why this repo's own [sample app](https://github.com/FoundatioFx/Foundatio.Repositories/blob/main/samples/Foundatio.SampleApp/Server/Repositories/Configuration/ElasticExtensions.cs) calls `ConfigureIndexesAsync(beginReindexingOutdated: false)` instead of relying on the default. Even fully wired up, this path is a **no-op for time-series indexes** (see the warning above) — the enqueued work item names the non-dated base index, which matches no dated partition.
 
@@ -732,7 +736,7 @@ Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when t
 Monitor reindex progress with a callback:
 
 ```csharp
-await configuration.ReindexAsync(async (progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
 {
     _logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
 
@@ -1152,11 +1156,11 @@ await index.DeleteAsync();
 ### Reindex
 
 ```csharp
-// Reindex all indexes
+// Reindex all outdated versioned indexes
 await configuration.ReindexAsync();
 
 // Reindex with progress callback
-await configuration.ReindexAsync(async (progress, message) =>
+await configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
 {
     Console.WriteLine($"{progress}%: {message}");
 });

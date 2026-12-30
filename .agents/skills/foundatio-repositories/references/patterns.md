@@ -191,7 +191,7 @@ await repository.PatchAllAsync(
     new PartialPatch(new { company_name = "New Corp" }));
 
 // ScriptPatch -- atomic server-side update
-await repository.PatchAsync(id, new ScriptPatch("ctx._source.years_employed++"));
+await repository.PatchAsync(id, new ScriptPatch("ctx._source.years_employed++;"));
 
 // ScriptPatch with params
 await repository.PatchAsync(id, new ScriptPatch(
@@ -219,7 +219,7 @@ bool modified = await repository.PatchAsync(id, new ActionPatch<Employee>(e =>
 
 // Patch multiple by IDs
 await repository.PatchAsync(new Ids(id1, id2, id3),
-    new ScriptPatch("ctx._source.years_employed++"));
+    new ScriptPatch("ctx._source.years_employed++;"));
 ```
 
 **Return values:** `PatchAsync(Id)` returns `Task<bool>`, `PatchAsync(Ids)` and `PatchAllAsync` return `Task<long>`.

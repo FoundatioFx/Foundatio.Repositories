@@ -151,7 +151,7 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 4. Alias atomically switched from v1 to v2
 5. Old index deleted (if `DiscardIndexesOnReindex = true`, no failures, and new count >= old count)
 
-**Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.
+**Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured. For a `VersionedIndex<T>`, call `ConfigureIndexesAsync(beginReindexingOutdated: false)` first, because `ReindexAsync()` doesn't do step 1. Otherwise Elasticsearch guesses the mapping, and the old index is deleted after the copy. Time-series indexes create their own.
 
 ### Version Upgrades for Time-Series Indexes (Daily/Monthly)
 
@@ -369,7 +369,10 @@ await configuration.MaintainIndexesAsync();
 ### ReindexAsync
 
 ```csharp
-await configuration.ReindexAsync(async (progress, message) =>
+// Create the new index of a VersionedIndex<T> with its mapping first
+await configuration.ConfigureIndexesAsync(beginReindexingOutdated: false);
+
+await configuration.ReindexAsync(progressCallbackAsync: async (progress, message) =>
 {
     _logger.LogInformation("Reindex {Progress}%: {Message}", progress, message);
 });
