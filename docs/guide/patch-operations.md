@@ -361,7 +361,7 @@ await repository.PatchAllAsync(
 - An event handler that throws anything else doesn't stop the other pages. Its exception is logged, and it only reaches the caller when every document was patched.
 - The query isn't checked again when a document changes between the search and the write.
 
-A `ScriptPatch` in a repository without a cache runs as one update-by-query request instead. That is faster for many documents. Elasticsearch skips documents that change while it runs, and stops after the first batch with a document it can't store. In both cases the call throws after announcing the documents it did patch. See [Query-based writes](/guide/versioning#query-based-writes-check-against-a-snapshot) for how to patch those too.
+A `ScriptPatch` in a repository without a cache runs as one update-by-query request instead. That is faster for many documents. Elasticsearch skips documents that change while it runs, and stops after the first batch with a document it can't store. In both cases the call throws after announcing the documents it did patch. It runs as a task, so it needs the `monitor` cluster privilege, and `cancel_task` to stop when the repository is disposed. See [Query-based writes](/guide/versioning#query-based-writes-check-against-a-snapshot) for how to patch those too.
 
 An update-by-query request has no runtime fields. If the query uses any, the `ScriptPatch` is therefore patched one page at a time as well. It doesn't matter whether they come from `RuntimeField(...)`, a runtime field resolver, a system filter or a `BeforeQuery` handler. Every page computes the runtime fields again, so set a larger page with `o.PageLimit(...)` for many documents.
 

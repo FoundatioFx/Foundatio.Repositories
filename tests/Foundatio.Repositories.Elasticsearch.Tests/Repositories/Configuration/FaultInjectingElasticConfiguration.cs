@@ -80,6 +80,16 @@ public sealed class FaultInjectingRequestInvoker : IRequestInvoker
     /// </summary>
     public void LoseResponse(HttpMethod method, string path, int? statusCode) => _lostResponses.Enqueue((method, path, statusCode));
 
+    /// <summary>Answers the next check of an update or delete by query task.</summary>
+    public void RespondWithTask(bool isCompleted, int count = 1, int total = 0, int updated = 0, int deleted = 0, int conflicts = 0, bool isCanceled = false)
+    {
+        Respond(HttpMethod.GET, "/_tasks/", 200, $$"""
+            {"completed":{{(isCompleted ? "true" : "false")}},"task":{"node":"n","id":1,"type":"transport","action":"indices:data/write/update/byquery","start_time_in_millis":1,"running_time_in_nanos":1,"cancellable":true,"headers":{},
+              "status":{"total":{{total}},"updated":{{updated}},"created":0,"deleted":{{deleted}},"batches":1,"version_conflicts":{{conflicts}},"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"throttled_until_millis":0} },
+              "response":{ {{(isCanceled ? "\"canceled\":\"by user request\"," : "")}}"failures":[] } }
+            """, count);
+    }
+
     public int CountRequests(HttpMethod method, string path) => _requests.Count(r => r.Method == method && r.Path.Contains(path, StringComparison.Ordinal));
 
     public TResponse Request<TResponse>(Endpoint endpoint, BoundConfiguration boundConfiguration, PostData? postData)

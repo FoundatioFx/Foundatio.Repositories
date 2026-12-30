@@ -217,6 +217,8 @@ A `delete_by_query` request has no runtime fields. If the query uses any, `Remov
 
 The returned count is the cumulative number of documents deleted across all attempts. If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown. Check the logs, or re-query, if you need to know that everything matching was deleted. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 
+The delete runs as an Elasticsearch task, and the repository checks it until it is done, so a long delete doesn't reach the client's request timeout. Checking needs the `monitor` cluster privilege. When the repository is disposed meanwhile, it cancels the task, which needs `cancel_task`, and throws `OperationCanceledException`.
+
 With event listeners or a cache, `RemoveAllAsync` also searches and removes one page at a time. Whenever it does, a matching document that is added while it runs can be removed too.
 
 With event listeners or a cache, one that can't be removed doesn't stop the others, and one `DocumentException` reports the failures of all pages at the end. A missing daily alias is such a failure. The call only stops early when Elasticsearch still refuses writes after the retries, when a search fails (even if only one shard fails), when a `DocumentsRemoving` or `DocumentsChanging` handler throws, or when another handler throws `OperationCanceledException`. The returned count leaves out documents that something else removed in the meantime.
@@ -226,6 +228,8 @@ With event listeners or a cache, one that can't be removed doesn't stop the othe
 `delete_by_query` now also applies the filters of `BeforeQuery` handlers and `ConfigureQuery` overrides, as `FindAsync` does. Before, `RemoveAllAsync` also deleted the documents that they hide.
 
 `RemoveAllAsync` now selects documents by the runtime fields of the query. Before, a condition on such a field deleted nothing, or every document when it was negated.
+
+`RemoveAllAsync(query)` without event listeners and cache now needs the `monitor` cluster privilege. Before, index privileges were enough.
 
 A null query throws `ArgumentNullException`. Before, `RemoveAllAsync` deleted every document. Use `q => q` or `RemoveAllAsync()` for that. `BatchProcessAsync` throws as well.
 :::
