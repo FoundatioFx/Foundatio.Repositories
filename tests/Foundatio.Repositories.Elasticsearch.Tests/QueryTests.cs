@@ -577,6 +577,25 @@ public sealed class QueryTests : ElasticRepositoryTestBase
         });
     }
 
+    [Theory]
+    [InlineData("name:*iemyj*")]
+    [InlineData("companyName:*xceptionles*")]
+    public async Task FindAsync_WithLeadingWildcard_ReturnsOnlyMatchingDocuments(string filter)
+    {
+        // Arrange
+        var employee = EmployeeGenerator.Generate(name: "Blake Niemyjski", companyName: "Exceptionless");
+        await _employeeRepository.AddAsync([
+            employee,
+            EmployeeGenerator.Generate(name: "Eric J. Smith", companyName: "Foundatio")
+        ], o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _employeeRepository.FindAsync(q => q.FilterExpression(filter));
+
+        // Assert
+        Assert.Equal(employee.Id, Assert.Single(results.Documents).Id);
+    }
+
     [Fact]
     public async Task GetByEmailAddressFilter()
     {
