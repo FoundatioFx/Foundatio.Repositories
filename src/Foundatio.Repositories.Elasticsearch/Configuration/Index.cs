@@ -242,7 +242,7 @@ public class Index : IIndex, IHaveLogger
             if (response.IsValidResponse)
                 _logger.LogRequest(response);
             else
-                _logger.LogErrorRequest(response, $"Error updating index ({name}) settings");
+                _logger.LogErrorRequest(response, "Error updating index ({Name}) settings", name);
             return;
         }
 
@@ -287,7 +287,7 @@ public class Index : IIndex, IHaveLogger
         if (updateResponse.IsValidResponse)
             _logger.LogRequest(updateResponse);
         else
-            _logger.LogErrorRequest(updateResponse, $"Error updating index ({name}) settings");
+            _logger.LogErrorRequest(updateResponse, "Error updating index ({Name}) settings", name);
     }
 
     private void WarnOnNewAnalysisComponents(IEnumerable<string>? desiredKeys, IEnumerable<string>? currentKeys, string componentType)
@@ -478,7 +478,7 @@ public class Index<T> : Index, IIndex<T> where T : class
         if (response.IsValidResponse)
             _logger.LogRequest(response);
         else
-            _logger.LogErrorRequest(response, $"Error updating index ({name}) mappings.");
+            _logger.LogErrorRequest(response, "Error updating index ({Name}) mappings.", name);
     }
 
     public override void ConfigureSettings(ElasticsearchClientSettings settings)
