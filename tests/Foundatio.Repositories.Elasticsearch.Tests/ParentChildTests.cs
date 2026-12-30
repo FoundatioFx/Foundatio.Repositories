@@ -1,6 +1,13 @@
+using System;
+using System.Collections.Concurrent;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using Foundatio.AsyncEx;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Models;
+using Foundatio.Repositories.Models;
+using Foundatio.Repositories.Utility;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -43,6 +50,38 @@ public sealed class ParentChildTests : ElasticRepositoryTestBase
         child = await _childRepository.GetByIdAsync(child.Id);
         Assert.NotNull(child);
         Assert.NotNull(child.Id);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PatchAsync_WithRoutedChildren_InvalidatesAndPublishesDocumentIds(int count)
+    {
+        // Arrange
+        var parent = await _parentRepository.AddAsync(ParentGenerator.Default, o => o.ImmediateConsistency());
+        var children = Enumerable.Range(0, count).Select(_ => ChildGenerator.Generate(ObjectId.GenerateNewId().ToString(), parent.Id)).ToList();
+        await _childRepository.AddAsync(children, o => o.ImmediateConsistency().Cache());
+
+        var publishedIds = new ConcurrentBag<string?>();
+        var published = new AsyncCountdownEvent(count);
+        await _messageBus.SubscribeAsync<EntityChanged>((msg, ct) =>
+        {
+            publishedIds.Add(msg.Id);
+            published.Signal();
+            return Task.CompletedTask;
+        }, TestCancellationToken);
+
+        // Act
+        await _childRepository.PatchAsync(new Ids(children.Select(c => new Id(c.Id, parent.Id))), new ScriptPatch("ctx._source.childProperty = 'patched';"),
+            o => o.ImmediateConsistency());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await published.WaitAsync(timeout.Token);
+
+        // Assert
+        Assert.Equal(children.Select(c => c.Id).Order(), publishedIds.Order());
+        var patched = await _childRepository.GetByIdsAsync(new Ids(children.Select(c => c.Id)), o => o.ReadCache());
+        Assert.Equal(count, patched.Count);
+        Assert.All(patched, c => Assert.Equal("patched", c.ChildProperty));
     }
 
     [Fact]
