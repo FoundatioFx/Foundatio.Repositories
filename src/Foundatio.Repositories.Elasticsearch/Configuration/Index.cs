@@ -464,6 +464,7 @@ public class Index<T> : Index, IIndex<T> where T : class
 
         var response = await Configuration.Client.Indices.PutMappingAsync<T>(m =>
         {
+            m.Indices(name);
             m.Properties(mapping.Properties);
             if (CustomFieldTypes.Count > 0)
             {

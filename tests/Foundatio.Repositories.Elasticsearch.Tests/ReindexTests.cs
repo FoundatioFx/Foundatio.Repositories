@@ -330,7 +330,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
 
         await using AsyncDisposableAction _ = new(() => version1Index.DeleteAsync());
         await version1Index.ConfigureAsync();
-        IEmployeeRepository version1Repository = new EmployeeRepository(_configuration);
+        IEmployeeRepository version1Repository = new EmployeeRepository(version1Index);
 
         var utcNow = DateTime.UtcNow;
         var employee = await version1Repository.AddAsync(EmployeeGenerator.Generate(createdUtc: utcNow), o => o.ImmediateConsistency());
