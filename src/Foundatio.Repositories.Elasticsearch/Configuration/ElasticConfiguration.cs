@@ -165,14 +165,11 @@ public class ElasticConfiguration : IElasticConfiguration
             return;
         }
 
-        await using var configLock = await _lockProvider.AcquireAsync(
-            ConfigureIndexesResourceName, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(1)).AnyContext();
-
+        // The lock only avoids duplicate requests: instances of the same version can run every step twice, so a lock left behind by a stopped instance must not fail this startup.
+        using var acquireTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(1), TimeProvider);
+        await using var configLock = await _lockProvider.TryAcquireAsync(ConfigureIndexesResourceName, TimeSpan.FromMinutes(5), acquireTimeout.Token).AnyContext();
         if (configLock is null)
-        {
-            _logger.LogInformation("Skipping index configuration, another process is currently configuring");
-            return;
-        }
+            _logger.LogWarning("Configuring indexes without the lock, another process has held it for over a minute");
 
         if (await TryCheckCacheMarkerAsync(cacheKey).AnyContext())
         {

@@ -346,7 +346,7 @@ var results = await repository.FindAsync(q => q.Index("logs-last-7-days"));
 
 ### ConfigureIndexesAsync
 
-Creates indexes and updates mappings. Protected by distributed lock + cache marker:
+Creates indexes and updates mappings. Protected by a distributed lock and a cache marker. If the lock isn't free after a minute, the caller logs a warning and configures the indexes without it. That is safe for instances of the same version, but don't start two versions of an app at the same moment on an empty cluster:
 
 ```csharp
 await configuration.ConfigureIndexesAsync();
