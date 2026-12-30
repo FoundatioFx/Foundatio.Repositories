@@ -111,6 +111,7 @@ public class PatchDocument
             case "test":
                 return new TestOperation();
         }
+
         return null;
     }
 

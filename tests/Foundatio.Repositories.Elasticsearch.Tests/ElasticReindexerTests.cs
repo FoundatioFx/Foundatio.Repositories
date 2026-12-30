@@ -479,7 +479,7 @@ public sealed class ElasticReindexerTests
                 elasticsearch[request] = (429, StubElasticsearch.Rejection);
                 elasticsearch.OnRequest = next =>
                 {
-                    if (next == request)
+                    if (String.Equals(next, request))
                         elasticsearch[request] = response;
                 };
             }
@@ -554,7 +554,7 @@ public sealed class ElasticReindexerTests
             if (request is not "POST /_reindex")
                 return;
 
-            if (elasticsearch.Requests.Count(r => r == request) > 1)
+            if (elasticsearch.Requests.Count(r => String.Equals(r, request)) > 1)
                 elasticsearch["GET /_tasks/node:1"] = (200, $$"""{ "completed": true, "task": {{StubElasticsearch.Task}}, "response": { "total": 10, "created": 4, "failures": [] } }""");
 
             elasticsearch["GET /old/_stats"] = (200, StubElasticsearch.CreateStats(10));
@@ -684,7 +684,7 @@ public sealed class ElasticReindexerTests
         elasticsearch.OnRequest = request =>
         {
             if (request is "PUT /old/_settings")
-                elasticsearch["PUT /old/_block/write"] = elasticsearch.Requests.Count(r => r == request) is 1 ? (200, """{ "acknowledged": true, "shards_acknowledged": false, "indices": [] }""") : confirmed;
+                elasticsearch["PUT /old/_block/write"] = elasticsearch.Requests.Count(r => String.Equals(r, request)) is 1 ? (200, """{ "acknowledged": true, "shards_acknowledged": false, "indices": [] }""") : confirmed;
         };
 
         // Act
@@ -779,7 +779,7 @@ public sealed class ElasticReindexerTests
         var elasticsearch = new StubElasticsearch { ["GET /_tasks/node:1"] = GetTaskResponse(RejectedDocuments) };
         elasticsearch.OnRequest = current =>
         {
-            if (current == request)
+            if (String.Equals(current, request))
                 throw new IOException("Unexpected end of stream");
         };
 

@@ -41,6 +41,14 @@ public class VersionedIndex : Index, IVersionedIndex
     public int Version { get; }
     public string VersionedName { get; }
     public bool DiscardIndexesOnReindex { get; set; } = true;
+
+    /// <summary>
+    /// Stops a reindex with a <see cref="ReindexIncompleteException"/> before it copies anything if the new index already holds
+    /// documents, for example because an earlier reindex was interrupted. Defaults to false, which reuses the new index. Documents
+    /// that were deleted from the old index in the meantime then stay in it.
+    /// </summary>
+    public bool RequireEmptyIndexOnReindex { get; set; }
+
     private List<ReindexScript> ReindexScripts { get; } = new List<ReindexScript>();
 
     private record ReindexScript
@@ -233,7 +241,8 @@ public class VersionedIndex : Index, IVersionedIndex
             Script = GetReindexScripts(currentVersion),
             TimestampField = GetTimeStampField(),
             ReindexBatchSize = ReindexBatchSize,
-            ReindexRequestsPerSecond = ReindexRequestsPerSecond
+            ReindexRequestsPerSecond = ReindexRequestsPerSecond,
+            RequireEmptyIndex = RequireEmptyIndexOnReindex
         };
 
         reindexWorkItem.DeleteOld = DiscardIndexesOnReindex && reindexWorkItem.OldIndex != reindexWorkItem.NewIndex;

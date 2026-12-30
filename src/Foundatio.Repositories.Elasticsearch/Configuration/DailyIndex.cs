@@ -285,7 +285,8 @@ public class DailyIndex : VersionedIndex
                 Script = GetReindexScripts(index.CurrentVersion),
                 TimestampField = GetTimeStampField(),
                 ReindexBatchSize = ReindexBatchSize,
-                ReindexRequestsPerSecond = ReindexRequestsPerSecond
+                ReindexRequestsPerSecond = ReindexRequestsPerSecond,
+                RequireEmptyIndex = RequireEmptyIndexOnReindex
             };
 
             reindexWorkItem.DeleteOld = DiscardIndexesOnReindex && reindexWorkItem.OldIndex != reindexWorkItem.NewIndex;

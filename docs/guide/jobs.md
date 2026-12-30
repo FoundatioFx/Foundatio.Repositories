@@ -232,6 +232,7 @@ public class ReindexWorkItem
     public DateTime? StartUtc { get; set; }   // Only copy documents changed since then, see the warning below (default: all)
     public int? ReindexBatchSize { get; set; }          // Documents per internal bulk batch (default: 1000)
     public float? ReindexRequestsPerSecond { get; set; } // Throttle in docs/sec (default: unlimited)
+    public bool RequireEmptyIndex { get; set; } // Fail if the new index already holds documents (default: false)
 }
 ```
 

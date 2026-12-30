@@ -48,4 +48,11 @@ public record ReindexWorkItem
     /// The last changes are copied without this limit, because Elasticsearch refuses writes to the old index until then.
     /// </remarks>
     public float? ReindexRequestsPerSecond { get; init; }
+
+    /// <summary>
+    /// Stops the reindex with a <see cref="ReindexIncompleteException"/> before it copies anything if <see cref="NewIndex"/>
+    /// already holds documents. Defaults to false. Ignored when <see cref="StartUtc"/> is set, because the new index then
+    /// holds the documents of an earlier copy.
+    /// </summary>
+    public bool RequireEmptyIndex { get; init; }
 }
