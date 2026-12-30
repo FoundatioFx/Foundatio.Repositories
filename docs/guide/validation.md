@@ -42,10 +42,36 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 Validation is called automatically during:
 - `AddAsync` - Before adding new documents
 - `SaveAsync` - Before saving/updating documents
+- `PatchAsync` / `PatchAllAsync` with an `ActionPatch` - Before writing each document the patch modified
 
 Validation is **not** called during:
-- `PatchAsync` / `PatchAllAsync` - Partial updates bypass validation
+- `PatchAsync` / `PatchAllAsync` with a `JsonPatch`, `PartialPatch` or `ScriptPatch` - These can still write a document that `ValidateAndThrowAsync` would reject
 - `RemoveAsync` / `RemoveAllAsync` - Deletions don't require validation
+
+#### ActionPatch Validation
+
+`ValidateAndThrowAsync` receives the document after every action has run and `UpdatedUtc` is set. It always gets the complete stored document, even when the repository or the query excludes fields.
+
+- **Unmodified documents are skipped.** When every action returns `false`, the document is neither validated nor written.
+- **A validation failure stops the call.** With several IDs or a query, the documents of a batch are all validated before any of them is written. If one is invalid, nothing in that batch is written, the remaining batches aren't patched, and the exception goes straight to the caller. Documents written earlier stay written, and their cache invalidation and notifications have run. These calls log the ID of the invalid document as a warning, and the documents that had already failed or don't exist as an error. An action that throws has the same effect.
+- **A validation failure isn't retried.** Other retries validate again: after a version conflict the repository reads the document again, re-runs the actions and validates the new result. The rest of the batch can already be written by then.
+
+Keep `ValidateAndThrowAsync` free of side effects, because the same document can be validated more than once. Keep it fast too: it runs for one document after another between the read and the write of a batch. For `IVersioned` documents, a slow validation makes version conflicts more likely. Other documents, and patches with `SkipVersionCheck()`, have no version check, so a change that someone else saves during the validation is overwritten without an error.
+
+::: warning Changed behavior
+An `ActionPatch` used to skip validation. Patches that used to succeed can now throw, for two reasons.
+
+**A `DocumentsSaving` handler doesn't run.** `SaveAsync` runs these handlers before it validates, but a patch doesn't run them. If a handler lowercases the email address and validation requires lowercase, `SaveAsync` succeeds and the patch throws. Make the same change in the action.
+
+**The document was already invalid.** The whole document is validated, so a patch to one field also throws when another field is invalid. Skip validation for patches that repair or backfill those documents:
+
+```csharp
+await repository.PatchAllAsync(
+    q => q.FieldEmpty(e => e.Department),
+    new ActionPatch<Employee>(e => e.Department = "Unassigned"),
+    o => o.SkipValidation());
+```
+:::
 
 ### Async Validation
 
