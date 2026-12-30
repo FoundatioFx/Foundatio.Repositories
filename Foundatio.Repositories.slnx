@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/Benchmarks/">
+    <Project Path="benchmarks/Foundatio.Repositories.Benchmarks/Foundatio.Repositories.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/Samples/">
     <Project Path="samples/Foundatio.SampleApp/Client/Foundatio.SampleApp.Client.csproj" />
     <Project Path="samples/Foundatio.SampleApp/Server/Foundatio.SampleApp.Server.csproj" />

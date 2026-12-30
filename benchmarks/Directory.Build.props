@@ -1,0 +1,9 @@
+<Project>
+  <Import Project="..\build\common.props" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>False</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SignAssembly>false</SignAssembly>
+  </PropertyGroup>
+</Project>
