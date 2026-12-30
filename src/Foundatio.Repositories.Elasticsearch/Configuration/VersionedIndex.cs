@@ -160,7 +160,11 @@ public class VersionedIndex : Index, IVersionedIndex
                 await CreateIndexAsync(VersionedName, d =>
                 {
                     ConfigureIndex(d);
-                    d.Aliases(ad => ad.Add(Name, a => { }));
+
+                    // Keep the aliases that the index declares. It can also declare the main alias itself.
+                    CreateIndexRequest request = d;
+                    request.Aliases ??= new Dictionary<Name, Alias>();
+                    request.Aliases.TryAdd(Name, new Alias());
                 }).AnyContext();
             }
             else // new version of an existing index, don't set the alias yet
