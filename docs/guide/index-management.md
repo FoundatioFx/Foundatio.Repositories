@@ -1141,6 +1141,8 @@ Tasks:
 
 ### Delete Indexes
 
+Elasticsearch doesn't delete an index through an alias. If the name of an index is an alias, for example because Elastic's Upgrade Assistant renamed the index, deleting it throws a `RepositoryException` and the index stays. Delete it by its real name.
+
 ```csharp
 // Delete all indexes
 await configuration.DeleteIndexesAsync();
