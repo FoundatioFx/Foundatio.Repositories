@@ -216,6 +216,42 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.Equal("Boom", migrationState.ErrorMessage);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_AfterARepeatableMigrationFailed_RunsItAgain(bool completedAnEarlierRevision)
+    {
+        // Arrange
+        await _migrationStateRepository.AddAsync(new MigrationState
+        {
+            Id = "1",
+            Version = 1,
+            MigrationType = MigrationType.Versioned,
+            StartedUtc = DateTime.UtcNow,
+            CompletedUtc = DateTime.UtcNow
+        });
+        _migrationManager.AddMigration<RepeatableMigration>();
+        var migration = _serviceProvider.GetRequiredService<RepeatableMigration>();
+        if (completedAnEarlierRevision)
+        {
+            Assert.Equal(MigrationResult.Success, await _migrationManager.RunMigrationsAsync(TestCancellationToken));
+            migration.SetVersion(1);
+        }
+
+        migration.ShouldFail = true;
+        Assert.Equal(MigrationResult.Failed, await _migrationManager.RunMigrationsAsync(TestCancellationToken));
+        migration.ShouldFail = false;
+        int runsBefore = migration.Runs;
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(runsBefore + 1, migration.Runs);
+        Assert.False((await _migrationManager.GetMigrationStatus()).NeedsMigration);
+    }
+
     [Fact]
     public async Task WillRetryFailingMigration()
     {
@@ -367,10 +403,11 @@ public class RepeatableMigration : MigrationBase
     }
 
     public int Runs { get; set; }
+    public bool ShouldFail { get; set; }
 
     public override Task RunAsync(MigrationContext context)
     {
         Runs++;
-        return Task.CompletedTask;
+        return ShouldFail ? Task.FromException(new ApplicationException("Boom")) : Task.CompletedTask;
     }
 }

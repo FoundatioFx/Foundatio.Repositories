@@ -165,6 +165,8 @@ public class CleanupExpiredDataMigration : MigrationBase
 }
 ```
 
+A `Repeatable` migration that fails runs again on the next call. Until it succeeds, `RunMigrationsAsync` returns `Failed` and doesn't run the repeatable migrations after it. Versioned migrations run first, so it doesn't block those.
+
 ## Running Migrations
 
 ### MigrationManager
