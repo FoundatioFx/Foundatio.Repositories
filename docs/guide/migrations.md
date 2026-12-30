@@ -29,6 +29,8 @@ public enum MigrationType
 | `VersionedAndResumable` | Once | Auto-retry | Long-running migrations |
 | `Repeatable` | Multiple times | Retry | Maintenance tasks |
 
+On a store with no migration history, the highest configured version is recorded as completed without running any versioned migrations. Repeatable migrations still run.
+
 ## Creating Migrations
 
 ### IMigration Interface

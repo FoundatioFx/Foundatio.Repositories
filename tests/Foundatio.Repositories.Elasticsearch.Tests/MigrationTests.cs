@@ -179,6 +179,30 @@ public sealed class MigrationTests : ElasticRepositoryTestBase
         Assert.Null(migrationState.ErrorMessage);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMigrationsAsync_OnNewStore_RunsRepeatableButNotVersionedMigrations(bool hasVersionedMigration)
+    {
+        // Arrange
+        if (hasVersionedMigration)
+            _migrationManager.AddMigration<FailingMigration>();
+        _migrationManager.AddMigration<RepeatableMigration>();
+        var repeatableMigration = _serviceProvider.GetRequiredService<RepeatableMigration>();
+        var versionedMigration = _serviceProvider.GetRequiredService<FailingMigration>();
+
+        // Act
+        var result = await _migrationManager.RunMigrationsAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal(MigrationResult.Success, result);
+        Assert.Equal(1, repeatableMigration.Runs);
+        Assert.Equal(0, versionedMigration.Attempts);
+        var status = await _migrationManager.GetMigrationStatus();
+        Assert.False(status.NeedsMigration);
+        Assert.Equal(hasVersionedMigration ? 3 : -1, status.CurrentVersion);
+    }
+
     [Fact]
     public async Task CanHandleFailingMigration()
     {
