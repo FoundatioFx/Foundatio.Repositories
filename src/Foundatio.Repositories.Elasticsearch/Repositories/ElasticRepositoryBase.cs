@@ -1973,6 +1973,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 indexOperation.IfSequenceNumber = version.SequenceNumber;
                 indexOperation.IfPrimaryTerm = version.PrimaryTerm;
             }
+
             return indexOperation;
         }).ToList();
         bulkRequest.Refresh = options.GetRefreshMode(DefaultConsistency);
