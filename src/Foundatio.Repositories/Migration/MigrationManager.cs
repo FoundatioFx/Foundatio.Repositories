@@ -26,6 +26,8 @@ public class MigrationManager
     protected readonly ILoggerFactory _loggerFactory;
     protected readonly ILogger _logger;
     protected readonly List<IMigration> _migrations = new();
+    private IReadOnlyCollection<IMigration>? _registeredMigrations;
+    private bool _hasLoggedIgnoredMigrations;
 
     public MigrationManager(IServiceProvider serviceProvider, IMigrationStateRepository migrationStatusRepository, ILockProvider lockProvider, ILoggerFactory loggerFactory)
     {
@@ -40,16 +42,31 @@ public class MigrationManager
         _resiliencePolicy = _resiliencePolicyProvider.GetPolicy<MigrationManager>(fallback => fallback.WithMaxAttempts(3).WithDelay(TimeSpan.Zero), _logger, _timeProvider);
     }
 
+    /// <summary>
+    /// Adds every migration in the loaded assemblies that is public or nested in another type. Each one must be registered in
+    /// dependency injection by its own type. A warning names the internal ones, which are not added.
+    /// </summary>
+    /// <exception cref="ReflectionTypeLoadException">Some types can't be loaded in an assembly that has migrations, so one could be missed.</exception>
     public void AddMigrationsFromLoadedAssemblies()
     {
-        var migrationTypes = GetDerivedTypes<IMigration>(AppDomain.CurrentDomain.GetAssemblies());
-        AddMigration(migrationTypes);
+        var types = AppDomain.CurrentDomain.GetAssemblies().SelectMany(GetLoadableMigrationTypes).ToLookup(t => t.IsNotPublic);
+        foreach (var type in types[true])
+            LogNotPublic(type);
+
+        // reads the types again, because one that can't be loaded has to throw here
+        AddMigration(types[false].Select(t => t.Assembly).Distinct().SelectMany(GetMigrationTypes).ToList());
     }
 
+    /// <summary>
+    /// Adds every migration in the assembly that is public or nested in another type. Each one must be registered in dependency
+    /// injection by its own type.
+    /// </summary>
+    /// <exception cref="ReflectionTypeLoadException">Some types in the assembly can't be loaded, so a migration could be missed.</exception>
     public void AddMigrationsFromAssembly(Assembly assembly)
     {
-        var migrationTypes = GetDerivedTypes<IMigration>(new[] { assembly });
-        AddMigration(migrationTypes);
+        ArgumentNullException.ThrowIfNull(assembly);
+
+        AddMigration(GetMigrationTypes(assembly));
     }
 
     public void AddMigrationsFromAssembly<T>() where T : IMigration
@@ -69,42 +86,80 @@ public class MigrationManager
 
         object? migrationInstance = _serviceProvider.GetService(migrationType);
         if (migrationInstance == null)
-            throw new ArgumentException($"Unable to get instance of type '{migrationType.Name}'. Please ensure it's registered in Dependency Injection.", nameof(migrationType));
+            throw new ArgumentException($"Unable to get instance of type '{migrationType.Name}'. Please ensure it's registered in Dependency Injection by its own type.", nameof(migrationType));
 
         if (migrationInstance is not IMigration migration)
             throw new ArgumentException($"Type '{migrationType.Name}' must implement interface '{nameof(IMigration)}'.", nameof(migrationType));
 
-        var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
-        if (migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
-            throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
+        lock (_migrations)
+        {
+            var versionedMigrations = _migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue);
+            if (migration.MigrationType != MigrationType.Repeatable && migration.Version.HasValue && versionedMigrations.Any(m => m.Version is { } v && v == migration.Version))
+                throw new ArgumentException($"Duplicate migration version detected for '{migrationType.Name}'", nameof(migrationType));
 
-        _migrations.Add(migration);
+            _migrations.Add(migration);
+        }
     }
 
+    /// <summary>
+    /// Adds the migrations, or none of them if one can't be added.
+    /// </summary>
     public void AddMigration(IEnumerable<Type> migrationTypes)
     {
-        foreach (var migrationType in migrationTypes)
-            AddMigration(migrationType);
+        ArgumentNullException.ThrowIfNull(migrationTypes);
+
+        lock (_migrations)
+        {
+            int count = _migrations.Count;
+            try
+            {
+                foreach (var migrationType in migrationTypes)
+                    AddMigration(migrationType);
+            }
+            catch
+            {
+                // the next run would treat a partial list as complete and skip the rest
+                _migrations.RemoveRange(count, _migrations.Count - count);
+                throw;
+            }
+        }
     }
 
+    /// <summary>
+    /// The migrations added to this manager. While it is empty, the <see cref="IMigration"/> services registered in
+    /// dependency injection are used. They are not listed here.
+    /// </summary>
     public ICollection<IMigration> Migrations => _migrations;
 
     /// <summary>
     /// Runs pending migrations while holding the migration lock, which is renewed in the background. If another runner may
     /// have taken over, the run stops with <see cref="MigrationResult.Failed"/> and leaves the interrupted migration marked as started.
     /// </summary>
+    /// <remarks>
+    /// Loaded assemblies are scanned for migrations only if none were added to this manager or registered in
+    /// dependency injection as <see cref="IMigration"/>. On a store with no migration history, the highest version is
+    /// recorded as completed without running any versioned migrations. Both log a warning.
+    /// </remarks>
     public async Task<MigrationResult> RunMigrationsAsync(CancellationToken cancellationToken = default)
     {
-        if (Migrations.Count == 0)
-            AddMigrationsFromLoadedAssemblies();
-
         var migrationsLock = await MigrationLock.TryAcquireAsync(_lockProvider, _migrationStatusRepository, _timeProvider, _logger).AnyContext();
         if (migrationsLock is null)
             return MigrationResult.UnableToAcquireLock;
 
         try
         {
-            var migrationStatus = await GetMigrationStatus().AnyContext();
+            var migrations = GetMigrations();
+            if (migrations.Count == 0)
+            {
+                _logger.LogWarning("No migrations were added or registered as IMigration, so the loaded assemblies are scanned for them. A migration in an assembly that isn't loaded yet will not run. Register migrations with services.AddMigrationsFromAssembly(...) instead.");
+                AddMigrationsFromLoadedAssemblies();
+                migrations = GetMigrations();
+            }
+
+            var migrationStatus = await GetMigrationStatusAsync(migrations).AnyContext();
+            if (migrationStatus.Baseline is not null)
+                await SaveBaselineAsync(migrationStatus.Baseline, migrations).AnyContext();
+
             if (!migrationStatus.NeedsMigration)
                 return MigrationResult.Success;
 
@@ -136,6 +191,14 @@ public class MigrationManager
         }
 
         return MigrationResult.Success;
+    }
+
+    private async Task SaveBaselineAsync(MigrationState baseline, IEnumerable<IMigration> migrations)
+    {
+        await _migrationStatusRepository.SaveAsync(baseline).AnyContext();
+
+        var versions = migrations.Where(m => m.MigrationType != MigrationType.Repeatable && m.Version.HasValue).Select(m => m.Version).Order();
+        _logger.LogWarning("No migration history was found, so version {Version} was recorded as completed without running these versions: {SkippedVersions}. This is expected on a new store, but a store that already has data may need them.", baseline.Version, String.Join(", ", versions));
     }
 
     /// <remarks>
@@ -220,9 +283,22 @@ public class MigrationManager
         _logger.LogInformation("Completed migration {Id}", info.State.Id);
     }
 
+    /// <summary>
+    /// Gets the current version and the pending migrations without changing the store.
+    /// </summary>
+    /// <remarks>
+    /// Loaded assemblies are not scanned, so migrations registered only by their own type are not included until they
+    /// are added to this manager or found by <see cref="RunMigrationsAsync"/>.
+    /// </remarks>
     public async Task<MigrationStatus> GetMigrationStatus()
     {
-        var migrations = Migrations.OrderBy(m => m.Version).ToList();
+        var migrations = GetMigrations();
+        return await GetMigrationStatusAsync(migrations).AnyContext();
+    }
+
+    private async Task<MigrationStatus> GetMigrationStatusAsync(IEnumerable<IMigration> configuredMigrations)
+    {
+        var migrations = configuredMigrations.OrderBy(m => m.Version).ToList();
         string[] migrationIds = migrations.Select(m => m.GetId()!).ToArray();
 
         // get by id to ensure latest document versions
@@ -239,40 +315,33 @@ public class MigrationManager
             State = migrationStates.FirstOrDefault(s => s.Id.Equals(m.GetId()))
         }).ToList();
 
-        int max = 0;
         var versioned = migrationInfos.Where(i => i.Migration.MigrationType != MigrationType.Repeatable && i.Migration.Version.HasValue).ToArray();
 
-        // if migrations have never run before, mark highest version as completed
-        if (migrationStates.Count == 0)
+        // if migrations have never run before, RunMigrationsAsync marks highest version as completed
+        MigrationState? baseline = null;
+        if (migrationStates.Count == 0 && versioned.Length > 0)
         {
-            if (migrationInfos.Count > 0)
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
+            int max = versioned.Max(v => v.Migration.Version!.Value);
+            baseline = new MigrationState
             {
-                if (versioned.Length > 0)
-                {
-                    var now = _timeProvider.GetUtcNow().UtcDateTime;
-                    max = versioned.Max(v => v.Migration.Version!.Value);
+                Id = max.ToString(),
+                Version = max,
+                MigrationType = MigrationType.Versioned,
+                StartedUtc = now,
+                CompletedUtc = now
+            };
 
-                    // marking highest version as completed
-                    await _migrationStatusRepository.SaveAsync(new MigrationState
-                    {
-                        Id = max.ToString(),
-                        Version = max,
-                        MigrationType = MigrationType.Versioned,
-                        StartedUtc = now,
-                        CompletedUtc = now
-                    }).AnyContext();
-
-                    return new MigrationStatus(null, max);
-                }
-            }
-
-            return new MigrationStatus(null, -1);
+            migrationStates.Add(baseline);
         }
 
         var completedVersionedMigrations = migrationStates.Where(i => i.MigrationType != MigrationType.Repeatable && i.CompletedUtc.HasValue).ToList();
         int currentVersion = -1;
         if (completedVersionedMigrations.Count > 0)
+        {
             currentVersion = completedVersionedMigrations.Max(m => m.Version);
+            LogMissedVersions(versioned, completedVersionedMigrations.Min(m => m.Version), currentVersion);
+        }
 
         var pendingMigrations = new List<MigrationInfo>();
         pendingMigrations.AddRange(versioned.Where(m => m.Migration.Version!.Value > currentVersion).OrderBy(m => m.Migration.Version!.Value));
@@ -280,29 +349,148 @@ public class MigrationManager
         // repeatable migrations that haven't completed or have a newer version
         pendingMigrations.AddRange(migrationInfos.Where(i => i.Migration.MigrationType is MigrationType.Repeatable && (i.State?.CompletedUtc is null || i.State.Version < i.Migration.Version)));
 
-        return new MigrationStatus(pendingMigrations, currentVersion);
+        return new MigrationStatus(pendingMigrations, currentVersion) { Baseline = baseline };
     }
 
-    private IEnumerable<Type> GetDerivedTypes<TAction>(IList<Assembly>? assemblies = null)
+    /// <remarks>
+    /// Versions below the first recorded one were left out on purpose, because the store had no migration history.
+    /// </remarks>
+    private void LogMissedVersions(IEnumerable<MigrationInfo> versioned, int firstVersion, int currentVersion)
     {
-        if (assemblies == null || assemblies.Count == 0)
-            assemblies = AppDomain.CurrentDomain.GetAssemblies();
+        var missedVersions = versioned
+            .Where(i => i.Migration.Version > firstVersion && i.Migration.Version < currentVersion && i.State?.CompletedUtc is null)
+            .Select(i => i.Migration.Version)
+            .ToList();
+        if (missedVersions.Count > 0)
+            _logger.LogWarning("These versions never completed and will not run, because version {CurrentVersion} is already recorded: {MissedVersions}. Give a migration a higher version to run it.", currentVersion, String.Join(", ", missedVersions));
+    }
 
-        var types = new List<Type>();
-        foreach (var assembly in assemblies)
+    private IReadOnlyCollection<IMigration> GetMigrations()
+    {
+        lock (_migrations)
         {
-            try
-            {
-                types.AddRange(from type in assembly.GetTypes() where type.IsClass && !type.IsNotPublic && !type.IsAbstract && typeof(TAction).IsAssignableFrom(type) select type);
-            }
-            catch (ReflectionTypeLoadException ex)
-            {
-                string loaderMessages = String.Join(", ", (ex.LoaderExceptions ?? []).OfType<Exception>().Select(le => le.Message));
-                _logger.LogInformation(ex, "Unable to search types from assembly {Assembly} for plugins of type {PluginType}: {LoaderMessages}", assembly.FullName, typeof(TAction).Name, loaderMessages);
-            }
+            if (_migrations.Count == 0)
+                return _registeredMigrations ??= GetRegisteredMigrations();
+
+            LogIgnoredMigrations();
+            return _migrations.ToList();
+        }
+    }
+
+    private List<IMigration> GetRegisteredMigrations()
+    {
+        // the same instance can be registered more than once
+        var migrations = GetMigrationServices().Distinct().ToList();
+        if (migrations.Count > 0)
+        {
+            CheckForDuplicates(migrations);
+            CheckForSkippedMigrations(migrations);
         }
 
-        return types;
+        return migrations;
+    }
+
+    private IEnumerable<IMigration> GetMigrationServices()
+    {
+        return _serviceProvider.GetService<IEnumerable<IMigration>>() ?? [];
+    }
+
+    private static void CheckForDuplicates(IEnumerable<IMigration> migrations)
+    {
+        var duplicates = migrations
+            .Where(IsEnabled)
+            .GroupBy(m => m.GetId(), m => m.GetType())
+            .FirstOrDefault(g => g.Count() > 1);
+        if (duplicates is not null)
+            throw new ArgumentException($"Duplicate migration {duplicates.Key} detected for {GetNames(duplicates)}");
+    }
+
+    private void CheckForSkippedMigrations(IEnumerable<IMigration> migrations)
+    {
+        var skipped = new List<Type>();
+        foreach (var type in AppDomain.CurrentDomain.GetAssemblies().SelectMany(GetLoadableMigrationTypes).Except(migrations.Select(m => m.GetType())))
+        {
+            if (_serviceProvider.GetService(type) is IMigration migration ? IsEnabled(migration) : type.IsVisible)
+                skipped.Add(type);
+            else if (!type.IsVisible)
+                LogNotPublic(type);
+        }
+
+        if (skipped.Count > 0)
+            throw new InvalidOperationException($"These migrations are not registered as {nameof(IMigration)} and would be skipped: {GetNames(skipped)}. "
+                + $"Register them as {nameof(IMigration)}, or register every public migration in an assembly with services.AddMigrationsFromAssembly(...).");
+    }
+
+    private void LogIgnoredMigrations()
+    {
+        if (_hasLoggedIgnoredMigrations)
+            return;
+
+        _hasLoggedIgnoredMigrations = true;
+        try
+        {
+            var ignored = GetMigrationServices()
+                .ExceptBy(_migrations.Select(GetKey), GetKey)
+                .Where(IsEnabled)
+                .Select(m => m.GetType())
+                .ToList();
+            if (ignored.Count > 0)
+                _logger.LogWarning("Only migrations added to the migration manager will run, ignoring these registered migrations: {Migrations}", GetNames(ignored));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Unable to check for registered migrations that will not run: {Message}", ex.Message);
+        }
+    }
+
+    private void LogNotPublic(Type migrationType)
+    {
+        _logger.LogWarning("Migration {Migration} is not public and not registered as IMigration, so it will not run", migrationType.Name);
+    }
+
+    /// <remarks>
+    /// Includes nested types that aren't public, because existing apps have migrations that were always found that way.
+    /// </remarks>
+    internal static IEnumerable<Type> GetMigrationTypes(Assembly assembly)
+    {
+        return assembly.GetTypes().Where(t => !t.IsNotPublic && IsMigration(t));
+    }
+
+    private IEnumerable<Type> GetLoadableMigrationTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes().Where(IsMigration);
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            var migrationTypes = ex.Types.OfType<Type>().Where(IsMigration).ToList();
+
+            // unrelated assemblies often have types that can't be loaded
+            bool mayHaveMigrations = migrationTypes.Count > 0 || assembly.GetReferencedAssemblies().Any(r => String.Equals(r.Name, typeof(IMigration).Assembly.GetName().Name));
+            _logger.Log(mayHaveMigrations ? LogLevel.Warning : LogLevel.Debug, ex, "Unable to load all types from assembly {Assembly}. A migration that can't be loaded will not run: {Message}", assembly.FullName, ex.Message);
+            return migrationTypes;
+        }
+    }
+
+    private static bool IsMigration(Type type)
+    {
+        return type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters && typeof(IMigration).IsAssignableFrom(type);
+    }
+
+    private static bool IsEnabled(IMigration migration)
+    {
+        return migration.MigrationType == MigrationType.Repeatable || migration.Version.HasValue;
+    }
+
+    private static (Type Type, string? Id) GetKey(IMigration migration)
+    {
+        return (migration.GetType(), migration.GetId());
+    }
+
+    private static string GetNames(IEnumerable<Type> types)
+    {
+        return String.Join(", ", types.Select(t => t.Name));
     }
 }
 
@@ -331,6 +519,16 @@ public class MigrationStatus
 
     public IReadOnlyCollection<MigrationInfo> PendingMigrations { get; }
     public int CurrentVersion { get; }
-    public bool NeedsMigration => PendingMigrations.Count > 0;
+
+    /// <summary>
+    /// Whether <see cref="MigrationManager.RunMigrationsAsync"/> needs to be called. This is also <c>true</c> with no
+    /// pending migrations on a store that has no migration history, because the current version isn't recorded yet.
+    /// </summary>
+    public bool NeedsMigration => PendingMigrations.Count > 0 || Baseline is not null;
     public bool RequiresOffline => PendingMigrations.Any(m => m.Migration.RequiresOffline);
+
+    /// <summary>
+    /// The state to record on a store that has no migration history.
+    /// </summary>
+    internal MigrationState? Baseline { get; init; }
 }
