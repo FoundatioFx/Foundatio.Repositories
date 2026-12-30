@@ -599,10 +599,14 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var index2 = new VersionedEmployeeIndex(_configuration, 1, null, m => m.Properties(p => p.Keyword(e => e.EmailAddress).IntegerNumber(e => e.Age)));
 
         await index2.ConfigureAsync();
-        fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("age"), d => d.Indices(index2.VersionedName), cancellationToken: TestCancellationToken);
-        Assert.True(fieldMapping.IsValidResponse);
-        Assert.True(fieldMapping.FieldMappings.TryGetValue(index2.VersionedName, out indexMapping));
-        Assert.True(indexMapping.Mappings.ContainsKey("age"));
+
+        // The field mapping API is answered by a shard, which can still be restarting after the in-place upgrade; the mapping API reads the cluster state.
+        var mappingResponse = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(index2.VersionedName), cancellationToken: TestCancellationToken);
+        _logger.LogRequest(mappingResponse);
+        Assert.True(mappingResponse.IsValidResponse);
+        Assert.True(mappingResponse.Mappings.TryGetValue(index2.VersionedName, out var upgradedMapping));
+        Assert.NotNull(upgradedMapping.Mappings.Properties);
+        Assert.True(upgradedMapping.Mappings.Properties.TryGetProperty("age", out var _));
     }
 
     [Fact]
@@ -665,10 +669,13 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         Assert.Contains("custom1", analyzers.Select(a => a.Key));
         Assert.Contains("custom2", analyzers.Select(a => a.Key));
 
-        var fieldMapping = await _client.Indices.GetFieldMappingAsync<Employee>(new Field("upgradedField"), d => d.Indices(index.VersionedName), cancellationToken: TestCancellationToken);
-        Assert.True(fieldMapping.IsValidResponse);
-        Assert.True(fieldMapping.FieldMappings.TryGetValue(index.VersionedName, out var indexMapping));
-        Assert.True(indexMapping.Mappings.ContainsKey("upgradedField"));
+        // The field mapping API is answered by a shard, which can still be restarting after the in-place upgrade; the mapping API reads the cluster state.
+        var mappingResponse = await _client.Indices.GetMappingAsync<Employee>(m => m.Indices(index.VersionedName), cancellationToken: TestCancellationToken);
+        _logger.LogRequest(mappingResponse);
+        Assert.True(mappingResponse.IsValidResponse);
+        Assert.True(mappingResponse.Mappings.TryGetValue(index.VersionedName, out var indexMapping));
+        Assert.NotNull(indexMapping.Mappings.Properties);
+        Assert.True(indexMapping.Mappings.Properties.TryGetProperty("upgradedField", out var _));
     }
 
     [Fact]
