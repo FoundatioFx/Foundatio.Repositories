@@ -16,7 +16,8 @@ namespace Foundatio.Repositories
 
         /// <summary>
         /// Overwrites or removes the stored <see cref="Models.IVersioned"/> document whatever its version is. By default, saving
-        /// or removing a document fails when the stored one has a different version.
+        /// or removing a document fails when the stored one has a different version, and a patch by ID that reads the document
+        /// first notices that it changed before the write.
         /// </summary>
         public static T SkipVersionCheck<T>(this T options) where T : ICommandOptions
         {

@@ -464,6 +464,7 @@ Results are tracked per document, so if the same ID appears twice in one call, o
 | `AddAsync` | At least one document failed for another reason | `DocumentException` |
 | `SaveAsync`, `RemoveAsync` | At least one version conflict | `VersionConflictDocumentException` |
 | `SaveAsync`, `RemoveAsync` | The document came from an add, save or search on an index with sequence numbers disabled, so its version can't be checked | `DocumentVersioningNotSupportedException` |
+| `PatchAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` | The index has sequence numbers disabled | `DocumentVersioningNotSupportedException` |
 | `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
 | Any | Other Elasticsearch error | `DocumentException` |

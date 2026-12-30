@@ -116,7 +116,7 @@ public class ActionPatch<T> : IPatchOperation where T : class
 /// <remarks>
 /// Uses a get-modify-reindex pattern, so a write always occurs and <c>PatchAsync</c> always
 /// returns <c>true</c>. Empty patch documents (no operations) return <c>false</c>.
-/// <para><b>Cache invalidation:</b> Bulk operations (<c>PatchAllAsync</c>) use document-based
+/// <para><b>Cache invalidation:</b> Bulk operations (<c>PatchAllAsync</c> and <c>PatchAsync</c> with several IDs) use document-based
 /// invalidation. Single-document <c>PatchAsync</c> uses ID-based invalidation because it
 /// operates on raw JSON rather than a typed document.</para>
 /// </remarks>
@@ -142,7 +142,7 @@ public class JsonPatch : IPatchOperation
 /// </summary>
 /// <remarks>
 /// Elasticsearch does not automatically detect noops for script updates.
-/// To signal a no-op, the script must explicitly set <c>ctx.op = 'none'</c>.
+/// To signal a no-op, the script must explicitly set <c>ctx.op = 'noop'</c>.
 /// Painless uses <c>==</c> for equality (Java-style); <c>===</c> is not valid.
 /// <para><b>Cache invalidation:</b> Uses ID-based invalidation only. Scripts execute
 /// server-side and do not return the modified document to the client.</para>
