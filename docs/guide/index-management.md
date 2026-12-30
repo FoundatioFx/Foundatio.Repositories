@@ -873,11 +873,11 @@ POST /logs-v1-2025.05.*/_update_by_query?conflicts=proceed
 The repository framework does **not** cache the PUT Mapping request/response (that's purely server-side). However, the **query parser** uses an `ElasticMappingResolver` that caches field-to-type resolution for building queries, sorting, and aggregations. This resolver combines two sources:
 
 1. **Code mapping** — derived from your `ConfigureIndexMapping` method at startup (immutable for the process lifetime)
-2. **Server mapping** — fetched from the Elasticsearch GET Mapping API, cached in memory and **automatically refreshed at most once per minute**
+2. **Server mapping** — fetched from the Elasticsearch GET Mapping API on first use and cached in memory. A field that cannot be resolved triggers a reload, **at most every 5 seconds** by default (`MappingResolver.UnmappedFieldRefreshInterval`). Fields that resolve never do
 
 #### What this means after a manual PUT Mapping
 
-If you manually apply a mapping change (e.g., `PUT /index/_mapping` via the Elasticsearch API or a script), the `ElasticMappingResolver` will automatically pick it up within ~60 seconds on the next field resolution. You typically do not need to do anything in application code.
+If you manually apply a mapping change (e.g., `PUT /index/_mapping` via the Elasticsearch API or a script), the `ElasticMappingResolver` picks up newly added fields the next time a query uses them (at most one reload every 5 seconds). A change to an existing field, such as an alias pointing somewhere else, does not trigger a reload, so call `RefreshMapping()`.
 
 If you need immediate recognition (e.g., in tests or a migration script that queries the new field right after applying the mapping), call:
 
@@ -891,16 +891,16 @@ This clears the cached server mapping and forces the next `GetMapping()` call to
 
 | Cache layer | Lifetime | How to invalidate |
 |---|---|---|
-| `ElasticMappingResolver` field cache | Auto-refreshes from server every ~60 seconds | `index.MappingResolver.RefreshMapping()` |
+| `ElasticMappingResolver` field cache | Until refreshed; a field that cannot be resolved triggers a reload, at most every 5 seconds | `index.MappingResolver.RefreshMapping()` |
 | `_isEnsured` flag (`Index<T>` / `VersionedIndex<T>`) | Process lifetime (one-time flag) | Deleting the index resets it; otherwise persists until app restart |
 | `_ensuredDates` (`DailyIndex<T>`) | Process lifetime per-date | Cleared on `DeleteAsync(name)` or `Dispose()`; otherwise persists until app restart |
-| `ConfigureIndexesAsync` cache marker | 5 minutes (distributed via `ICacheClient`) | Automatically expires; or call `ConfigureIndexesAsync(force: true)` |
+| `ConfigureIndexesAsync` cache marker | 5 minutes (distributed via `ICacheClient`) | Automatically expires; passing the indexes explicitly (`ConfigureIndexesAsync([myIndex])`) bypasses it and the distributed lock |
 
 #### No cluster-side action needed
 
 Elasticsearch itself has no mapping cache you need to invalidate — once a PUT Mapping succeeds, the mapping is immediately active for new indexing and queries. The only caching is in-process within the .NET application:
 
-- **For queries**: The `ElasticMappingResolver` auto-refreshes. If you need it sooner, call `RefreshMapping()`.
+- **For queries**: The `ElasticMappingResolver` reloads when a field cannot be resolved. For any other mapping change, call `RefreshMapping()`.
 - **For writes**: The `_isEnsured` / `_ensuredDates` flags only control whether `ConfigureAsync` runs again. They don't prevent writes to the index — they just skip redundant index creation/mapping calls. Manual PUT Mapping changes are orthogonal to these flags.
 
 ### In-Place Analysis Updates (analyzers, tokenizers, filters)
