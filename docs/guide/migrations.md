@@ -330,6 +330,10 @@ public class LongRunningMigration : MigrationBase
 - Otherwise the lock is lost, and nothing the migration does after that is recorded, even if it finishes
 :::
 
+::: warning Migrations that hang
+A migration that hangs keeps the lock for as long as its process runs, and other runners return `UnableToAcquireLock`. Cancelling the run only stops a migration that checks `context.CancellationToken`, so an ordinary shutdown can wait for one that doesn't. End the process to free the lock: if it is killed, the lock expires after at most 30 minutes.
+:::
+
 ### Using the Logger
 
 The context provides a logger scoped to your migration class:
