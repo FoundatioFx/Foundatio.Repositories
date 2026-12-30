@@ -414,7 +414,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
         await RefreshForConsistency(query, options).AnyContext();
 
-        string? cacheSuffix = options.HasPageLimit() ? String.Concat(options.GetPage().ToString(), ":", options.GetLimit().ToString()) : null;
+        string? cacheSuffix = options.HasPageLimit() || options.GetPage() > 1 ? String.Concat(options.GetPage().ToString(), ":", options.GetLimit().ToString()) : null;
 
         FindResults<TResult>? result;
         if (allowCaching)
@@ -422,6 +422,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             result = await GetCachedQueryResultAsync<FindResults<TResult>>(options!, cacheSuffix: cacheSuffix).AnyContext();
             if (result != null)
             {
+                result = CopyResults(result);
                 ((IFindResults<TResult>)result).GetNextPageFunc = async previousResults => await GetNextPageFunc(previousResults, query, options!).AnyContext();
                 return result;
             }
@@ -510,12 +511,23 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
                 _logger.LogWarning("Failed to close repository-owned point in time after paging completed; it will expire after its keep-alive window");
         }
 
-        if (allowCaching && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
-            await SetCachedQueryResultAsync(options, result, cacheSuffix: cacheSuffix).AnyContext();
+        if (allowCaching && options.ShouldUseCache() && !result.IsAsyncQueryRunning() && !result.IsAsyncQueryPartial())
+            await SetCachedQueryResultAsync(options, CopyResults(result), cacheSuffix: cacheSuffix).AnyContext();
 
         ((IFindResults<TResult>)result).GetNextPageFunc = previousResults => GetNextPageFunc(previousResults, query, options);
 
         return result;
+    }
+
+    /// <summary>
+    /// Copies the results, because <see cref="FindResults{T}.NextPageAsync"/> replaces the current page and an in-memory cache can hand the same instance to every caller.
+    /// </summary>
+    private static FindResults<TResult> CopyResults<TResult>(FindResults<TResult> results) where TResult : class, new()
+    {
+        var copy = new FindResults<TResult>(results.Hits, results.Total, results.Aggregations, data: results.Data);
+        ((IFindResults<TResult>)copy).Page = results.Page;
+        ((IFindResults<TResult>)copy).HasMore = results.HasMore;
+        return copy;
     }
 
     public async Task RemoveQueryAsync(string queryId)

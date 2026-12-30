@@ -38,6 +38,46 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task FindAsync_WithCacheKeyAfterPaging_ReturnsTheFirstPageAgain()
+    {
+        // Arrange
+        await _identityRepository.AddAsync(IdentityGenerator.GenerateIdentities(5), o => o.ImmediateConsistency());
+        var results = await _identityRepository.FindAsync(q => q, o => o.Cache("all").PageLimit(3));
+        var firstPage = results.Documents.Select(d => d.Id).ToList();
+        var cachedResults = await _identityRepository.FindAsync(q => q, o => o.Cache("all").PageLimit(3));
+
+        // Act
+        Assert.True(await results.NextPageAsync());
+        Assert.False(await results.NextPageAsync());
+        Assert.True(await cachedResults.NextPageAsync());
+        Assert.False(await cachedResults.NextPageAsync());
+
+        // Assert
+        var resultsAfterPaging = await _identityRepository.FindAsync(q => q, o => o.Cache("all").PageLimit(3));
+        Assert.Equal(firstPage, resultsAfterPaging.Documents.Select(d => d.Id));
+        Assert.Equal(5, resultsAfterPaging.Total);
+        Assert.Equal(1, resultsAfterPaging.Page);
+        Assert.True(resultsAfterPaging.HasMore);
+    }
+
+    [Fact]
+    public async Task FindAsync_WithCacheKeyAndNoPageLimit_ReturnsEveryPage()
+    {
+        // Arrange
+        await _identityRepository.AddAsync(IdentityGenerator.GenerateIdentities(15), o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _identityRepository.FindAsync(q => q, o => o.Cache("all"));
+        var ids = results.Documents.Select(d => d.Id).ToList();
+        Assert.True(await results.NextPageAsync());
+        ids.AddRange(results.Documents.Select(d => d.Id));
+
+        // Assert
+        Assert.False(await results.NextPageAsync());
+        Assert.Equal(15, ids.Distinct().Count());
+    }
+
+    [Fact]
     public async Task CanCacheFindResultAsync()
     {
         var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(age: 20), o => o.ImmediateConsistency());
