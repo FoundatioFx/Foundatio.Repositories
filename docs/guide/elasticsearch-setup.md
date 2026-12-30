@@ -75,6 +75,8 @@ protected override NodePool CreateConnectionPool()
 }
 ```
 
+With several nodes, the client sends a failed read to the next node. A repository write only does that when the client couldn't connect, or when it removes a single document. See [Gateway errors and lost responses on writes](/guide/troubleshooting#gateway-errors-and-lost-responses-on-writes).
+
 ### Connection Settings
 
 Override `ConfigureSettings` to customize the client:

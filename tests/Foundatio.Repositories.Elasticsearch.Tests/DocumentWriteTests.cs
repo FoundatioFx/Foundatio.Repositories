@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 using Elastic.Clients.Elasticsearch;
 using Elastic.Clients.Elasticsearch.QueryDsl;
@@ -271,6 +273,31 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
         // Assert
         Assert.Equal(["one", "two"], _notified);
+    }
+
+    [Fact]
+    public async Task AddAsync_WhenNodeRefusesConnections_ReachesHealthyNode()
+    {
+        // Arrange: bound but not listening, so the port stays reserved and refuses connections.
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var refusing = new Uri($"http://{socket.LocalEndPoint}");
+        using var configuration = new FaultInjectingElasticConfiguration(_workItemQueue, _cache, _messageBus, Log) { FirstNode = refusing };
+        using var repository = new EmployeeRepository(configuration);
+        await repository.AddAsync(NewEmployee("creates the index"));
+        int writes = configuration.Invoker.CountRequests(HttpMethod.PUT, "/_doc/");
+        Employee[] employees = [NewEmployee("one"), NewEmployee("two")];
+
+        // Act: the client alternates between the nodes, so one of the two starts with the refusing node.
+        foreach (var employee in employees)
+        {
+            configuration.Client.ElasticsearchClientSettings.NodePool.Nodes.First().MarkAlive();
+            await repository.AddAsync(employee);
+        }
+
+        // Assert
+        Assert.Equal(3, configuration.Invoker.CountRequests(HttpMethod.PUT, "/_doc/") - writes);
+        Assert.Equal(2, (await _repository.GetByIdsAsync(new Ids(employees.Select(e => e.Id)), o => o.Cache(false))).Count);
     }
 
     [Fact]
