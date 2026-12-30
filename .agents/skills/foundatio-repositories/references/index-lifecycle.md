@@ -9,7 +9,7 @@ Full documentation: https://github.com/FoundatioFx/Foundatio.Repositories/blob/m
 | Type | Use Case | Naming | Key Properties |
 | --- | --- | --- | --- |
 | `Index<T>` | Simple entities, single index | `employees` | `BulkBatchSize`, `ReindexBatchSize`, `ReindexRequestsPerSecond` |
-| `VersionedIndex<T>` | Evolving schemas, automatic reindex | `employees-v2` + `employees` alias | `Version`, `DiscardIndexesOnReindex` |
+| `VersionedIndex<T>` | Evolving schemas, automatic reindex | `employees-v2` + `employees` alias | `Version`, `DiscardIndexesOnReindex`, `RequireEmptyIndexOnReindex` |
 | `DailyIndex<T>` | High-volume time-series, short retention | `logs-v1-2024.01.15` + `logs` alias | `MaxIndexAge`, `DiscardExpiredIndexes` |
 | `MonthlyIndex<T>` | Lower-volume time-series, longer retention | `audit-v1-2024.01` + `audit` alias | `MaxIndexAge`, `DiscardExpiredIndexes` |
 
@@ -150,6 +150,8 @@ The upgrade itself is always these 5 steps, whether triggered directly or via th
 3. Reindex scripts transform data during migration
 4. Writes to v1 blocked (**they fail with a 403 for a moment**), last changes copied, all aliases atomically switched to v2; if anything wasn't copied, `ReindexIncompleteException`, writes allowed again and all aliases stay on v1. Alias definitions (filter, routing, `is_write_index`, `is_hidden`) are copied unchanged, except that an alias the new index already has, for example from `ConfigureIndexAliases`, keeps the new definition. Elasticsearch accepts a filter on a field that no longer exists, so declare the alias on v2 if you rename or remove a field that its filter uses. If Elasticsearch rejects a copied filter because it doesn't fit the new mapping, the reindex throws the same exception
 5. Old index deleted (if `DiscardIndexesOnReindex = true` and both hold the same number of documents; otherwise kept with a warning)
+
+**Documents left by an interrupted reindex:** the next run reuses the new index, so documents deleted from v1 in the meantime stay in v2. Set `RequireEmptyIndexOnReindex = true` (default `false`) to throw a `ReindexIncompleteException` before anything is copied. Then delete the new index and run the reindex again.
 
 **Prefer `configuration.ReindexAsync()` / `index.ReindexAsync()` to run this directly** — see "What triggers it" below; `ConfigureIndexesAsync()`'s default only enqueues a work item and throws if no queue is configured.
 

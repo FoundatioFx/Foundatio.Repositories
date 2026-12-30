@@ -763,6 +763,17 @@ public EmployeeIndex(IElasticConfiguration configuration)
 
 Even with `DiscardIndexesOnReindex = true`, the old index is only deleted when every pass completed, both indexes hold the same number of documents and no [script skipped documents](#skipping-documents). Otherwise it is kept and a warning is logged. If documents are missing from the new index, the reindex [throws](#error-handling-during-reindex) and the aliases don't move. With `DiscardIndexesOnReindex = false` the old index is always kept, and the warning is only logged if the numbers differ or documents were skipped. For time-series indexes this evaluation happens independently per dated partition — see [When the old partition is deleted](#when-the-old-partition-is-deleted).
 
+#### Starting With an Empty Index
+
+If a reindex was interrupted, the next one reuses the new index and copies everything again. Documents that were deleted from the old index in the meantime stay in the new one. To stop instead, turn on `RequireEmptyIndexOnReindex`:
+
+```csharp
+// Throw a ReindexIncompleteException if the new index already holds documents (default: false)
+RequireEmptyIndexOnReindex = true;
+```
+
+The aliases and the old index then stay as they are. Delete the new index with the Elasticsearch API and run the reindex again, which creates it with its mappings. For a queued `ReindexWorkItem`, run `ConfigureIndexesAsync()` after you delete the new index. Until then, every retry of the work item fails. For time-series indexes, only the partitions that hold documents stop.
+
 #### Going Back to the Old Version
 
 An old index that is kept **refuses writes** with a `403` (`index.blocks.write`). The aliases point to the new index, so a write that still went to the old one would get lost without an error. An app that still runs the old version keeps working: it can start and configure its index, and its writes go through the alias to the new index.
@@ -1306,6 +1317,7 @@ public class VersionedIndex<T>
     public int Version { get; }
     public string VersionedName { get; }  // e.g., "employees-v2"
     public bool DiscardIndexesOnReindex { get; set; }
+    public bool RequireEmptyIndexOnReindex { get; set; }
 }
 ```
 

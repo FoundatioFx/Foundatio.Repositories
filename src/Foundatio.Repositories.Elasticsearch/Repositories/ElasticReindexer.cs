@@ -143,6 +143,9 @@ public class ElasticReindexer
             await AllowWritesAsync(workItem).AnyContext();
         }
 
+        if (workItem is { RequireEmptyIndex: true, StartUtc: null })
+            await EnsureNewIndexIsEmptyAsync(workItem).AnyContext();
+
         var firstPassState = await GetWriteStateAsync(workItem).AnyContext();
         await progressCallbackAsync(0, "Starting reindex...").AnyContext();
         var firstPassResult = await InternalReindexAsync(workItem, progressCallbackAsync, 0, 85, workItem.StartUtc.HasValue ? CreateRangeQuery(workItem.TimestampField, workItem.StartUtc.Value) : null).AnyContext();
@@ -546,6 +549,24 @@ public class ElasticReindexer
     }
 
     /// <summary>
+    /// Throws if the new index holds documents. Copies that still run are canceled first, because they could add some after the check.
+    /// </summary>
+    private async Task EnsureNewIndexIsEmptyAsync(ReindexWorkItem workItem)
+    {
+        await _resiliencePolicy.ExecuteAsync(async _ => await CancelRunningReindexTasksAsync(workItem).AnyContext()).AnyContext();
+        await _resiliencePolicy.ExecuteAsync(async _ => await RefreshAsync(workItem, workItem.NewIndex).AnyContext()).AnyContext();
+
+        long? count = await CountAsync(workItem, workItem.NewIndex).AnyContext();
+        if (count is 0)
+            return;
+
+        string reason = count.HasValue
+            ? $"the new index already holds {count:N0} documents, probably from a reindex that was interrupted. Delete {workItem.NewIndex} and run the reindex again"
+            : "could not check if the new index is empty";
+        throw new ReindexIncompleteException(workItem.OldIndex, workItem.NewIndex, reason);
+    }
+
+    /// <summary>
     /// Stops every reindex that still writes to the new index, because it would overwrite newer documents with older ones.
     /// Elasticsearch keeps running a reindex task when the process that started it stops or never receives the task id.
     /// </summary>
@@ -732,7 +753,7 @@ public class ElasticReindexer
         {
             // Remove from old index. must_exist fails the whole update if another process has already moved the alias.
             var remove = new JsonObject { ["index"] = workItem.OldIndex, ["alias"] = alias };
-            if (oldIndexHadAlias && alias == workItem.Alias)
+            if (oldIndexHadAlias && String.Equals(alias, workItem.Alias))
                 remove["must_exist"] = true;
 
             aliasActions.Add(new JsonObject { ["remove"] = remove });

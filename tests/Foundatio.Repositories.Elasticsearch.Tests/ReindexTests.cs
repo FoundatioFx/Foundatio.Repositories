@@ -1903,7 +1903,7 @@ public sealed class ReindexTests : ElasticRepositoryTestBase
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.Method == System.Net.Http.HttpMethod.Get && request.RequestUri!.AbsolutePath == $"/{index}/_alias")
+            if (request.Method == System.Net.Http.HttpMethod.Get && String.Equals(request.RequestUri!.AbsolutePath, $"/{index}/_alias"))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { RequestMessage = request });
 
             return base.SendAsync(request, cancellationToken);
