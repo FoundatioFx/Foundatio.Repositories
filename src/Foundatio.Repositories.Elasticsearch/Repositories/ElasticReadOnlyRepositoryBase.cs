@@ -460,6 +460,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             result = await GetCachedQueryResultAsync<FindResults<TResult>>(options!, cacheSuffix: cacheSuffix).AnyContext();
             if (result != null)
             {
+                RestoreVersions(result.Hits);
                 ((IFindResults<TResult>)result).GetNextPageFunc = async previousResults => await GetNextPageFunc(previousResults, query, options!).AnyContext();
                 return result;
             }
@@ -1143,6 +1144,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             var cacheKeyHits = await Cache.GetAsync<ICollection<FindHit<T>>>(cacheKey).AnyContext();
 
             var result = cacheKeyHits.HasValue && !cacheKeyHits.IsNull ? cacheKeyHits.Value : null;
+            if (result is not null)
+                RestoreVersions(result);
 
             _logger.LogTrace("Cache {HitOrMiss}: type={EntityType} key={CacheKey}", (result != null ? "hit" : "miss"), EntityTypeName, cacheKey);
 
@@ -1166,6 +1169,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             var result = cacheKeyHits.HasValue && !cacheKeyHits.IsNull
                 ? cacheKeyHits.Value.FirstOrDefault(v => v?.Document != null && MatchesRequestedId(v, id))
                 : null;
+            RestoreVersion(result);
 
             _logger.LogTrace("Cache {HitOrMiss}: type={EntityType} key={CacheKey}", (result != null ? "hit" : "miss"), EntityTypeName, cacheKey);
             return result;
@@ -1204,6 +1208,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
 
             // Note: the distinct by is an extra safety check just in case we ever get into a weird state.
             var distinctResults = result.DistinctBy(v => (v.Id, v.Routing)).ToList();
+            RestoreVersions(distinctResults);
 
             if (_logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Trace))
                 _logger.LogTrace("Cache {HitOrMiss}: type={EntityType} key={CacheKey}", (distinctResults.Count > 0 ? "hit" : "miss"), EntityTypeName, cacheKey ?? String.Join(", ", idList));
@@ -1298,6 +1303,21 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     private bool IsDefaultExclude(Field field)
     {
         return _defaultExcludes.Any(e => e.Value.Equals(field));
+    }
+
+    /// <summary>
+    /// A document that leaves <see cref="IVersioned.Version"/> out of its JSON loses it in a serialized cache, so take it from the cached hit.
+    /// </summary>
+    private static void RestoreVersion<TDocument>(FindHit<TDocument>? hit) where TDocument : class
+    {
+        if (hit?.Document is IVersioned versioned && String.IsNullOrEmpty(versioned.Version) && !String.IsNullOrEmpty(hit.Version))
+            versioned.Version = hit.Version;
+    }
+
+    private static void RestoreVersions<TDocument>(IEnumerable<FindHit<TDocument>> hits) where TDocument : class
+    {
+        foreach (var hit in hits)
+            RestoreVersion(hit);
     }
 
     protected FindHit<T> ToFindHit(T document)

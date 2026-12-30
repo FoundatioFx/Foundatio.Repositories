@@ -76,7 +76,7 @@ sequenceDiagram
 | --- | --- |
 | `GetByIdAsync` / `GetByIdsAsync` | Always overwritten from GET metadata. **Known gap:** when metadata is missing it becomes `"0:0"`. |
 | `FindAsync` / `FindOneAsync` / `SearchAsync` | Overwritten from hit metadata **when present**. Otherwise the stored `_source` value is kept. |
-| Cache hit | Returns the cached `FindHit`, whose `Version` was taken when it was cached. A cached document can be stale; saving it fails safely with a 409. |
+| Cache hit | Returns the cached `FindHit`, whose `Version` was taken when it was cached. If the cached document has no `Version`, for example because the model leaves it out of its JSON, it is set from the `FindHit`. A cached document can be stale; saving it fails safely with a 409. |
 | `FindAsAsync<TResult>` | On an `IVersioned` repository the search requests sequence numbers, so a `TResult` that implements `IVersioned` gets `Version` overwritten from hit metadata, like `FindAsync`. If `TResult` doesn't implement `IVersioned`, only `hit.Version` carries the current version. |
 | `top_hits` aggregations | Built from `_source` only. Any `version` here is the stale stored value. |
 
