@@ -63,6 +63,8 @@ protected override NodePool CreateConnectionPool()
 }
 ```
 
+With several nodes, the client can send a write twice when a response is lost. See [Writes sent twice](/guide/troubleshooting#writes-sent-twice).
+
 #### Sniffing Connection Pool
 
 Automatically discovers cluster nodes:

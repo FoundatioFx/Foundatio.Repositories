@@ -573,6 +573,7 @@ See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full
 - `o.Retry(n)` means n server-side retries on the Update API paths (default 10). On the resilience policy paths (JsonPatch, ActionPatch, pipeline PartialPatch) it means n total attempts. When `Retry` isn't set, those paths use the repository's resilience policy as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second.
 - The resilience policy retries version conflicts and transient errors. It doesn't retry `DocumentNotFoundException`.
 - Single-document writes inside the patch paths don't have a separate 429/503 retry loop.
+- A patch can be applied twice when its response is lost, so a script like `ctx._source.count++` can count twice. See [Writes sent twice](/guide/troubleshooting#writes-sent-twice).
 
 ## Performance Considerations
 
