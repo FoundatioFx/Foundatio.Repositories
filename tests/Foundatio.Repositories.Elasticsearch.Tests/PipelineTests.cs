@@ -242,6 +242,94 @@ public sealed class PipelineTests : ElasticRepositoryTestBase
         Assert.Equal("OriginalCo", result.CompanyName);
     }
 
+    [Fact]
+    public async Task PatchAllAsync_WithPartialPatchAndPipeline_KeepsOtherFields()
+    {
+        // Arrange
+        var repository = new EmployeeWithPipelineAndDefaultExcludeRepository(_configuration.Employees, PipelineId);
+        var employee = await repository.AddAsync(EmployeeGenerator.Generate(name: "Original", companyId: "1", companyName: "OriginalCo", age: 42), o => o.ImmediateConsistency());
+
+        // Act
+        long patched = await repository.PatchAllAsync(q => q.Company("1"), new PartialPatch(new { name = "Updated" }), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, patched);
+        var result = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(result);
+        Assert.Equal("updated", result.Name);
+        Assert.Equal(42, result.Age);
+        Assert.Equal("1", result.CompanyId);
+        Assert.Equal("OriginalCo", result.CompanyName);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialPatch_WithPipelineAndNestedObject_KeepsOtherNestedFields(bool isByQuery)
+    {
+        // Arrange
+        var employee = EmployeeGenerator.Generate(name: "Original", companyId: "1");
+        employee.Data["changed"] = "old";
+        employee.Data["other"] = "kept";
+        employee = await _employeeRepository.AddAsync(employee, o => o.ImmediateConsistency());
+        var patch = new PartialPatch(new { data = new { changed = "new" } });
+
+        // Act
+        if (isByQuery)
+            Assert.Equal(1, await _employeeRepository.PatchAllAsync(q => q.Company("1"), patch, o => o.ImmediateConsistency()));
+        else
+            Assert.True(await _employeeRepository.PatchAsync(employee.Id, patch));
+
+        // Assert
+        var result = await _employeeRepository.GetByIdAsync(employee.Id);
+        Assert.NotNull(result);
+        Assert.Equal("new", result.Data["changed"]);
+        Assert.Equal("kept", result.Data["other"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialPatch_WithArrayAndNull_StoresSameJsonWithAndWithoutPipeline(bool isByQuery)
+    {
+        // Arrange
+        var patch = new PartialPatch(new Dictionary<string, object?>
+        {
+            ["companyName"] = null,
+            ["data"] = new Dictionary<string, object?> { ["cleared"] = null, ["list"] = new[] { "c" } }
+        });
+
+        async Task<JsonObject> PatchAndGetStoredAsync(ElasticRepositoryBase<Employee> repository, string companyId)
+        {
+            var employee = EmployeeGenerator.Generate(name: "original", companyId: companyId, companyName: "OriginalCo");
+            employee.Data["cleared"] = "old";
+            employee.Data["list"] = new[] { "a", "b" };
+            employee.Data["other"] = "kept";
+            employee = await repository.AddAsync(employee, o => o.ImmediateConsistency());
+
+            if (isByQuery)
+                Assert.Equal(1, await repository.PatchAllAsync(q => q.Company(companyId), patch, o => o.ImmediateConsistency()));
+            else
+                Assert.True(await repository.PatchAsync(employee.Id, patch));
+
+            var response = await _client.GetAsync<JsonObject>(_configuration.Employees.Name, employee.Id, TestCancellationToken);
+            Assert.NotNull(response.Source);
+            return response.Source;
+        }
+
+        // Act
+        var withPipeline = await PatchAndGetStoredAsync(_employeeRepository, "1");
+        var withoutPipeline = await PatchAndGetStoredAsync(new EmployeeRepository(_configuration), "2");
+
+        // Assert
+        foreach (var stored in new[] { withPipeline, withoutPipeline })
+        {
+            Assert.True(stored.TryGetPropertyValue("companyName", out var companyName));
+            Assert.Null(companyName);
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"cleared":null,"list":["c"],"other":"kept"}"""), stored["data"]), stored.ToJsonString());
+        }
+    }
+
     public override async ValueTask DisposeAsync()
     {
         await _client.Ingest.DeletePipelineAsync(PipelineId);
@@ -254,5 +342,13 @@ internal class EmployeeWithPipelineRepository : ElasticRepositoryBase<Employee>
     public EmployeeWithPipelineRepository(IIndex index, string pipelineId) : base(index)
     {
         DefaultPipeline = pipelineId;
+    }
+}
+
+internal class EmployeeWithPipelineAndDefaultExcludeRepository : EmployeeWithPipelineRepository
+{
+    public EmployeeWithPipelineAndDefaultExcludeRepository(IIndex index, string pipelineId) : base(index, pipelineId)
+    {
+        AddDefaultExclude(e => e.CompanyName);
     }
 }

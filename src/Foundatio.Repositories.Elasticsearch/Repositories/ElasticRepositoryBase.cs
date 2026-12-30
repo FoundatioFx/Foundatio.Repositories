@@ -323,10 +323,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     var partialNode = JsonNode.Parse(partialJson);
 
                     if (sourceNode is JsonObject sourceObj && partialNode is JsonObject partialObj)
-                    {
-                        foreach (var prop in partialObj)
-                            sourceObj[prop.Key] = prop.Value?.DeepClone();
-                    }
+                        MergePartialDocument(sourceObj, partialObj);
 
                     if (sourceNode is null)
                         throw new DocumentException("Failed to parse source document JSON for partial merge.");
@@ -551,6 +548,20 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
 
         return modified;
+    }
+
+    /// <summary>
+    /// Merges nested objects field by field, as Elasticsearch does for a partial update without a pipeline.
+    /// </summary>
+    private static void MergePartialDocument(JsonObject source, JsonObject partial)
+    {
+        foreach (var property in partial)
+        {
+            if (property.Value is JsonObject partialChild && source[property.Key] is JsonObject sourceChild)
+                MergePartialDocument(sourceChild, partialChild);
+            else
+                source[property.Key] = property.Value?.DeepClone();
+        }
     }
 
     public Task<long> PatchAsync(Ids ids, IPatchOperation operation, CommandOptionsDescriptor<T>? options)
@@ -1162,6 +1173,11 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (HasIdentity && !query.GetIncludes().Contains(_idField!.Value))
                     query.Include(_idField!.Value);
 
+                // With a pipeline, a partial patch is merged here and the result replaces the stored document.
+                var batchOptions = options.Clone();
+                if (operation is PartialPatch && !String.IsNullOrEmpty(DefaultPipeline))
+                    batchOptions.ReadWholeDocuments();
+
                 long modifiedInBatch = 0;
 
                 await BatchProcessAsync(query, async results =>
@@ -1182,10 +1198,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                                 var partialNode = JsonNode.Parse(partialJson);
 
                                 if (sourceNode is JsonObject sourceObj && partialNode is JsonObject partialObj)
-                                {
-                                    foreach (var prop in partialObj)
-                                        sourceObj[prop.Key] = prop.Value?.DeepClone();
-                                }
+                                    MergePartialDocument(sourceObj, partialObj);
 
                                 if (sourceNode is null)
                                     throw new DocumentException("Failed to parse source document JSON for partial merge.");
@@ -1276,7 +1289,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                     }
 
                     return true;
-                }, options.Clone()).AnyContext();
+                }, batchOptions).AnyContext();
 
                 affectedRecords += modifiedInBatch;
             }

@@ -154,6 +154,16 @@ namespace Foundatio.Repositories
     /// </remarks>
     public static class FieldIncludesCommandExtensions
     {
+        internal const string WholeDocumentsKey = "@WholeDocuments";
+
+        /// <summary>
+        /// Ignores every include and exclude, for operations that write back the documents they read.
+        /// </summary>
+        internal static ICommandOptions ReadWholeDocuments(this ICommandOptions options)
+        {
+            return options.BuildOption(WholeDocumentsKey, true);
+        }
+
         internal const string IncludesKey = "@Includes";
 
         /// <summary>
@@ -311,6 +321,11 @@ namespace Foundatio.Repositories.Options
 
     public static class ReadFieldIncludesCommandExtensions
     {
+        internal static bool ShouldReadWholeDocuments(this ICommandOptions options)
+        {
+            return options.SafeGetOption<bool>(FieldIncludesCommandExtensions.WholeDocumentsKey);
+        }
+
         public static ICollection<Field> GetIncludes(this ICommandOptions options)
         {
             return options.SafeGetCollection<Field>(FieldIncludesCommandExtensions.IncludesKey);
@@ -363,6 +378,9 @@ namespace Foundatio.Repositories.Elasticsearch.Queries.Builders
     {
         public Task BuildAsync<T>(QueryBuilderContext<T> ctx) where T : class, new()
         {
+            if (ctx.Options.ShouldReadWholeDocuments())
+                return Task.CompletedTask;
+
             var resolver = ctx.GetMappingResolver();
 
             var includes = new HashSet<Field>();
