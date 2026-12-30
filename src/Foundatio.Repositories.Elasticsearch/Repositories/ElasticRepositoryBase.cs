@@ -1068,7 +1068,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             if (operation is not ScriptPatch and not PartialPatch)
                 throw new ArgumentException("Unknown operation type", nameof(operation));
 
-            if (!IsCacheEnabled && operation is ScriptPatch scriptOperation)
+            if (!IsCacheEnabled && !SelectsPartOfMatches(options) && operation is ScriptPatch scriptOperation)
             {
                 var request = new UpdateByQueryRequest(Indices.Index(String.Join(",", ElasticIndex.GetIndexesByQuery(query))))
                 {
@@ -1307,7 +1307,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     {
         options = ConfigureOptions(options?.As<T>());
         bool hasRemoveListeners = DocumentsChanging.HasHandlers || DocumentsChanged.HasHandlers || DocumentsRemoving.HasHandlers || DocumentsRemoved.HasHandlers;
-        if (hasRemoveListeners || (IsCacheEnabled && options.ShouldUseCache(true)))
+        if (hasRemoveListeners || SelectsPartOfMatches(options) || (IsCacheEnabled && options.ShouldUseCache(true)))
         {
             var includes = query.GetIncludes();
             foreach (var field in RequiredFields.Select(f => f.Value))
@@ -1373,6 +1373,14 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
             _logger.LogWarning("RemoveAll: {Deleted} records removed after {Attempts} attempts ({Conflicts} unresolved version conflicts)", totalDeleted, attempt, lastConflicts);
 
         return totalDeleted;
+    }
+
+    /// <summary>
+    /// By-query requests change every match, so options that continue from a page or read an earlier view need a search.
+    /// </summary>
+    private static bool SelectsPartOfMatches(ICommandOptions options)
+    {
+        return options.HasSearchAfter() || options.HasSearchBefore() || options.HasPointInTimeId() || options.HasSnapshotScrollId();
     }
 
     public Task<long> BatchProcessAsync(RepositoryQueryDescriptor<T> query, Func<FindResults<T>, Task<bool>> processFunc, CommandOptionsDescriptor<T>? options = null)
