@@ -210,7 +210,10 @@ public class VersionedIndex : Index, IVersionedIndex
 
     public override async Task DeleteAsync()
     {
-        int currentVersion = await GetCurrentVersionAsync();
+        int currentVersion = await GetCurrentVersionAsync().AnyContext();
+        if (currentVersion < 0)
+            currentVersion = (await GetIndexesAsync().AnyContext()).Select(i => i.Version).DefaultIfEmpty(Version).Min();
+
         var indexesToDelete = new List<string>();
         if (currentVersion != Version)
         {
@@ -310,14 +313,23 @@ public class VersionedIndex : Index, IVersionedIndex
     /// <summary>
     /// Returns the current index version (E.G., the oldest index version).
     /// </summary>
-    /// <returns>-1 if there are no indexes.</returns>
+    /// <returns>-1 if the version is unknown, because the alias only points to an index without a version in its name.</returns>
     public virtual async Task<int> GetCurrentVersionAsync()
     {
         int version = await GetVersionFromAliasAsync(Name).AnyContext();
         if (version >= 0)
             return version;
 
+        // Needed even if the alias decides below, because it logs a warning that names the renamed indexes.
         var indexes = await GetIndexesAsync().AnyContext();
+
+        // Any other version is outdated, so reindexing it would add old documents to the alias.
+        if (await AliasExistsAsync(Name).AnyContext())
+        {
+            _logger.LogWarning("The alias {Name} points to an index without a version in its name. It is not reindexed to version {Version}", Name, Version);
+            return -1;
+        }
+
         if (indexes.Count == 0)
             return Version;
 
@@ -335,20 +347,24 @@ public class VersionedIndex : Index, IVersionedIndex
 #else
         var indices = response.Values;
 #endif
-        if (response.IsValidResponse && indices != null && indices.Count > 0)
+        if (response.IsValidResponse && indices is not null)
         {
             _logger.LogRequest(response);
-            return indices.Keys.Select(i => GetIndexVersion(i.ToString())).OrderBy(v => v).First();
+            return indices.Keys.Select(i => GetIndexVersion(i.ToString())).Where(v => v >= 0).DefaultIfEmpty(-1).Min();
         }
 
         _logger.LogErrorRequest(response, "Error getting index version from alias");
-        return -1;
+        throw new RepositoryException(response.GetErrorMessage($"Error getting index version from alias {alias}"), response.OriginalException());
     }
 
     internal override string PhysicalIndexPattern => $"{Name}-v*";
 
     internal override bool IsPhysicalIndexName(string name)
     {
+        // A derived class can read a version from any name.
+        if (!name.StartsWith($"{Name}-v", StringComparison.Ordinal))
+            return false;
+
         int version = GetIndexVersion(name);
         if (version < 0)
             return false;
@@ -360,6 +376,8 @@ public class VersionedIndex : Index, IVersionedIndex
         string versionedName = $"{Name}-v{version}";
         return String.Equals(name, versionedName, StringComparison.Ordinal) || String.Equals(name, $"{versionedName}-error", StringComparison.Ordinal);
     }
+
+    internal override bool IsPartitionName(string name) => IsPhysicalIndexName(name) && (!HasMultipleIndexes || GetIndexDate(name) < DateTime.MaxValue);
 
     protected virtual int GetIndexVersion(string name)
     {
@@ -403,6 +421,8 @@ public class VersionedIndex : Index, IVersionedIndex
         if (response.Indices.Count == 0)
             return new List<IndexInfo>();
 
+        LogSkippedIndexes(filter, response.Indices);
+
         var aliasResponse = await Configuration.Client.Indices.GetAliasAsync(a => a.Name($"{Name}-*")).AnyContext();
         _logger.LogRequest(aliasResponse);
 
@@ -414,8 +434,9 @@ public class VersionedIndex : Index, IVersionedIndex
 #else
         var aliasIndices = aliasResponse.Values;
 #endif
-        var indices = response.Indices.Keys
-            .Where(i => version < 0 || GetIndexVersion(i.ToString()) == version)
+        var indices = response.Indices
+            .Where(i => OwnsIndexByName(i.Key, i.Value) && (version < 0 || GetIndexVersion(i.Key) == version))
+            .Select(i => i.Key)
             .Select(i =>
             {
                 string indexName = i.ToString();
@@ -437,6 +458,24 @@ public class VersionedIndex : Index, IVersionedIndex
 
         _logger.LogInformation("Retrieved list of {IndexCount} indexes in {Duration:g}", indices.Count, sw.Elapsed);
         return indices;
+    }
+
+    /// <summary>
+    /// Like <see cref="Index.OwnsIndex" />, but without renamed copies, which are only known by an alias.
+    /// </summary>
+    private protected bool OwnsIndexByName(string name, IndexState state) => IsPhysicalIndexName(name) && OwnsIndex(name, state.Aliases?.Keys);
+
+    private void LogSkippedIndexes(string filter, IReadOnlyDictionary<string, IndexState> indexes)
+    {
+        var skippedIndexes = indexes
+            .Where(i => !OwnsIndexByName(i.Key, i.Value))
+            .ToLookup(i => OwnsIndex(i.Key, i.Value.Aliases?.Keys), i => i.Key);
+
+        if (skippedIndexes[true].Any())
+            _logger.LogWarning("Skipping renamed indexes that have an index name of {Name} as an alias. They are not maintained or reindexed: {Indexes}", Name, String.Join(", ", skippedIndexes[true]));
+
+        if (skippedIndexes[false].Any())
+            _logger.LogDebug("Skipping indexes that match {Filter} but do not belong to {Name}: {Indexes}", filter, Name, String.Join(", ", skippedIndexes[false]));
     }
 
     protected virtual DateTime GetIndexDate(string name)

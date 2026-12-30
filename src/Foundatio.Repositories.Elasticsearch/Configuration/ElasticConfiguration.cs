@@ -199,7 +199,7 @@ public class ElasticConfiguration : IElasticConfiguration
             return;
 
         int currentVersion = await versionedIndex.GetCurrentVersionAsync().AnyContext();
-        if (versionedIndex.Version <= currentVersion)
+        if (currentVersion < 0 || versionedIndex.Version <= currentVersion)
             return;
 
         if (_workItemQueue == null || _beginReindexLockProvider == null)

@@ -6,7 +6,6 @@ using Elastic.Clients.Elasticsearch;
 using Foundatio.Parsers.ElasticQueries.Extensions;
 using Foundatio.Repositories.Elasticsearch.Configuration;
 using Foundatio.Repositories.Elasticsearch.Tests.Repositories.Configuration;
-using Foundatio.Utility;
 using Xunit;
 
 namespace Foundatio.Repositories.Elasticsearch.Tests;
@@ -83,6 +82,31 @@ public sealed class IndexCompatibilityTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetIndexCompatibilityAsync_WhenAnotherIndexIsNamedLikeAVersion_ReportsEachPhysicalIndexOnce()
+    {
+        // Arrange
+        using var configuration = new MyAppElasticConfiguration(_workItemQueue, _cache, _messageBus, Log);
+        var index = new DailyIndex(configuration, _name, 2);
+        var other = new DailyIndex(configuration, $"{_name}-v2");
+        configuration.AddIndex(index);
+        configuration.AddIndex(other);
+
+        string partition = $"{_name}-v2-2024.01.15";
+        string otherPartition = $"{_name}-v2-v1-2024.01.15";
+        string otherReplacement = $"replacement-{_name}";
+        await using var _ = await CreateIndexesAsync(partition, otherPartition, otherReplacement);
+        await AddAliasesAsync(otherReplacement, other.Name, $"{_name}-v2-v1-2024.01.16");
+
+        // Act
+        var results = await index.GetIndexCompatibilityAsync(TestCancellationToken);
+        var otherResults = await other.GetIndexCompatibilityAsync(TestCancellationToken);
+
+        // Assert
+        Assert.Equal([partition], results.Select(r => r.Name));
+        Assert.Equal([otherPartition, otherReplacement], otherResults.Select(r => r.Name).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task GetIndexCompatibilityAsync_WithConfiguration_ReturnsConfiguredOrSpecifiedIndexes()
     {
         // Arrange
@@ -121,16 +145,5 @@ public sealed class IndexCompatibilityTests : ElasticRepositoryTestBase
 
         // Act & Assert
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => index.GetIndexCompatibilityAsync(new CancellationToken(true)));
-    }
-
-    private async Task<AsyncDisposableAction> CreateIndexesAsync(params string[] names)
-    {
-        foreach (string name in names)
-        {
-            var response = await _client.Indices.CreateAsync(name, cancellationToken: TestCancellationToken);
-            Assert.True(response.IsValidResponse, response.GetErrorMessage());
-        }
-
-        return new AsyncDisposableAction(async () => await _client.Indices.DeleteAsync(Indices.Parse(String.Join(",", names)), CancellationToken.None));
     }
 }
