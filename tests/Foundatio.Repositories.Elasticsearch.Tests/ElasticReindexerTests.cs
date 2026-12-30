@@ -105,41 +105,17 @@ public sealed class ElasticReindexerTests
     }
 
     [Theory]
-    [InlineData(10)]
+    [InlineData(6)]
+    [InlineData(7)]
     [InlineData(100)]
-    public void GetStatusRetryDelay_WhenExponentialDelayFarExceedsMax_IsAlwaysCapped(int failedAttempts)
+    public void GetStatusRetryDelay_WhenExponentialDelayExceedsMax_IsCappedButVaries(int failedAttempts)
     {
-        // Arrange
-        // Nominal delay here is so far beyond the cap that even the lowest end of the jitter range
-        // (0.75x) still exceeds it, so the result is deterministically capped at exactly 30s.
-        var expectedDelay = TimeSpan.FromSeconds(30);
+        // Act
+        var delays = Enumerable.Range(0, 25).Select(_ => ElasticReindexer.GetStatusRetryDelay(failedAttempts)).ToList();
 
-        for (int i = 0; i < 25; i++)
-        {
-            // Act
-            var delay = ElasticReindexer.GetStatusRetryDelay(failedAttempts);
-
-            // Assert
-            Assert.Equal(expectedDelay, delay);
-        }
-    }
-
-    [Fact]
-    public void GetStatusRetryDelay_WhenExponentialDelayNearMax_IsCappedButMayVary()
-    {
-        // Arrange
-        // At 6 failed attempts the nominal delay (32s) is close enough to the 30s cap that jitter's
-        // lower bound (24s) can fall under it, so the result isn't always exactly 30s - just never over it.
-        const int failedAttempts = 6;
-
-        for (int i = 0; i < 25; i++)
-        {
-            // Act
-            var delay = ElasticReindexer.GetStatusRetryDelay(failedAttempts);
-
-            // Assert
-            Assert.InRange(delay, TimeSpan.FromSeconds(24), TimeSpan.FromSeconds(30));
-        }
+        // Assert
+        Assert.All(delays, d => Assert.InRange(d, TimeSpan.FromSeconds(22.5), TimeSpan.FromSeconds(30)));
+        Assert.True(delays.Distinct().Count() > 1, "Expected jitter to produce varied delays at the cap.");
     }
 
     [Theory]
