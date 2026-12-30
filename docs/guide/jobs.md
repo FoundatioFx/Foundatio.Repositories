@@ -130,6 +130,8 @@ public class CleanupSnapshotJob : IJob
 }
 ```
 
+The job always keeps the newest snapshot that ended as `SUCCESS` in each repository, however old it is, and logs a warning while that snapshot is past the maximum age, because it means that no newer backup has succeeded. A repository with no successful snapshot keeps its newest `PARTIAL` one instead. The job doesn't look at which indexes a snapshot contains, so if two snapshot jobs back up different indexes, give each its own repository.
+
 ### CleanupIndexesJob
 
 Deletes old indexes based on patterns and age:
