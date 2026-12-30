@@ -161,10 +161,6 @@ await repository.SaveAsync(employee, o => o.ImmediateConsistency());
 await repository.SaveAsync(employee, o => o.AddOriginals(originalEmployee));
 ```
 
-::: warning
-Don't use `o.VersionCheck(false)` to skip the check. It's currently inverted: `VersionCheck(false)` keeps the check on and `VersionCheck(true)` skips it. Use `SkipVersionCheck()`. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-:::
-
 ## Deleting Documents
 
 ### Remove by ID
@@ -179,6 +175,10 @@ await repository.RemoveAsync("employee-123");
 var employee = await repository.GetByIdAsync(id);
 await repository.RemoveAsync(employee);
 ```
+
+For `IVersioned` documents, removing a document checks its version just like saving does. If someone changed it after you read it, `VersionConflictDocumentException` is thrown and the document stays. Use `o.SkipVersionCheck()`, or remove it by ID, to delete it whatever its version is.
+
+Removing a document that is already gone succeeds.
 
 ### Remove Multiple Documents
 
@@ -446,20 +446,24 @@ For simple changes like counters, a `ScriptPatch` avoids the round trip entirely
 
 ## Partial Failure Behavior
 
-When adding or saving multiple documents in a single call, some documents may succeed while others fail. The repository processes successes before throwing an exception for failures.
+When adding, saving or removing multiple documents in a single call, some documents may succeed while others fail. The repository processes successes before throwing an exception for failures.
 
 ### How It Works
 
 1. **Successful documents are fully processed** — events are fired, cache is populated, and change notifications are sent.
-2. **Failed documents leave cache unchanged** — failed writes don't mutate Elasticsearch, so existing cache entries remain valid. Cache consistency for concurrent writes is handled by message bus notifications.
-3. **A typed exception is thrown** after all successes are processed.
+2. **Failed documents are removed from the cache** if the stored document may differ from the cached one: after a conflict, or after a failure such as a timeout, which Elasticsearch may have applied anyway. See [Cache Behavior on Partial Failure](/guide/caching#cache-behavior-on-partial-failure).
+3. **A typed exception is thrown** after all successes are processed. Its message has the number of failed documents, the IDs of the first ten, how many failed in which way (for example `1 Conflict, 2 Failed`) and Elasticsearch's reason. If an event handler throws as well, its exception is logged. It only reaches the caller when every document was written.
+
+Results are tracked per document, so if the same ID appears twice in one call, only the copy that was written is cached and notified.
 
 ### Exception Types by Operation
 
 | Operation | Failure Cause | Exception |
 |-----------|---------------|-----------|
-| `AddAsync` | Document ID already exists | `DuplicateDocumentException` |
-| `SaveAsync` | Version conflict | `VersionConflictDocumentException` |
+| `AddAsync` | Every document that failed has an ID that already exists | `DuplicateDocumentException` |
+| `AddAsync` | At least one document failed for another reason | `DocumentException` |
+| `SaveAsync`, `RemoveAsync` | At least one version conflict | `VersionConflictDocumentException` |
+| `SaveAsync`, `RemoveAsync` | The document came from an add, save or search on an index with sequence numbers disabled, so its version can't be checked | `DocumentVersioningNotSupportedException` |
 | `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
 | Any | Other Elasticsearch error | `DocumentException` |
@@ -473,8 +477,8 @@ try
 }
 catch (DuplicateDocumentException ex)
 {
-    // Some documents were added successfully (events fired, cached, notified).
-    // Duplicate documents preserve their existing cache entries (nothing was mutated).
+    // Every document that isn't a duplicate was added (events fired, cached, notified).
+    // If any had failed for another reason, this would be a DocumentException instead.
     // ex.Message contains details about which documents failed.
     _logger.LogWarning(ex, "Some documents already existed");
 }
@@ -482,13 +486,15 @@ catch (DuplicateDocumentException ex)
 
 ### Automatic Retry Behavior
 
-- **Bulk `AddAsync`/`SaveAsync`** (more than one document) retry items that fail with HTTP **429** or **503** up to 3 more times with exponential backoff (1s, 2s, 4s).
-- **Single-document `AddAsync`/`SaveAsync`** are **not** retried on 429/503 today. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
-- **Version conflicts (409)** on `AddAsync`/`SaveAsync` are **never** retried; the caller has to re-read and re-apply.
-- `o.Retry(n)` has **no effect** on `AddAsync`/`SaveAsync`.
-- `DuplicateDocumentException` is **not** retried.
+`AddAsync`, `SaveAsync` and `RemoveAsync` send a document again when Elasticsearch rejects it because of load or a write block, for one document or many:
 
-**Bulk delete retry**: Multi-document `RemoveAsync` (bulk delete) has its own dedicated retry loop — up to 3 retries with exponential backoff (1s, 2s, 4s) for transient 429/503 errors. Successfully deleted documents from earlier attempts are processed (events, cache, notifications) even if later retries fail for remaining documents. Fatal and conflict (HTTP 409) item IDs are accumulated across all attempts; remaining retryable errors and transport failures are surfaced through the final `BulkResult`, and any final error state (`HasErrors`) is thrown after the loop.
+- **HTTP 429**, and **HTTP 503** reported by Elasticsearch itself, are retried up to 10 times. In a batch, only the rejected documents are sent again.
+- **An index that is blocked for writes** (`index.blocks.write`) is retried the same way, because the block can end at any moment, for example when a reindex finishes. If the block stays, the write fails after the retries, several seconds later, instead of at once. A save or remove that checks the version is **not** retried and throws `DocumentException` at once: after a reindex the version belongs to the old index, and can match a newer change in the new one. Read the document again with `o.Cache(false)` and repeat your change. Other blocks and missing permissions fail at once.
+- The wait doubles from 50 ms up to 2 seconds, partly random so that writers don't all retry together. With the default, the waits add up to about 6 to 11 seconds. The time each request takes comes on top.
+- The first retry is always sent. The others only start within **30 seconds** of the first request, even if retries are left. Elasticsearch can hold a request for a minute before it reports unavailable shards, so after such a request there is one more attempt.
+- `o.Retry(n)` changes the number of retries, not the time limit. `o.Retry(0)` fails right away.
+- **Version conflicts and duplicates (409)** are **never** retried; the caller has to re-read and re-apply.
+- Timeouts, dropped connections and a 503 from a gateway or proxy are **not** retried by the repository, because the write may have been applied. The Elasticsearch client has its own rule: when it is configured with several nodes, it sends a request that got a 502, 503 or 504 to the next node. `o.Retry(n)` doesn't change that.
 
 ::: tip
 For operations where version conflicts are expected (e.g., high-contention counters), use a `ScriptPatch` instead of `SaveAsync`. Script patches run on the Elasticsearch node and conflicts are retried server-side (`retry_on_conflict`, set with `o.Retry(n)`, default 10).

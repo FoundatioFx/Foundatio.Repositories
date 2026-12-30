@@ -54,11 +54,13 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
     private ScopedCacheClient _scopedCacheClient = null!;
     private readonly CancellationTokenSource _disposedCancellationTokenSource = new();
     private int _disposed;
-    protected CancellationToken DisposedCancellationToken => _disposedCancellationTokenSource.Token;
+    // Kept because reading CancellationTokenSource.Token throws after Dispose, when retry loops still need to see the cancellation.
+    protected CancellationToken DisposedCancellationToken { get; }
 
     protected ElasticReadOnlyRepositoryBase(IIndex index)
     {
         ElasticIndex = index;
+        DisposedCancellationToken = _disposedCancellationTokenSource.Token;
         if (HasIdentity)
             _idField = new Lazy<string>(() => InferField(d => ((IIdentity)d).Id) ?? "id");
         if (HasDates)
@@ -74,7 +76,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         _logger = index.Configuration.LoggerFactory.CreateLogger(GetType());
 
         _resiliencePolicyProvider = index.Configuration.ResiliencePolicyProvider;
-        _resiliencePolicy = _resiliencePolicyProvider.GetPolicy([GetType()], fallback => fallback.WithUnhandledException<DocumentNotFoundException>().WithUnhandledException<DuplicateDocumentException>(), _logger, ElasticIndex.Configuration.TimeProvider);
+        _resiliencePolicy = _resiliencePolicyProvider.GetPolicy([GetType()], fallback => fallback.WithUnhandledException<DocumentNotFoundException>().WithUnhandledException<DuplicateDocumentException>().WithUnhandledException<DocumentVersioningNotSupportedException>(), _logger, ElasticIndex.Configuration.TimeProvider);
     }
 
     protected IIndex ElasticIndex { get; private set; }

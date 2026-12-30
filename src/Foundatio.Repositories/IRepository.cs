@@ -37,8 +37,8 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="documents">The documents to add.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
-    /// <exception cref="Exceptions.DuplicateDocumentException">Thrown when any document ID already exists. Successfully added documents are still cached and notified.</exception>
-    /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails.</exception>
+    /// <exception cref="Exceptions.DuplicateDocumentException">Thrown when every document that failed has an ID that already exists. Successfully added documents are still cached and notified.</exception>
+    /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails, or when at least one document failed for a reason other than its ID.</exception>
     Task AddAsync(IEnumerable<T> documents, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="AddAsync(IEnumerable{T}, CommandOptionsDescriptor{T})"/>
@@ -84,6 +84,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// <item><see cref="JsonPatch"/>: Always returns <c>true</c> (uses get-modify-reindex). Empty operations return <c>false</c>.</item>
     /// </list>
     /// </returns>
+    /// <exception cref="System.ArgumentException">Thrown when the ID is empty.</exception>
     /// <exception cref="Exceptions.DocumentNotFoundException">Thrown when the document does not exist.</exception>
     /// <exception cref="Exceptions.VersionConflictDocumentException">Thrown when the document version conflicts (HTTP 409).</exception>
     /// <exception cref="Exceptions.DocumentException">Thrown when the Elasticsearch request fails.</exception>
@@ -119,6 +120,7 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="id">The identifier of the document to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <exception cref="System.ArgumentException">Thrown when the ID is empty.</exception>
     Task RemoveAsync(Id id, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(Id, CommandOptionsDescriptor{T})"/>
@@ -139,6 +141,11 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="document">The document to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <remarks>
+    /// An <see cref="IVersioned"/> document is removed only if the stored document still has the same version, unless
+    /// <c>SkipVersionCheck()</c> is set or the document has no version. Removing a document that is already gone succeeds.
+    /// </remarks>
+    /// <exception cref="Exceptions.VersionConflictDocumentException">The stored document changed after this one was read.</exception>
     Task RemoveAsync(T document, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(T, CommandOptionsDescriptor{T})"/>
@@ -149,6 +156,11 @@ public interface IRepository<T> : IReadOnlyRepository<T> where T : class, IIdent
     /// </summary>
     /// <param name="documents">The documents to remove.</param>
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
+    /// <remarks>
+    /// An <see cref="IVersioned"/> document is removed only if the stored document still has the same version, unless
+    /// <c>SkipVersionCheck()</c> is set or the document has no version. Removing a document that is already gone succeeds.
+    /// </remarks>
+    /// <exception cref="Exceptions.VersionConflictDocumentException">A stored document changed after it was read. The other documents are removed.</exception>
     Task RemoveAsync(IEnumerable<T> documents, CommandOptionsDescriptor<T>? options);
 
     /// <inheritdoc cref="RemoveAsync(IEnumerable{T}, CommandOptionsDescriptor{T})"/>
