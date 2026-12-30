@@ -3132,6 +3132,28 @@ public sealed class RepositoryTests : ElasticRepositoryTestBase
             Assert.NotNull(hit.Document);
     }
 
+    [Theory]
+    [InlineData(Consistency.Immediate, 2)]
+    [InlineData(Consistency.Eventual, 1)]
+    public async Task RemoveAllAsync_DeleteByQueryWithOutdatedSearchResults_RemovesAllDocuments(Consistency consistency, int changedDocuments)
+    {
+        // Arrange: without scheduled refreshes, the first pass finds the versions from before the patches and conflicts.
+        var settingsResponse = await _client.Indices.PutSettingsAsync(_configuration.Identities.Name,
+            s => s.Settings(i => i.RefreshInterval(Elastic.Clients.Elasticsearch.Duration.MinusOne)), TestCancellationToken);
+        Assert.True(settingsResponse.IsValidResponse, settingsResponse.DebugInformation);
+        var identities = IdentityGenerator.GenerateIdentities(2);
+        await _identityRepositoryWithNoCaching.AddAsync(identities, o => o.ImmediateConsistency());
+        foreach (var identity in identities.Take(changedDocuments))
+            await _identityRepositoryWithNoCaching.PatchAsync(identity.Id, new ScriptPatch("ctx._source.name = 'patched'"), o => o.Consistency(Consistency.Eventual));
+
+        // Act
+        long deleted = await _identityRepositoryWithNoCaching.RemoveAllAsync(o => o.Consistency(consistency));
+
+        // Assert
+        Assert.Equal(2, deleted);
+        Assert.Equal(0, await _identityRepositoryWithNoCaching.CountAsync(o => o.ImmediateConsistency()));
+    }
+
     [Fact]
     public async Task RemoveAllAsync_BatchProcess_FinalRefreshRespectsDefaultConsistency()
     {

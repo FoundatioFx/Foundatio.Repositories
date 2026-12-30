@@ -127,7 +127,7 @@ Patches are **last-write-wins by default** for your copy of the document. There'
 
 - **Update API** (Script/Partial patches): `retry_on_conflict = n`, i.e. n server-side retries. Default **10**.
 - **Resilience policy** (JsonPatch, ActionPatch, pipeline Partial): n total **attempts** (n - 1 retries). When `Retry` isn't set, the repository's resilience policy is used as configured; the Foundatio default is 3 attempts with exponential backoff starting at 1 second. The policy doesn't retry `DocumentNotFoundException` or `DuplicateDocumentException`, but it **does** retry `VersionConflictDocumentException`. Each attempt re-fetches the document.
-- **Delete-by-query**: up to n + 1 passes (default 11), with no delay between passes.
+- **Delete-by-query**: up to n + 1 passes (default 11), with an index refresh before each retry and no other delay.
 - **`SaveAsync`/`AddAsync`**: `Retry(n)` has **no effect**.
 
 Normalizing these is tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
