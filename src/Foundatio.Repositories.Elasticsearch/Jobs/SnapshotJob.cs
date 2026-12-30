@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -54,7 +55,7 @@ public class SnapshotJob : IJob
             return JobResult.FromException(hasSnapshotRepositoryResponse.OriginalException()!, hasSnapshotRepositoryResponse.GetErrorMessage());
         }
 
-        string snapshotName = _timeProvider.GetUtcNow().UtcDateTime.ToString("'" + Repository + "-'yyyy-MM-dd-HH-mm");
+        string snapshotName = _timeProvider.GetUtcNow().UtcDateTime.ToString("'" + Repository + "-'yyyy-MM-dd-HH-mm", CultureInfo.InvariantCulture);
         _logger.LogInformation("Starting {Repository} snapshot {SnapshotName}...", Repository, snapshotName);
 
         await _lockProvider.TryUsingAsync("es-snapshot", async lockCancellationToken =>
