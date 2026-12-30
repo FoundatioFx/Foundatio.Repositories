@@ -620,7 +620,9 @@ public sealed class IndexTests : ElasticRepositoryTestBase
         var index2 = new VersionedEmployeeIndex(_configuration, 1, null, m => m.Properties(p => p.IntegerNumber(e => e.EmailAddress)));
 
         await index2.ConfigureAsync();
-        Assert.Contains(Log.LogEntries, l => l.LogLevel == LogLevel.Error && l.Message.Contains("requires a new index version"));
+        var error = Assert.Single(Log.LogEntries, l => l.LogLevel == LogLevel.Error && l.Message.Contains("requires a new index version"));
+        var properties = Assert.IsAssignableFrom<IEnumerable<KeyValuePair<string, object?>>>(error.State);
+        Assert.Contains(properties, p => p.Key is "Name" && Equals(p.Value, index2.VersionedName));
     }
 
     [Fact]
