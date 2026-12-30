@@ -166,6 +166,23 @@ public sealed class PipelineTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task PartialPatchAllAsync_WithPipeline_KeepsOtherFields()
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "employee", companyName: "company", age: 45), o => o.ImmediateConsistency());
+
+        // Act
+        long modified = await _employeeRepository.PatchAllAsync(q => q.Id(employee.Id), new PartialPatch(new { name = "Patched" }));
+
+        // Assert
+        var stored = await _employeeRepository.GetByIdAsync(employee.Id, o => o.Cache(false));
+        Assert.Equal(1, modified);
+        Assert.Equal("patched", stored?.Name);
+        Assert.Equal("company", stored?.CompanyName);
+        Assert.Equal(45, stored?.Age);
+    }
+
+    [Fact]
     public async Task ScriptPatchAsync_WithLowercasePipeline_LowercasesName()
     {
         // Arrange

@@ -311,7 +311,7 @@ A list with one ID follows the same rules as any other list. It isn't a shortcut
 ::: warning Query filters only apply to some patches by ID
 `PatchAsync(ids)` with a `JsonPatch` or `ActionPatch` first searches for the documents, so it only patches the ones that `BeforeQuery` handlers and the repository's other query filters let through. An ID they hide is reported as not found, like one that doesn't exist. The filters aren't checked again when a document changes between the search and the write.
 
-`PatchAsync(id)`, and `PatchAsync(ids)` with a `ScriptPatch` or `PartialPatch`, patch the documents directly, without the filters. `PatchAllAsync(q => q.Id(ids), patch)` runs the `BeforeQuery` handlers, except for a `ScriptPatch` on a repository without a cache. Only an ID that has to be searched for is filtered here too: a child ID without its routing, or an ID in a time-based index that isn't in the index its date implies. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
+`PatchAsync(id)`, and `PatchAsync(ids)` with a `ScriptPatch` or `PartialPatch`, patch the documents directly, without the filters. `PatchAllAsync(q => q.Id(ids), patch)` always applies the filters. Only an ID that has to be searched for is filtered here too: a child ID without its routing, or an ID in a time-based index that isn't in the index its date implies. If you use a filter to limit access, for example to one tenant, check the IDs yourself before you patch.
 :::
 
 A child document can be patched without its routing, and a document in a time-based index can have an ID with another date. The repository then searches for the document. A child that isn't searchable yet is found after an index refresh. A document in another time-based index is only found once it is searchable.
@@ -348,6 +348,29 @@ await repository.PatchAllAsync(
         Params = new Dictionary<string, object> { ["now"] = DateTime.UtcNow }
     });
 ```
+
+`PatchAllAsync` searches for the matching IDs one page at a time and patches each page like [several IDs](#patch-by-ids), so it uses the stored document, not the search result. Fields that the repository excludes by default are kept. Each document is patched once, also when the patch changes a field that the query sorts by.
+
+- A document that fails doesn't stop the others. All pages are patched first, and then one exception reports every failure.
+- A document that was removed after the search found it is skipped. When its index or the daily alias is missing, that is a failure.
+- Each document is patched through the alias, so a reindex that ends in the meantime doesn't lose the patch. When the query names indexes, as in `q => q.Index("logs-v2-2025.12.01")`, the document is patched in the index where it was found.
+- The call stops when Elasticsearch still rejects documents (429, 503 or a write block) after all retries.
+- The call also stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match. Everything that was written before stays patched. That can include documents on the same page when the patch only throws on a retry after a conflict.
+- An `UpdateCallback` or an event handler that throws `OperationCanceledException` stops the call after the current page. Any other exception of the callback is only logged.
+- An event handler that throws anything else doesn't stop the other pages. Its exception is logged, and it only reaches the caller when every document was patched.
+- The query isn't checked again when a document changes between the search and the write.
+
+A `ScriptPatch` in a repository without a cache runs as one update-by-query request instead. That is faster for many documents. Elasticsearch skips documents that change while it runs, and stops after the first batch with a document it can't store. In both cases the call throws after announcing the documents it did patch. See [Query-based writes](/guide/versioning#query-based-writes-check-against-a-snapshot) for how to patch those too.
+
+::: warning Changed behavior
+`PatchAllAsync` used to only log these failures, or to stop at the first page that had one:
+
+- It now throws `VersionConflictDocumentException` or `DocumentException` when a document can't be patched, or when Elasticsearch lost the update-by-query task.
+- An uncached `ScriptPatch` now applies the filters of `BeforeQuery` handlers and `ConfigureQuery` overrides, as `FindAsync` does. Before, it also patched the documents that they hide.
+- A cached `ScriptPatch` now runs the default pipeline, with one request per document. A script that skips documents with `ctx.op = 'none'` fails there. Use `'noop'`, which works everywhere.
+- `ActionPatch` and `JsonPatch` get the complete document. Field includes and excludes don't apply.
+- A null query throws `ArgumentNullException`. Before, it patched every document. Use `q => q` for that.
+:::
 
 ## Patch Options
 
@@ -558,7 +581,7 @@ catch (VersionConflictDocumentException ex)
 
 All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConflictDocumentException` (HTTP 409). Other Elasticsearch errors produce a `DocumentException`.
 
-`PatchAsync(ids)` throws one exception after it has patched the documents it can. It is a `DocumentNotFoundException` only when every failed ID is missing. `Ids` then holds the missing IDs, and `Id` is only set when there is exactly one. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind.
+`PatchAsync(ids)` and `PatchAllAsync` throw one exception after they have patched the documents they can. For `PatchAsync(ids)` it is a `DocumentNotFoundException` only when every failed ID is missing. `Ids` then holds the missing IDs, and `Id` is only set when there is exactly one. Otherwise it describes the most serious failure, and its message lists up to 10 failed IDs and counts the failures of each kind.
 
 | Patch Type | 404 (Not Found) | 409 (Version Conflict) | Notes |
 |------------|-----------------|------------------------|-------|
@@ -576,21 +599,15 @@ All patch types can throw `DocumentNotFoundException` (HTTP 404) or `VersionConf
 Patches never compare against a version **you** read. They're applied to the latest document, so they're last-write-wins for your copy:
 
 - **Update API (Script/Partial):** no version check at all; conflicts are retried server-side.
-- **JsonPatch/ActionPatch/pipeline PartialPatch (`PatchAsync`):** for `IVersioned` entities without `SkipVersionCheck()`, the write is checked against the version from the fetch inside the same attempt, so a concurrent change between that fetch and the write is detected and the attempt is retried. With several IDs, only the documents that conflicted are fetched and written again. For entities that don't implement `IVersioned` there is no check, and a change made between the fetch and the write (including to unrelated fields) is silently overwritten.
-- **`PatchAllAsync` JsonPatch/ActionPatch:** for `IVersioned` entities, each document is written with the version from the search hit, and conflicting documents are re-run one at a time through `PatchAsync(id)`. Non-versioned entities get no check.
-- **ScriptPatch with a default pipeline (`PatchAsync`):** update-by-query, one request per ID. A conflict is detected and retried after an index refresh.
-- **`PatchAllAsync` PartialPatch / ScriptPatch with caching enabled:** sent as one bulk request per batch (pipeline PartialPatch as a bulk index with the hit's version for `IVersioned` entities). Conflicts aren't re-run; see the known gap below.
-
-Known gaps tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344):
-- `PatchAllAsync` ignores `SkipVersionCheck()`;
-- `PatchAllAsync` with a `ScriptPatch` and caching disabled uses update-by-query with `conflicts=proceed`, which **skips** conflicting documents and only logs a warning;
-- in the `PatchAllAsync` PartialPatch / ScriptPatch-with-cache branch, any failed item (including a version conflict) makes the batch log an error and stop: no exception, no retry, the batch's successful documents aren't counted or notified, and the remaining batches aren't processed.
+- **JsonPatch/ActionPatch/pipeline PartialPatch:** for `IVersioned` entities without `SkipVersionCheck()`, the write is checked against the version from the fetch inside the same attempt, so a concurrent change between that fetch and the write is detected and the attempt is retried. With several IDs or a query, only the documents that conflicted are fetched and written again, together. For entities that don't implement `IVersioned` there is no check, and a change made between the fetch and the write (including to unrelated fields) is silently overwritten.
+- **ScriptPatch with a default pipeline:** update-by-query, one request per ID. A conflict is detected and retried after an index refresh.
+- **`PatchAllAsync` with a ScriptPatch and no cache:** one update-by-query request. A conflict is detected and reported, but not retried.
 
 See [Versioning](/guide/versioning#concurrency-model-per-operation) for the full table.
 
 ### Automatic Retry Behavior
 
-These rules are the same for one ID and for several:
+These rules are the same for one ID, for several and for `PatchAllAsync`. Only a `ScriptPatch` in `PatchAllAsync` without a cache is different: it is one update-by-query request, which is never retried.
 
 - `o.Retry(n)` means n retries after the first attempt. The default is 10.
 - Version conflicts are retried. The Update API retries them on the server, the other patches read the document again and patch the new version.
@@ -682,9 +699,9 @@ await repository.PatchAsync(new Ids(id1, id2, id3), new ScriptPatch("ctx._source
 
 | Query Type | Caching Enabled | Notification Behavior |
 |------------|----------------|----------------------|
-| Any query | Yes | One `EntityChanged` message **per modified ID** (sent per-batch as documents are processed) |
-| Query with explicit IDs | No | One `EntityChanged` message **per ID** |
-| Filter-only query (no IDs) | No | One `EntityChanged` message with `Id = null` (type-level notification) |
+| Any query, except a `ScriptPatch` without a cache | Yes or no | One `EntityChanged` message **per modified ID** (sent per-batch as documents are processed) |
+| `ScriptPatch`, query with explicit IDs | No | One `EntityChanged` message **per ID that matches the query when the call starts** |
+| `ScriptPatch`, filter-only query (no IDs) | No | One `EntityChanged` message with `Id = null` (type-level notification) |
 
 ::: info Per-batch delivery
 Notifications are sent incrementally per batch as documents are processed, not after the entire operation completes. Subscribers may see `EntityChanged` messages arriving while the operation is still processing later batches. Design subscribers to be idempotent.
@@ -694,7 +711,7 @@ Notifications are sent incrementally per batch as documents are processed, not a
 // Uncached update-by-query with filter-only query: sends a single type-level notification (Id = null)
 await repository.PatchAllAsync(
     q => q.FieldEquals(e => e.Department, "Sales"),
-    new PartialPatch(new { Region = "West" }));
+    new ScriptPatch("ctx._source.region = 'West';"));
 // EntityChanged { Type = "Employee", Id = null, ChangeType = Saved }
 
 // Cached/batch path with filter-only query: sends per-ID notifications for modified documents
@@ -707,7 +724,7 @@ await repository.PatchAllAsync(
 ```
 
 ::: warning Type-level notifications apply only to uncached update-by-query
-When `PatchAllAsync` uses an uncached `ScriptPatch` or `PartialPatch` with a filter-only query (no explicit IDs), subscribers receive a single `EntityChanged` message with `Id = null`. Cached/batch `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, or cached `ScriptPatch`/`PartialPatch`) send per-ID notifications for each modified document. If your subscriber needs specific document IDs, either use a cached patch type or restructure the query to include explicit IDs.
+When `PatchAllAsync` uses an uncached `ScriptPatch` with a filter-only query (no explicit IDs), subscribers receive a single `EntityChanged` message with `Id = null`. The other `PatchAllAsync` paths (`ActionPatch`, `JsonPatch`, `PartialPatch` or a cached `ScriptPatch`) send per-ID notifications for each modified document. If your subscriber needs specific document IDs, either use a cached patch type or restructure the query to include explicit IDs.
 :::
 
 ### DocumentsSaving / DocumentsSaved Events

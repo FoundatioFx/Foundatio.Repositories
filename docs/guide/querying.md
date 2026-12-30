@@ -799,7 +799,7 @@ When the caller specifies both includes and excludes, and a required field appea
 
 #### Affected Operations
 
-Required fields apply to all source-filtered operations: `GetByIdAsync`, `GetByIdsAsync`, `FindAsync`, `PatchAllAsync`, and `BatchProcessAsync`.
+Required fields apply to all source-filtered operations: `GetByIdAsync`, `GetByIdsAsync`, `FindAsync`, `RemoveAllAsync`, and `BatchProcessAsync`.
 
 #### Impact on Minimal-Field Queries
 

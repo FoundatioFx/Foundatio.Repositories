@@ -209,9 +209,19 @@ long deleted = await repository.RemoveAllAsync(
 ```
 
 ::: tip Version Conflicts and Retries
-When no event listeners are registered and caching is disabled, `RemoveAllAsync` uses Elasticsearch's `delete_by_query`. This API snapshots document versions when it begins and skips any document modified before the delete executes, counting it as a version conflict. Because `delete_by_query` does not support `retry_on_conflict`, the repository re-runs the query up to `Retry(n) + 1` times (default `10`, so 11 passes), with no delay between passes, until no conflicts remain.
+When no event listeners are registered and caching is disabled, `RemoveAllAsync` uses Elasticsearch's `delete_by_query`. This API snapshots document versions when it begins and skips any document modified before the delete executes, counting it as a version conflict. Because `delete_by_query` does not support `retry_on_conflict`, the repository makes up to `Retry(n)` more passes (default `10`), with no delay between them, until no conflicts remain. These passes only delete documents that matched when the call started and still match, so a document that is added in the meantime is kept.
 
-The returned count is the cumulative number of documents deleted across all attempts. If conflicts persist after the retry budget is exhausted, a warning is logged and the partial count is returned; no exception is thrown. Check the logs, or re-query, if you need to know that everything matching was deleted. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
+That first selection is kept in a point in time, which expires after `o.SnapshotPagingLifetime(...)` (default 1 minute). If the first pass takes longer than that, there are no more passes.
+
+The returned count is the cumulative number of documents deleted across all attempts. If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown. Check the logs, or re-query, if you need to know that everything matching was deleted. Tracked in [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
+
+With event listeners or a cache, `RemoveAllAsync` searches and removes one page at a time instead. A matching document that is added while it runs can then be removed too.
+:::
+
+::: warning Changed behavior
+`delete_by_query` now also applies the filters of `BeforeQuery` handlers and `ConfigureQuery` overrides, as `FindAsync` does. Before, `RemoveAllAsync` also deleted the documents that they hide.
+
+A null query throws `ArgumentNullException`. Before, `RemoveAllAsync` deleted every document. Use `q => q` or `RemoveAllAsync()` for that. `BatchProcessAsync` throws as well.
 :::
 
 ### Soft Delete vs Hard Delete
@@ -464,8 +474,8 @@ Results are tracked per document, so if the same ID appears twice in one call, o
 | `AddAsync` | At least one document failed for another reason | `DocumentException` |
 | `SaveAsync`, `RemoveAsync` | At least one version conflict | `VersionConflictDocumentException` |
 | `SaveAsync`, `RemoveAsync` | The document came from an add, save or search on an index with sequence numbers disabled, so its version can't be checked | `DocumentVersioningNotSupportedException` |
-| `PatchAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` | The index has sequence numbers disabled | `DocumentVersioningNotSupportedException` |
-| `PatchAsync` | Version conflict | `VersionConflictDocumentException` |
+| `PatchAsync`, `PatchAllAsync` with a `JsonPatch`, `ActionPatch` or pipeline `PartialPatch` | The index has sequence numbers disabled | `DocumentVersioningNotSupportedException` |
+| `PatchAsync`, `PatchAllAsync` | At least one version conflict | `VersionConflictDocumentException` |
 | `PatchAsync` | Document not found | `DocumentNotFoundException` |
 | Any | Other Elasticsearch error | `DocumentException` |
 

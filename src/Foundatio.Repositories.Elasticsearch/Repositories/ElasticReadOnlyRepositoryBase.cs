@@ -886,7 +886,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         search.Pit(new PointInTimeReference(pointInTimeId) { KeepAlive = options.GetSnapshotLifetime().ToElasticDuration() });
     }
 
-    private async Task<string> OpenPointInTimeAsync(IRepositoryQuery query, ICommandOptions options)
+    private protected async Task<string> OpenPointInTimeAsync(IRepositoryQuery query, ICommandOptions options)
     {
         string[] indices = ElasticIndex.GetIndexesByQuery(query);
         Indices index = indices?.Length > 0 ? Indices.Parse(String.Join(",", indices)) : Indices.All;
@@ -1095,7 +1095,7 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             return;
 
         string[] indices = ElasticIndex.GetIndexesByQuery(query);
-        var response = await _client.Indices.RefreshAsync(indices).AnyContext();
+        var response = await _client.Indices.RefreshAsync(indices, r => r.IgnoreUnavailable()).AnyContext();
         if (response.IsValidResponse)
             _logger.LogRequest(response);
         else

@@ -25,6 +25,10 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <param name="options">Options to control caching, notifications, and other behaviors.</param>
     /// <returns>The number of documents patched.</returns>
     /// <remarks>
+    /// <para>Throws a <see cref="Exceptions.DocumentException"/> after patching the documents it can. It is a
+    /// <see cref="Exceptions.VersionConflictDocumentException"/> when a document changed while it was being patched.</para>
+    /// <para>Finds documents like a search does, so it can miss changes that were saved just before.
+    /// <c>o.ImmediateConsistency()</c> refreshes the index first.</para>
     /// <para><b>Cache invalidation:</b> <see cref="ActionPatch{T}"/> and <see cref="JsonPatch"/> use
     /// document-based cache invalidation per batch. <see cref="ScriptPatch"/> and <see cref="PartialPatch"/>
     /// use ID-based invalidation only (the modified document is not available client-side).</para>
@@ -43,12 +47,13 @@ public interface ISearchableRepository<T> : IRepository<T>, ISearchableReadOnlyR
     /// <remarks>
     /// <para>When no event listeners are registered and caching is disabled, removal uses Elasticsearch's
     /// delete-by-query, which snapshots document versions and skips any document modified before the delete
-    /// executes (a version conflict). Because delete-by-query does not support <c>retry_on_conflict</c>, the
-    /// query is re-run up to <c>o.Retry(n)</c> additional times (default 10 retries, i.e. up to 11 total
-    /// passes) until no conflicts remain. The returned count is the cumulative number of documents deleted
-    /// across all passes.</para>
-    /// <para>If conflicts persist after the retry budget is exhausted, a warning is logged and the partial
-    /// count is returned; no exception is thrown.</para>
+    /// executes (a version conflict). Because delete-by-query does not support <c>retry_on_conflict</c>, up to
+    /// <c>o.Retry(n)</c> more passes (default 10) are made until no conflicts remain. They only delete documents
+    /// that matched when the call started and still match. The returned count is the cumulative number of
+    /// documents deleted across all passes.</para>
+    /// <para>If conflicts remain, a warning is logged and the partial count is returned; no exception is thrown.</para>
+    /// <para>Finds documents like a search does, so it can miss changes that were saved just before.
+    /// <c>o.ImmediateConsistency()</c> refreshes the index first.</para>
     /// </remarks>
     Task<long> RemoveAllAsync(RepositoryQueryDescriptor<T> query, CommandOptionsDescriptor<T>? options = null);
 
