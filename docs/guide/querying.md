@@ -780,6 +780,8 @@ public class StackRepository : ElasticRepositoryBase<Stack>
 }
 ```
 
+The base repository already registers `IsDeleted` for models that implement `ISupportSoftDeletes`, because `GetByIdAsync` and `GetByIdsAsync` read it to filter out soft-deleted documents.
+
 #### When Required Fields Are Injected
 
 Required fields are **only injected when field restrictions are active** — i.e., when any includes, excludes, masks, or default excludes are present. When no restrictions exist at all, the full `_source` is returned and required fields have no effect.

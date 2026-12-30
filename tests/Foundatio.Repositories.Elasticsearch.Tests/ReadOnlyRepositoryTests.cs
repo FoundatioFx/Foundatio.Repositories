@@ -1894,6 +1894,126 @@ public sealed class ReadOnlyRepositoryTests : ElasticRepositoryTestBase
     }
 
     [Fact]
+    public async Task GetByIdAsync_WithSourceFilteringAndSoftDeletedDocument_ReturnsNull()
+    {
+        // Arrange
+        var deleted = EmployeeGenerator.Generate(name: "Deleted");
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync(deleted, o => o.ImmediateConsistency());
+
+        // Act
+        var withInclude = await _employeeRepository.GetByIdAsync(deleted.Id, o => o.Include(e => e.Name));
+        var withExclude = await _employeeRepository.GetByIdAsync(deleted.Id, o => o.Exclude(e => e.IsDeleted));
+        var withSoftDeletes = await _employeeRepository.GetByIdAsync(deleted.Id, o => o.Include(e => e.Name).IncludeSoftDeletes());
+
+        // Assert
+        Assert.Null(withInclude);
+        Assert.Null(withExclude);
+        Assert.NotNull(withSoftDeletes);
+        Assert.True(withSoftDeletes.IsDeleted);
+    }
+
+    [Fact]
+    public async Task GetByIdsAsync_WithSourceFilteringAndSoftDeletedDocument_ReturnsOnlyActiveDocuments()
+    {
+        // Arrange
+        var active = EmployeeGenerator.Generate(name: "Active");
+        var deleted = EmployeeGenerator.Generate(name: "Deleted");
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync([active, deleted], o => o.ImmediateConsistency());
+
+        // Act
+        var results = await _employeeRepository.GetByIdsAsync([active.Id, deleted.Id], o => o.Include(e => e.Name));
+
+        // Assert
+        Assert.Equal(active.Id, Assert.Single(results).Id);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(false, "deleted-employee")]
+    [InlineData(true, null)]
+    [InlineData(true, "deleted-employee")]
+    public async Task GetByIdAsync_WithCachedSoftDeletedDocument_ReturnsNull(bool useInclude, string? cacheKey)
+    {
+        // Arrange
+        var deleted = EmployeeGenerator.Generate(name: "Deleted");
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync(deleted, o => o.ImmediateConsistency());
+        var uncached = await _employeeRepository.GetByIdAsync(deleted.Id, o => ConfigureCachedRead(o, useInclude, cacheKey));
+        long hits = _cache.Hits;
+
+        // Act
+        var cached = await _employeeRepository.GetByIdAsync(deleted.Id, o => ConfigureCachedRead(o, useInclude, cacheKey));
+        long cachedHits = _cache.Hits - hits;
+        var cachedWithSoftDeletes = await _employeeRepository.GetByIdAsync(deleted.Id, o => ConfigureCachedRead(o, useInclude, cacheKey).IncludeSoftDeletes());
+        var cachedById = await _employeeRepository.GetByIdAsync(deleted.Id, o => o.Cache());
+
+        // Assert
+        Assert.Null(uncached);
+        Assert.Null(cached);
+        Assert.Equal(1, cachedHits);
+        Assert.NotNull(cachedWithSoftDeletes);
+        Assert.True(cachedWithSoftDeletes.IsDeleted);
+        Assert.Null(cachedById);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(false, "employees")]
+    [InlineData(true, null)]
+    [InlineData(true, "employees")]
+    public async Task GetByIdsAsync_WithCachedSoftDeletedDocument_ReturnsOnlyActiveDocuments(bool useInclude, string? cacheKey)
+    {
+        // Arrange
+        var active = EmployeeGenerator.Generate(name: "Active");
+        var deleted = EmployeeGenerator.Generate(name: "Deleted");
+        deleted.IsDeleted = true;
+        await _employeeRepository.AddAsync([active, deleted], o => o.ImmediateConsistency());
+        string[] ids = [active.Id, deleted.Id];
+        var uncached = await _employeeRepository.GetByIdsAsync(ids, o => ConfigureCachedRead(o, useInclude, cacheKey));
+        long misses = _cache.Misses;
+
+        // Act
+        var cached = await _employeeRepository.GetByIdsAsync(ids, o => ConfigureCachedRead(o, useInclude, cacheKey));
+        long cachedMisses = _cache.Misses - misses;
+        var cachedWithSoftDeletes = await _employeeRepository.GetByIdsAsync(ids, o => ConfigureCachedRead(o, useInclude, cacheKey).IncludeSoftDeletes());
+
+        // Assert
+        Assert.Equal(active.Id, Assert.Single(uncached).Id);
+        Assert.Equal(active.Id, Assert.Single(cached).Id);
+        Assert.Equal(0, cachedMisses);
+        Assert.Equal(2, cachedWithSoftDeletes.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetByIdAsync_WithDocumentSoftDeletedAfterCaching_ReturnsNull(bool useInclude)
+    {
+        // Arrange
+        var employee = await _employeeRepository.AddAsync(EmployeeGenerator.Generate(name: "Active"), o => o.ImmediateConsistency());
+        var beforeDelete = await _employeeRepository.GetByIdAsync(employee.Id, o => ConfigureCachedRead(o, useInclude, null));
+        employee.IsDeleted = true;
+        await _employeeRepository.SaveAsync(employee, o => o.ImmediateConsistency());
+
+        // Act
+        var afterDelete = await _employeeRepository.GetByIdAsync(employee.Id, o => ConfigureCachedRead(o, useInclude, null));
+        var cachedAfterDelete = await _employeeRepository.GetByIdAsync(employee.Id, o => ConfigureCachedRead(o, useInclude, null));
+
+        // Assert
+        Assert.NotNull(beforeDelete);
+        Assert.Null(afterDelete);
+        Assert.Null(cachedAfterDelete);
+    }
+
+    private static ICommandOptions<Employee> ConfigureCachedRead(ICommandOptions<Employee> options, bool useInclude, string? cacheKey)
+    {
+        options = cacheKey is null ? options.Cache() : options.Cache(cacheKey);
+        return useInclude ? options.Include(e => e.Name) : options;
+    }
+
+    [Fact]
     public async Task ExistsAsync_WithNonExistentIdOnSoftDeleteModel_ReturnsFalse()
     {
         // Arrange/Act/Assert
