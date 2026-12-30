@@ -105,6 +105,7 @@ public class JsonDiffer
                 foreach (var patch in CalculatePatch(match.left, match.right, useIdToDetermineEquality, newPath))
                     yield return patch;
             }
+
             yield break;
         }
         else
@@ -155,6 +156,7 @@ public class JsonDiffer
             {
                 yield return operation;
             }
+
             commonHead++;
         }
 
@@ -170,6 +172,7 @@ public class JsonDiffer
             {
                 yield return operation;
             }
+
             commonTail++;
         }
 
@@ -192,6 +195,7 @@ public class JsonDiffer
                 Path = $"{path}/{commonHead}"
             };
         }
+
         for (int i = 0; i < rightMiddle.Length; i++)
         {
             yield return new AddOperation

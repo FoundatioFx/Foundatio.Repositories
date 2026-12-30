@@ -86,8 +86,8 @@ public sealed class RuntimeFieldByQueryTests : ElasticRepositoryTestBase
     {
         // Arrange
         var repository = new UncachedRepository<LogEvent>(_configuration.DailyLogEvents);
-        var today = DateTime.UtcNow.Date;
-        var logEvents = new[] { "first", "second", "third" }.Select((message, day) => LogEventGenerator.Generate(id: "own-id", message: message, createdUtc: today, date: today.AddDays(-day)));
+        var utcToday = DateTime.UtcNow.Date;
+        var logEvents = new[] { "first", "second", "third" }.Select((message, day) => LogEventGenerator.Generate(id: "own-id", message: message, createdUtc: utcToday, date: utcToday.AddDays(-day)));
         foreach (var logEvent in logEvents)
             await repository.AddAsync(logEvent, o => o.ImmediateConsistency());
         Assert.Equal(3, await repository.CountAsync());

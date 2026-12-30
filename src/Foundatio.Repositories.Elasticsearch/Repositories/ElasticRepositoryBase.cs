@@ -427,7 +427,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     {
         string foundIndex = hit.GetIndex()!;
         string index = useAlias && ElasticIndex is VersionedIndex versionedIndex ? versionedIndex.GetIndexAlias(foundIndex) : foundIndex;
-        return new PatchTarget(new Id(hit.Id!, hit.Routing), index) { IsAlias = index != foundIndex };
+        return new PatchTarget(new Id(hit.Id!, hit.Routing), index) { IsAlias = !String.Equals(index, foundIndex) };
     }
 
     /// <summary>Searches for the documents and removes the IDs it finds from <paramref name="missingIds"/>.</summary>
@@ -493,7 +493,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     {
         var failed = failures.ToList();
         if (failed.Count > 0)
-            _logger.LogError(exception, "Stopped {Action} after {Failed} of {Total} documents had failed: {Failures}", action, failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")));
+            _logger.LogError(exception, "Stopped {Action} after {Failed} of {Total} documents had failed: {Failures}: {Message}", action, failed.Count, total, String.Join(", ", failed.Take(MaxReportedIds).Select(f => $"{f.Id} ({f.Error})")), exception.Message);
     }
 
     /// <summary>Patches the documents in one request, and repeats it for the ones that are safe to send again.</summary>
@@ -1291,7 +1291,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (statusCode is 403)
                     throw new DocumentException($"By query task ({taskId}) was started, but checking it needs the 'monitor' cluster privilege", taskStatus!.OriginalException());
 
-                _logger.LogError(connectionError, "Error getting task status for {TaskId}: {Error}", taskId, taskStatus?.ElasticsearchServerError);
+                _logger.LogError(connectionError, "Error getting task status for {TaskId} ({Error}): {Message}", taskId, taskStatus?.ElasticsearchServerError, connectionError?.Message);
                 failedAttempts++;
                 if (failedAttempts >= 20)
                     throw new DocumentException($"Failed to get task status for {taskId} after {failedAttempts} attempts");
@@ -1470,7 +1470,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 [
                     new TermQuery("_index", g.Key.Index),
                     new IdsQuery { Values = new Elastic.Clients.Elasticsearch.Ids(g.Select(h => h.Id!)) },
-                    .. g.Key.Routing is null ? Array.Empty<Query>() : [new TermQuery("_routing", g.Key.Routing)]
+                    g.Key.Routing is null ? new BoolQuery { MustNot = [new ExistsQuery("_routing")] } : new TermQuery("_routing", g.Key.Routing)
                 ]
             });
 
@@ -1548,7 +1548,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to close the point in time after removing documents; it will expire after its keep-alive window");
+            _logger.LogWarning(ex, "Failed to close the point in time after removing documents; it will expire after its keep-alive window: {Message}", ex.Message);
         }
 
         // Also when a request failed, because the documents before it are gone.

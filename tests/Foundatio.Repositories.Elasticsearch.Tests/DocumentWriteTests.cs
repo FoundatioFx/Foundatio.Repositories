@@ -962,19 +962,40 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
     }
 
     [Fact]
-    public async Task RemoveAllAsync_WhenRetryFindsTheIdUnderAnotherParent_KeepsThatDocument()
+    public async Task RemoveAllAsync_WithRuntimeFieldWhenIdAlsoExistsWithRouting_RemovesOnlyTheMatch()
+    {
+        // Arrange: only the document without routing matches, and another shard has one with the same ID
+        var log = LogEventGenerator.Generate("7", companyId: "removed", date: DateTimeOffset.UtcNow);
+        var routedLog = LogEventGenerator.Generate("7", companyId: "kept", date: DateTimeOffset.UtcNow);
+        string index = await CreateLogIndexAsync(shards: 2);
+        Assert.True((await _client.IndexAsync(log, i => i.Index(index).Id(log.Id).Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
+        Assert.True((await _client.IndexAsync(routedLog, i => i.Index(index).Id(routedLog.Id).Routing("4").Refresh(Refresh.True), TestCancellationToken)).IsValidResponse);
+        Assert.Equal(2, await _logRepository.CountAsync());
+
+        // Act
+        long removed = await _logRepository.RemoveAllAsync(q => q.Company("removed").RuntimeField("runtime", ElasticRuntimeFieldType.Keyword), o => o.ImmediateConsistency());
+
+        // Assert
+        Assert.Equal(1, removed);
+        Assert.Equal("4", Assert.Single((await _logRepository.FindAsync(q => q)).Hits).Routing);
+    }
+
+    [Theory]
+    [InlineData("7")]
+    [InlineData(null)]
+    public async Task RemoveAllAsync_WhenRetryFindsTheIdUnderAnotherParent_KeepsThatDocument(string? initialRouting)
     {
         // Arrange: the document conflicts, and then another shard gets one with the same ID
-        var log = LogEventGenerator.Generate(ObjectId.GenerateNewId().ToString(), date: DateTimeOffset.UtcNow);
+        var log = LogEventGenerator.Generate("7", date: DateTimeOffset.UtcNow);
         string index = await CreateLogIndexAsync(shards: 2);
-        async Task IndexAsync(string routing, Refresh refresh)
+        async Task IndexAsync(string? routing, Refresh refresh)
         {
-            Assert.True((await _client.IndexAsync(log, i => i.Index(index).Id(log.Id).Routing(routing).Refresh(refresh), TestCancellationToken)).IsValidResponse);
+            Assert.True((await _client.IndexAsync(log, i => i.Index(index).Id(log.Id).Routing(routing!).Refresh(refresh), TestCancellationToken)).IsValidResponse);
         }
 
-        await IndexAsync("7", Refresh.True);
+        await IndexAsync(initialRouting, Refresh.True);
         await DisableRefreshAsync();
-        await IndexAsync("7", Refresh.False);
+        await IndexAsync(initialRouting, Refresh.False);
         bool isAdded = false;
         _logRepository.BeforeQuery.AddHandler(async (_, _) =>
         {
@@ -1379,7 +1400,7 @@ public sealed class DocumentWriteTests : ElasticRepositoryTestBase
 
         public override Task RemoveAsync(IEnumerable<LogEvent> documents, ICommandOptions? options = null)
         {
-            documents = documents.Where(d => d.Id != ProtectedId).ToList();
+            documents = documents.Where(d => !String.Equals(d.Id, ProtectedId)).ToList();
             RemovedCounts.Add(documents.Count());
             return base.RemoveAsync(documents, options);
         }
