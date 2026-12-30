@@ -443,7 +443,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
     {
         string foundIndex = hit.GetIndex()!;
         string index = useAlias && ElasticIndex is VersionedIndex versionedIndex ? versionedIndex.GetIndexAlias(foundIndex) : foundIndex;
-        return new PatchTarget(new Id(hit.Id!, hit.Routing), index) { IsAlias = index != foundIndex };
+        return new PatchTarget(new Id(hit.Id!, hit.Routing), index) { IsAlias = !String.Equals(index, foundIndex) };
     }
 
     /// <summary>Searches for the documents and removes the IDs it finds from <paramref name="missingIds"/>.</summary>
@@ -1239,7 +1239,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
                 if (taskStatus?.ApiCallDetails.HttpStatusCode is 404)
                     throw new DocumentException($"Script operation task ({taskId}) no longer exists, so it is unknown which documents it patched");
 
-                _logger.LogError(connectionError, "Error getting task status for {TaskId}: {Error}", taskId, taskStatus?.ElasticsearchServerError);
+                _logger.LogError(connectionError, "Error getting task status for {TaskId} ({Error}): {Message}", taskId, taskStatus?.ElasticsearchServerError, connectionError?.Message);
                 failedAttempts++;
                 if (failedAttempts >= 20)
                     throw new DocumentException($"Failed to get task status for {taskId} after {failedAttempts} attempts");
@@ -1475,7 +1475,7 @@ public abstract class ElasticRepositoryBase<T> : ElasticReadOnlyRepositoryBase<T
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to close the point in time after removing documents; it will expire after its keep-alive window");
+            _logger.LogWarning(ex, "Failed to close the point in time after removing documents; it will expire after its keep-alive window: {Message}", ex.Message);
         }
 
         // Also when a request failed, because the documents before it are gone.

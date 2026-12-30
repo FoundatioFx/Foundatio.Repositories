@@ -1576,7 +1576,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var query = new RepositoryQuery<Employee>().FieldCondition(e => e.Name, ComparisonOperator.Contains, "employee");
         var patch = new ActionPatch<Employee>(e =>
         {
-            if (e.Id == employees[2].Id)
+            if (String.Equals(e.Id, employees[2].Id))
                 throw new InvalidOperationException();
 
             e.Name = "patched";
@@ -1632,7 +1632,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         });
         var patch = new ActionPatch<Employee>(e =>
         {
-            if (e.Id == employees[1].Id && ++attempts is 2)
+            if (String.Equals(e.Id, employees[1].Id) && ++attempts is 2)
                 throw new InvalidOperationException();
 
             e.Name = "patched";
@@ -1757,7 +1757,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
         var stored = await repository.GetByIdsAsync(GetIds(employees));
         Assert.Equal(10, modified);
         Assert.All(stored, e => Assert.Equal("patched", e.Name));
-        Assert.Equal(3, stored.Count(e => e.CompanyName == "saved"));
+        Assert.Equal(3, stored.Count(e => String.Equals(e.CompanyName, "saved")));
     }
 
     [Fact]
@@ -1876,6 +1876,7 @@ public sealed class DocumentPatchTests : ElasticRepositoryTestBase
             _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: false), count: 25);
             _invoker.Respond(HttpMethod.GET, "/_tasks/", 500, "{}", count: 19);
         }
+
         _invoker.Respond(HttpMethod.GET, "/_tasks/", 200, GetTask(isCompleted: true));
 
         // Act & Assert

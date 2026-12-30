@@ -415,6 +415,7 @@ public class ElasticReindexer
                     failures++;
                 }
             }
+
             taskSuccess = false;
         }
 
