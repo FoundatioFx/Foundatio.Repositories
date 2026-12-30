@@ -133,6 +133,47 @@ Time-series indexes use three distinct name layers. Knowing which is which is th
 
 Because read/write routing targets the **dated alias** (unversioned), the physical version can change underneath (via reindex) without changing how the repository addresses documents.
 
+The date is always Gregorian, whatever culture the process runs under, so writers and maintenance jobs agree on every name.
+
+::: warning Indexes created under a non-Gregorian culture
+Earlier versions formatted the date with the process culture. Cultures whose default calendar is not Gregorian, such as `th-TH`, `ar-SA`, and `fa-IR`, produced names like `logs-v1-2567.01.15`. Upgrading does not rename those indexes or their aliases. Until you copy them:
+
+- `GetByIdAsync` and queries limited to a date range miss their documents. Other queries and `GetByIdsAsync` still find them.
+- `RemoveAsync` reports success but leaves the document in the old index.
+- `SaveAsync` throws `VersionConflictDocumentException`. Without a version check, it stores a second copy, and queries return both.
+- Maintenance reads the old dates as Gregorian. Thai years never expire. Hijri and Persian years look expired and are deleted when `MaxIndexAge` is set.
+
+Copy them as part of the upgrade, with all writers and every scheduled `MaintainIndexesAsync` job stopped, including those still on the old version, because `MaintainIndexesAsync` deletes the indexes that look expired. Do it before calling `ConfigureIndexesAsync`, which removes those indexes from the aliases. Only delete an old index without copying it if you don't need any of its documents.
+
+1. Set `index.MaxIndexAge` to `null` until the copy is finished. Otherwise the next step throws for dates past that age.
+2. Call `index.EnsureIndexAsync(date)` with the Gregorian UTC date as a `DateTime`. It creates the new index with its mapping and aliases. Don't raise the schema version until the copy is finished, because `_reindex` does not run your reindex scripts. Hijri and Persian months overlap two Gregorian months, so for those monthly indexes call it once for each.
+3. Refresh the old index, because `_reindex` skips writes that are not searchable yet. Then copy the documents. `create` keeps documents that are already in the new index:
+
+   ```json
+   POST logs-v1-2567.01.15/_refresh
+
+   POST _reindex
+   {
+     "conflicts": "proceed",
+     "source": { "index": "logs-v1-2567.01.15" },
+     "dest": { "index": "logs-v1-2024.01.15", "op_type": "create" }
+   }
+   ```
+
+   When the old index overlaps two months, run `_reindex` once for each new index and add a range query on the document date to `source`, so each one gets only its own month:
+
+   ```json
+   "source": {
+     "index": "logs-v1-1405.07",
+     "query": { "range": { "createdUtc": { "gte": "2026-10-01", "lt": "2026-11-01" } } }
+   }
+   ```
+4. Add up `created` and `version_conflicts` from the `_reindex` responses. Delete the old index only if the total equals the old index's document count.
+5. Restore `MaxIndexAge`. The next maintenance run applies retention to the new indexes by their real dates.
+
+Raising the schema version does not help, because `ReindexAsync` keeps the old date in the new name.
+:::
+
 ### Picking the index at write time
 
 When you write a document (`AddAsync`, `SaveAsync`, bulk operations), the library derives the target index from the document's **date**, resolved in this order (`DailyIndex.GetIndex` / `_getDocumentDateUtc`):
