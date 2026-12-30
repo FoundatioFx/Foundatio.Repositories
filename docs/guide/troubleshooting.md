@@ -280,8 +280,6 @@ for (int attempt = 1; ; attempt++)
 await repository.SaveAsync(document, o => o.SkipVersionCheck());
 ```
 
-Don't use `VersionCheck(false)` for this; it's inverted today ([#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344)).
-
 3. **Use server-side operations:**
 
 ```csharp
