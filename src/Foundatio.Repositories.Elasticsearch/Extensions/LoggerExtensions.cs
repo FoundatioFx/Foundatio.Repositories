@@ -39,19 +39,24 @@ public static class LoggerExtensions
 
     public static void LogErrorRequest(this ILogger logger, Exception? ex, ElasticsearchResponse? elasticResponse, string message, params object?[] args)
     {
-        if (elasticResponse == null || !logger.IsEnabled(LogLevel.Error))
+        if (!logger.IsEnabled(LogLevel.Error))
             return;
 
-        var originalException = elasticResponse.ApiCallDetails?.OriginalException;
+        // The request can throw before there is a response.
+        if (elasticResponse is null)
+        {
+            logger.LogError(ex, message, args);
+            return;
+        }
 
-        AggregateException? aggEx = null;
+        var originalException = elasticResponse.ApiCallDetails?.OriginalException;
         if (ex is not null && originalException is not null)
-            aggEx = new AggregateException(ex, originalException);
+            ex = new AggregateException(ex, originalException);
 
         var allArgs = new object[args.Length + 1];
         args.CopyTo(allArgs, 0);
         allArgs[^1] = elasticResponse.GetErrorMessage();
-        logger.LogError(aggEx ?? originalException, message + ": {ElasticError}", allArgs);
+        logger.LogError(ex ?? originalException, message + ": {ElasticError}", allArgs);
     }
 }
 
