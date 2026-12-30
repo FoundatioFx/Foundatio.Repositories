@@ -387,6 +387,7 @@ public class EmployeeRepository : ElasticRepositoryBase<Employee>
 | Validation | true | N/A | `.SkipValidation()`, `.Validation()` |
 | Soft Deletes | ActiveOnly | N/A | `.IncludeSoftDeletes()`, `.SoftDeleteMode()` |
 | Version Check | true | N/A | `.SkipVersionCheck()`, `.VersionCheck()` |
+| Multi-Get Errors | Omit document | N/A | `.ThrowOnMultiGetErrors()` |
 
 ## Next Steps
 
