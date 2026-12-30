@@ -366,7 +366,7 @@ coordinating_operation_bytes=158478331, max_coordinating_bytes=107374182]
 ```
 
 - The error `type` is `es_rejected_execution_exception` with an HTTP `429` status.
-- Repeated `Error getting task status while reindexing: "{OldIndex}" -> "{NewIndex}"` log entries, possibly followed by `Failed to get the status {N} times in a row for reindex task ...`.
+- Repeated `Error getting task status while reindexing: "{OldIndex}" -> "{NewIndex}"` log entries, possibly followed by a `ReindexIncompleteException` saying that `the status of task ... could not be read {N} times in a row`.
 
 **Cause:**
 
@@ -391,6 +391,8 @@ ReindexRequestsPerSecond = 500; // default: unlimited
 ```
 
 3. **Check node heap and `indexing_pressure.memory.limit`** via the [node stats API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-stats) if rejections continue after lowering the batch size — the node may simply be undersized for the document volume/size involved.
+
+If Elasticsearch rejected documents because of load, the message of the `ReindexIncompleteException` names both settings. Running the reindex again without changing them rarely helps, because Elasticsearch already repeats rejected documents for about a minute. A full disk (flood-stage watermark) is also reported as `429`. In that case, free up disk space instead.
 
 See [Throttling Reindex Load](./index-management.md#throttling-reindex-load) for more on both properties. Reindex task-status polling also backs off automatically (starting at 1 second, doubling up to a 30 second cap, with +/-25% jitter) after this library's fix for this exact scenario, so transient rejections while polling no longer retry in a tight loop or in lockstep with other reindex operations hitting the same cluster-wide condition.
 
@@ -501,6 +503,8 @@ curl http://localhost:9200/employees/_stats
 | `search_phase_execution_exception` | Query error | Check query syntax |
 | `circuit_breaking_exception` | Memory limit | Reduce batch size |
 | `cluster_block_exception` | Cluster read-only | Check disk space |
+| `cluster_block_exception` with `index write (api)` | A reindex is switching to the new index or was interrupted while it did, or the write goes to an old index that was kept | Repeat the write. If it keeps failing and no reindex is running, reindex again. If you went back to the old version of the app instead, allow writes with `PUT {index}/_settings` and `{ "index.blocks.write": false }`. See [Catch-Up Strategy](./index-management.md#catch-up-strategy) and [Going Back to the Old Version](./index-management.md#going-back-to-the-old-version) |
+| `ReindexIncompleteException` | A reindex couldn't confirm that every document was copied | See [Error Handling During Reindex](./index-management.md#error-handling-during-reindex) |
 | `es_rejected_execution_exception` ("rejected execution of coordinating operation") | Indexing pressure limit exceeded, often during reindex of large documents | Lower `ReindexBatchSize`/`ReindexRequestsPerSecond`, see [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) |
 
 ## Repository Exception Types
@@ -552,7 +556,7 @@ Bulk writes (`AddAsync`/`SaveAsync` with more than one document, bulk `RemoveAsy
 Single-document `AddAsync`/`SaveAsync` aren't retried on 429/503 today. Patches go through the repository resilience policy, which also retries version conflicts on the fetch-and-index paths. See [Versioning: Retry options](/guide/versioning#retry-options) and [#344](https://github.com/FoundatioFx/Foundatio.Repositories/issues/344).
 
 ::: info Reindex task-status polling uses its own backoff
-This resilience policy covers the initial reindex kickoff request. Once reindexing has started, progress is monitored by repeatedly polling the Elasticsearch task status API, which is a plain "did this succeed" response rather than a thrown exception — so it isn't covered by the policy above. That polling loop has its own dedicated exponential backoff (1 second, doubling up to a 30 second cap, with +/-25% jitter so concurrent reindex operations failing for the same reason don't retry in lockstep) on failure. See [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) for the scenario this protects against.
+This resilience policy covers starting each reindex pass, the alias update and the document counts. The request that starts a pass is only sent again if it never reached Elasticsearch, or if Elasticsearch refused it with 429 or 503. Once reindexing has started, progress is monitored by repeatedly polling the Elasticsearch task status API, which is a plain "did this succeed" response rather than a thrown exception — so it isn't covered by the policy above. That polling loop has its own dedicated exponential backoff (1 second, doubling up to a 30 second cap, with +/-25% jitter so concurrent reindex operations failing for the same reason don't retry in lockstep) on failure. See [Reindex Rejected Due to Indexing Pressure](#reindex-rejected-due-to-indexing-pressure) for the scenario this protects against.
 :::
 
 ## Aggregation Warnings

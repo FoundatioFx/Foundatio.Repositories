@@ -36,15 +36,9 @@ public abstract class ElasticMigrationJobBase : JobBase
 
         await _migrationManager.Value.RunMigrationsAsync().AnyContext();
 
-        var tasks = _configuration.Indexes.OfType<IVersionedIndex>().Select(ReindexIfNecessary);
+        var tasks = _configuration.Indexes.OfType<IVersionedIndex>().Select(i => i.ReindexAsync());
         await Task.WhenAll(tasks).AnyContext();
 
         return JobResult.Success;
-    }
-
-    private async Task ReindexIfNecessary(IVersionedIndex index)
-    {
-        if (index.Version != await index.GetCurrentVersionAsync().AnyContext())
-            await index.ReindexAsync().AnyContext();
     }
 }

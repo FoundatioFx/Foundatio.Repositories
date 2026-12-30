@@ -202,6 +202,13 @@ public class ElasticConfiguration : IElasticConfiguration
         if (versionedIndex.Version <= currentVersion)
             return;
 
+        if (idx.HasMultipleIndexes)
+        {
+            // A work item describes a single index, not the partitions of a time series.
+            _logger.LogWarning("Index {IndexName} is outdated but time-series indexes can't be reindexed from the work item queue, call ReindexAsync instead", idx.Name);
+            return;
+        }
+
         if (_workItemQueue == null || _beginReindexLockProvider == null)
             throw new InvalidOperationException("Must specify work item queue and lock provider in order to migrate index versions.");
 
@@ -256,7 +263,11 @@ public class ElasticConfiguration : IElasticConfiguration
         {
             int currentVersion = await versionedIndex.GetCurrentVersionAsync().AnyContext();
             if (versionedIndex.Version <= currentVersion)
+            {
+                // There is nothing to copy, but this warns if the index of an older version still exists.
+                await versionedIndex.ReindexAsync().AnyContext();
                 continue;
+            }
 
             outdatedIndexes.Add(versionedIndex);
         }
@@ -264,24 +275,26 @@ public class ElasticConfiguration : IElasticConfiguration
         if (outdatedIndexes.Count == 0)
             return;
 
+        var failures = new List<Exception>();
         foreach (var outdatedIndex in outdatedIndexes)
         {
             try
             {
-                await ResiliencePolicy.ExecuteAsync(async _ =>
-                {
-                    await outdatedIndex.ReindexAsync((progress, message) =>
-                            progressCallbackAsync?.Invoke(progress / outdatedIndexes.Count, message) ?? Task.CompletedTask)
-                        .AnyContext();
-                }).AnyContext();
+                await outdatedIndex.ReindexAsync((progress, message) =>
+                        progressCallbackAsync?.Invoke(progress / outdatedIndexes.Count, message) ?? Task.CompletedTask)
+                    .AnyContext();
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to begin reindex for {IndexName} after retries", outdatedIndex.Name);
+                _logger.LogError(ex, "Failed to reindex {IndexName}: {Message}", outdatedIndex.Name, ex.Message);
+                failures.Add(ex);
             }
         }
 
         await TryRemoveCacheMarkerAsync().AnyContext();
+
+        if (failures.Count > 0)
+            throw new AggregateException($"Failed to reindex {failures.Count} of {outdatedIndexes.Count} outdated indexes", failures).Flatten();
     }
 
     private string GetConfigureIndexesCacheKey()
