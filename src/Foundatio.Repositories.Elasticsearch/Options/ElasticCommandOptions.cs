@@ -21,6 +21,14 @@ namespace Foundatio.Repositories
             return options.BuildOption(TrackTotalHitsKey, enabled);
         }
 
+        internal const string RequireAllShardsKey = "@RequireAllShards";
+
+        /// <summary>Fails a search when a shard fails. Elasticsearch otherwise returns only the documents of the other shards.</summary>
+        internal static T RequireAllShards<T>(this T options) where T : ICommandOptions
+        {
+            return options.BuildOption(RequireAllShardsKey, true);
+        }
+
         public static T SnapshotPaging<T>(this T options) where T : ICommandOptions
         {
             return options.BuildOption(SnapshotPagingKey, true);
@@ -181,6 +189,11 @@ namespace Foundatio.Repositories.Options
         public static bool ShouldTrackTotalHits(this ICommandOptions options)
         {
             return options.SafeGetOption<bool>(SetElasticOptionsExtensions.TrackTotalHitsKey, true);
+        }
+
+        internal static bool ShouldRequireAllShards(this ICommandOptions options)
+        {
+            return options.SafeGetOption<bool>(SetElasticOptionsExtensions.RequireAllShardsKey, false);
         }
 
         private static Refresh ToRefresh(Consistency mode)

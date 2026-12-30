@@ -355,7 +355,8 @@ await repository.PatchAllAsync(
 - A document that was removed after the search found it is skipped. When its index or the daily alias is missing, that is a failure.
 - Each document is patched through the alias, so a reindex that ends in the meantime doesn't lose the patch. When the query names indexes, as in `q => q.Index("logs-v2-2025.12.01")`, the document is patched in the index where it was found.
 - The call stops when Elasticsearch still rejects documents (429, 503 or a write block) after all retries.
-- The call also stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match. Everything that was written before stays patched. That can include documents on the same page when the patch only throws on a retry after a conflict.
+- The call also stops when a search fails, even if only one shard fails. Otherwise the documents on that shard would be skipped without an error.
+- And it stops when the patch itself throws, for example an action, or a JSON `test` that doesn't match. Everything that was written before stays patched. That can include documents on the same page when the patch only throws on a retry after a conflict.
 - An `UpdateCallback` or an event handler that throws `OperationCanceledException` stops the call after the current page. Any other exception of the callback is only logged.
 - An event handler that throws anything else doesn't stop the other pages. Its exception is logged, and it only reaches the caller when every document was patched.
 - The query isn't checked again when a document changes between the search and the write.

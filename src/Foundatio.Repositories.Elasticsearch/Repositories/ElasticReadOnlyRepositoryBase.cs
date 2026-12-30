@@ -575,6 +575,10 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
             var scrollResponse = await _client.ScrollAsync<TResult>(scrollRequest).AnyContext();
             _logger.LogRequest(scrollResponse, options.GetQueryLogLevel());
 
+            // Only the first request of a scroll can ask Elasticsearch to fail when a shard does, or when the scroll has expired.
+            if (options.ShouldRequireAllShards() && (!scrollResponse.IsValidResponse || scrollResponse.Shards?.Failed > 0))
+                throw new DocumentException(scrollResponse.GetErrorMessage($"Error getting the next page: {scrollResponse.Shards?.Failed ?? 0} shards failed"), scrollResponse.OriginalException());
+
             var results = scrollResponse.ToFindResults(options, ElasticIndex.Configuration.Serializer, _logger);
             ((IFindResults<TResult>)results).Page = previousResults.Page + 1;
 
@@ -942,6 +946,8 @@ public abstract class ElasticReadOnlyRepositoryBase<T> : ISearchableReadOnlyRepo
         if (!usePit)
             search.IgnoreUnavailable();
         search.TrackTotalHits(new TrackHits(options.ShouldTrackTotalHits()));
+        if (options.ShouldRequireAllShards())
+            search.AllowPartialSearchResults(false);
 
         await ElasticIndex.QueryBuilder.ConfigureSearchAsync(query, options, search).AnyContext();
 

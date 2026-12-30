@@ -38,7 +38,7 @@ internal enum WriteStatus
 /// </summary>
 internal readonly record struct WriteResult(WriteStatus Status, string? Error = null, Exception? Exception = null, ElasticDocumentVersion Version = default)
 {
-    /// <summary>The patch succeeded without changing the document, so nothing was written.</summary>
+    /// <summary>Nothing was written, because a patch didn't change the document or the document to remove was already gone.</summary>
     public bool IsNoop { get; init; }
 
     /// <summary>The stored document may not be the cached one: a failed write can still have been applied, and a conflict means that something else wrote it.</summary>
@@ -118,7 +118,7 @@ internal readonly record struct WriteResult(WriteStatus Status, string? Error = 
     private static WriteResult From(ResponseItem item)
     {
         return item.IsValid
-            ? new WriteResult(WriteStatus.Succeeded, Version: item.GetElasticVersion()) { IsNoop = item.Result is "noop" }
+            ? new WriteResult(WriteStatus.Succeeded, Version: item.GetElasticVersion()) { IsNoop = item.Result is "noop" or "not_found" }
             : CreateFailure(item.Status, item.Error?.Type, GetReason(item.Error), null);
     }
 
