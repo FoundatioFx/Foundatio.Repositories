@@ -295,6 +295,7 @@ public class ElasticConfiguration : IElasticConfiguration
                 hasher.Append([0xFF]);
                 hasher.Append(MemoryMarshal.AsBytes(v.Version.ToString().AsSpan()));
             }
+
             hasher.Append([0x00]);
         }
 
